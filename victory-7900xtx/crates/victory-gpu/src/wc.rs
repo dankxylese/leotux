@@ -42,23 +42,41 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_STATS").is_some_and(|v| v == "1") || no_back())
 }
 
-/// `VICTORY_WC_NO_BACK=1` (off by default): what shaders write into title
-/// memory the title asked for as write-combined is not copied back into it.
-/// The card's side keeps it, as a PC title keeps what its GPU writes: the
-/// console's CPU does not read such memory back (belorx_8: all 46 MB a frame
-/// of the copy-back went there). Such a range is not declared as written at
-/// all (no snapshot, no compare, no copy back); it is noted as the card's
-/// ([`crate::shadow::Shadow::card_owns`]) so that a refresh of a copy whose
-/// writes are not watched does not put the title's old bytes over it.
-/// Where the copy is watched, pages the CPU writes are still sent up: its
-/// newer bytes win, as they do today.
+/// `VICTORY_WC_NO_BACK=1` (off by default; the launcher sets it): what
+/// shaders write into title memory the title asked for as write-combined is
+/// not copied back into it. The card's side keeps it, as a PC title keeps
+/// what its GPU writes: the console's CPU does not read such memory back
+/// (belorx_8: all 46 MB a frame of the copy-back went there). Such a range
+/// is not declared as written at all (no snapshot, no compare, no copy back);
+/// it is noted as the card's ([`crate::shadow::Shadow::card_owns`]) so that
+/// a refresh of a copy whose writes are not watched does not put the title's
+/// old bytes over it. Where the copy is watched, pages the CPU writes are
+/// still sent up: its newer bytes win, as they do today.
+///
+/// `VICTORY_SKIP_WC_BACK` is the same mechanism's name in the fork family
+/// this comes from (El1xr's `wc_skip.rs`, Peppacodes `ca2432bd64`, Belobug
+/// #477): `1` turns it on, `0` off, either name (see [`asked`]).
 ///
 /// Ranges under `VICTORY_WC_NO_BACK_MIN_KB` (64 by default) are copied back
 /// as before: the few results the title's CPU does read (the walls'
 /// culling, small read-outs) are small.
 pub(crate) fn no_back() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let read = |name: &str| std::env::var(name).ok();
+        asked(read("VICTORY_WC_NO_BACK").as_deref(), read("VICTORY_SKIP_WC_BACK").as_deref())
+    })
+}
+
+/// Whether the two names ask for [`no_back`]: either saying `0` turns it
+/// off, else either saying `1` turns it on (unset: off, as the launcher's
+/// `VICTORY_WC_NO_BACK=1` is what turns it on).
+fn asked(no_back: Option<&str>, skip: Option<&str>) -> bool {
+    let said = |v: Option<&str>, word: &str| v.is_some_and(|v| v.trim() == word);
+    if said(no_back, "0") || said(skip, "0") {
+        return false;
+    }
+    said(no_back, "1") || said(skip, "1")
 }
 
 fn no_back_min() -> usize {
@@ -102,8 +120,56 @@ pub(crate) fn uncarded(bytes: u64) {
     SKIPPED[6].fetch_add(bytes, Ordering::Relaxed);
 }
 
+/// What [`skip_back`] decides of a declared range, and why.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Leave {
+    /// Left on the card: not copied back.
+    Card,
+    /// Smaller than the kept threshold: copied back as before.
+    Small,
+    /// Not wholly inside one write-combined reservation: copied back.
+    Ordinary,
+    /// Write-combined and large, but the copy is not in the card's memory.
+    Uncarded,
+    /// Write-combined and large, but the copy is not known to be watched.
+    Unwatched,
+}
+
+/// Whether `[from, to)` lies wholly inside one write-combined reservation as
+/// noted ([`insert`] cuts a range at every newer word over it, so a range that
+/// starts inside another leaves two entries: the ends both being
+/// write-combined is not enough, a hole between them is not). This is the
+/// rule the family's `wc_skip.rs` states with `all_wc_in`: seeking from the
+/// exclusive end also finds a reservation beginning inside the range.
+fn one_wc_range(map: &BTreeMap<usize, (usize, Kind)>, (from, to): (usize, usize)) -> bool {
+    from < to
+        && map
+            .range(..to)
+            .next_back()
+            .is_some_and(|(&start, &(end, kind))| start <= from && kind == Kind::WriteCombined && to <= end)
+}
+
+/// What [`skip_back`] decides, of the facts it needs: whether the range lies
+/// in one write-combined reservation, its length, the smallest range kept, and
+/// whether the copy is in the card's memory and known to be watched.
+fn leaves_on_card(map: &BTreeMap<usize, (usize, Kind)>, (from, to): (usize, usize), min: usize, carded: bool, watched: bool) -> Leave {
+    if !one_wc_range(map, (from, to)) {
+        return Leave::Ordinary;
+    }
+    if to.saturating_sub(from) < min {
+        return Leave::Small;
+    }
+    if !carded {
+        return Leave::Uncarded;
+    }
+    if !watched {
+        return Leave::Unwatched;
+    }
+    Leave::Card
+}
+
 /// Whether shaders' writes to `[address, address + len)` stay on the card
-/// ([`no_back`]): the whole range lies in write-combined title memory and
+/// ([`no_back`]): the whole range lies in one write-combined reservation and
 /// is not small, and its copy is in the card's memory (`carded`) and known
 /// to be write-watched (`watched`). Where the memory is not watched a
 /// refresh cannot tell what the CPU wrote, and would either put title
@@ -114,22 +180,31 @@ pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool)
     if !no_back() || len == 0 {
         return false;
     }
-    let wc = kind(address) == Kind::WriteCombined && kind(address + len - 1) == Kind::WriteCombined;
-    if !wc {
-        return false;
+    let leave = {
+        let map = ranges().read().unwrap_or_else(|e| e.into_inner());
+        leaves_on_card(&map, (address, address.saturating_add(len)), no_back_min(), carded, watched)
+    };
+    match leave {
+        Leave::Card => {
+            SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+            SKIPPED[1].fetch_add(len as u64, Ordering::Relaxed);
+            true
+        }
+        Leave::Small => {
+            SKIPPED[2].fetch_add(1, Ordering::Relaxed);
+            SKIPPED[3].fetch_add(len as u64, Ordering::Relaxed);
+            false
+        }
+        Leave::Unwatched => {
+            SKIPPED[7].fetch_add(len as u64, Ordering::Relaxed);
+            false
+        }
+        Leave::Uncarded => {
+            SKIPPED[8].fetch_add(len as u64, Ordering::Relaxed);
+            false
+        }
+        Leave::Ordinary => false,
     }
-    if len < no_back_min() {
-        SKIPPED[2].fetch_add(1, Ordering::Relaxed);
-        SKIPPED[3].fetch_add(len as u64, Ordering::Relaxed);
-        return false;
-    }
-    if !carded || !watched {
-        SKIPPED[if carded { 7 } else { 8 }].fetch_add(len as u64, Ordering::Relaxed);
-        return false;
-    }
-    SKIPPED[0].fetch_add(1, Ordering::Relaxed);
-    SKIPPED[1].fetch_add(len as u64, Ordering::Relaxed);
-    true
 }
 
 /// A set of disjoint `[start, end)` ranges, joined where they touch.
@@ -387,5 +462,82 @@ mod tests {
         assert_eq!(kind_of_protection(0x2404), Kind::WriteCombined);
         assert_eq!(kind_of_protection(0x2204), Kind::Uncached);
         assert_eq!(kind_of_protection(0x22004), Kind::Cached);
+    }
+
+    /// The noted ranges of a title that asked for two write-combining
+    /// reservations side by side, an ordinary range, and a cached hole inside
+    /// the third write-combining one.
+    fn noted() -> BTreeMap<usize, (usize, Kind)> {
+        const MIB: usize = 1 << 20;
+        let mut map = BTreeMap::new();
+        insert(&mut map, 8 * MIB, 10 * MIB, Kind::WriteCombined);
+        insert(&mut map, 10 * MIB, 12 * MIB, Kind::WriteCombined);
+        insert(&mut map, 12 * MIB, 16 * MIB, Kind::Cached);
+        insert(&mut map, 16 * MIB, 24 * MIB, Kind::WriteCombined);
+        insert(&mut map, 19 * MIB, 20 * MIB, Kind::Cached);
+        map
+    }
+
+    #[test]
+    fn a_write_crossing_two_write_combining_reservations_is_not_left_on_the_card() {
+        const MIB: usize = 1 << 20;
+        let map = noted();
+        // Each reservation on its own, large enough: left.
+        assert!(one_wc_range(&map, (8 * MIB, 10 * MIB)));
+        assert!(one_wc_range(&map, (10 * MIB, 12 * MIB)));
+        // Both ends write-combined, and two reservations with that edge
+        // between them: not one reservation, so not left (the two ends alone
+        // would have said yes).
+        assert!(!one_wc_range(&map, (9 * MIB, 11 * MIB)));
+        // Into ordinary memory, and wholly in it: not left.
+        assert!(!one_wc_range(&map, (9 * MIB, 13 * MIB)));
+        assert!(!one_wc_range(&map, (12 * MIB, 16 * MIB)));
+        // Over a cached hole inside one write-combining reservation.
+        assert!(!one_wc_range(&map, (18 * MIB, 20 * MIB)));
+        // Either side of that hole.
+        assert!(one_wc_range(&map, (16 * MIB, 19 * MIB)));
+        assert!(one_wc_range(&map, (20 * MIB, 24 * MIB)));
+        // The boundaries: an allocation ending at `to` fits, a range reaching
+        // past it does not, an empty range is not one, and an address with no
+        // reservation noted there is not one either.
+        assert!(one_wc_range(&map, (21 * MIB, 24 * MIB)));
+        assert!(!one_wc_range(&map, (21 * MIB, 24 * MIB + 1)));
+        assert!(!one_wc_range(&map, (24 * MIB, 24 * MIB)));
+        assert!(!one_wc_range(&map, (0, 8 * MIB)));
+    }
+
+    #[test]
+    fn large_write_combining_writes_in_a_watched_carded_copy_stay_on_the_card() {
+        const MIB: usize = 1 << 20;
+        const MIN: usize = 64 << 10;
+        let map = noted();
+        // One reservation, at or above the kept threshold, carded and watched.
+        assert_eq!(leaves_on_card(&map, (16 * MIB, 19 * MIB), MIN, true, true), Leave::Card);
+        assert_eq!(leaves_on_card(&map, (16 * MIB, 16 * MIB + MIN), MIN, true, true), Leave::Card);
+        // Under it: copied back as before (the small results the title reads).
+        assert_eq!(leaves_on_card(&map, (16 * MIB, 16 * MIB + MIN - 1), MIN, true, true), Leave::Small);
+        // With nothing kept, even 4 KiB is left.
+        assert_eq!(leaves_on_card(&map, (16 * MIB, 16 * MIB + 4096), 0, true, true), Leave::Card);
+        // Not one reservation: the ends being write-combined is not enough.
+        assert_eq!(leaves_on_card(&map, (9 * MIB, 11 * MIB), MIN, true, true), Leave::Ordinary);
+        assert_eq!(leaves_on_card(&map, (18 * MIB, 20 * MIB), MIN, true, true), Leave::Ordinary);
+        // A copy in host memory holds what shaders wrote itself.
+        assert_eq!(leaves_on_card(&map, (16 * MIB, 19 * MIB), MIN, false, true), Leave::Uncarded);
+        // Not watched: a refresh could not tell what the CPU wrote.
+        assert_eq!(leaves_on_card(&map, (16 * MIB, 19 * MIB), MIN, true, false), Leave::Unwatched);
+    }
+
+    #[test]
+    fn the_familys_name_for_the_switch_asks_for_the_same_thing() {
+        assert!(!asked(None, None));
+        assert!(asked(Some("1"), None));
+        assert!(asked(None, Some("1")));
+        assert!(!asked(Some("0"), None));
+        assert!(!asked(None, Some("0")));
+        // An explicit no from either name wins.
+        assert!(!asked(Some("1"), Some("0")));
+        assert!(!asked(Some("0"), Some("1")));
+        assert!(asked(Some(" 1 "), Some("1")));
+        assert!(!asked(Some("yes"), Some("off")));
     }
 }
