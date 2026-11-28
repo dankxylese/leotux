@@ -19,10 +19,36 @@ QUEUED FOR LATER:
 - [ ] KPort audit 1: the landing-before-notify fence contract (a settled fence must not expose stale GPU writes; host/heat.rs hold/take_all + the upcheck oracle). Touches my publish-race class. ~1 day, unit-testable.
 - [ ] KPort audit 2: the host-heap identity/generation on descriptor release (VIctory-NVIDIA 47747d6): a latent cross-heap free in the 16,384-shard release_many/DynamicBits freelist. ~half a day.
 - [ ] foxhound residue: the put_changed fallback still uses dword_runs (3-6 lines, 0.1-0.3 ms, only when SAFE_COPY=0); the VICTORY_TEXTURE_NO_WAIT=1 flip (0-2 ms, already written).
-- [ ] El1xr's CARD_BLOCK_REUSE + TABLE_NULL_ONCE + BAKE_INPUTS + HEAP_WARM (pending the scout's verdicts).
 - [ ] The heap pass's bounded items (~5-7 ms): the retire-driven mark (2-4 ms), the sync_heaps run coalescing (1-1.5 ms), the keep/locks de-contending (5-8 ms).
 - [ ] The hook-counter hygiene (the counted stub only when a capture is armed; 1-2 ms, not worth a run slot on its own).
 - [ ] R1 (the F1 residual): memoise a draw's descriptor binding keyed by (pipeline, handles, heap generation, list.moved) — 4-8 ms, needs hit/miss counters + a fixed-scene A/B. Prerequisite: a per-kind calls/ns accumulator in translate.
+
+## El1xr ranked transfers (scratch/el1xr-scout.md, 2026-11-28; ms-per-day ranked)
+
+PORT FIRST:
+- [ ] PAGE_ASK (watch/page_ask.rs): 8-12 ms, 2-3 d, LOW risk — QueryWorkingSetEx for one page instead of VirtualQuery walking the run (the write-fault handler speedup). Needs a Wine-shaped analogue measurement.
+- [ ] SKIP_WC_BACK + SKIP_WC_KEEP=1 MiB (wc_skip.rs): 5-7 ms, 3-4 d — large write-combining writes stay on the card, only <=1 MiB results fetched. Best ms/day.
+- [ ] FLICKER_CATCH (diagnostic): per-present luminance tiles + a per-frame counter ring + `table null:` with cause= and PNGs — the instrument that found their race; port early, it pays for the rest.
+
+PORT TOGETHER (the guards' structural set):
+- [ ] PORT_GUARD (watch.rs:660): 5-8 ms of fault/walk waiting, 1-2 wk, medium — claims-based guards.
+- [ ] FAULT_UNLOCKED + GUARD_CLAIM_NARROW (watch/fault_unlocked.rs): 3-5 ms, 1-2 wk, medium-high — faults opened beside a closing walk.
+- [ ] GUARD_4K +_JOIN/_RUNS (watch/guard4k.rs): 3-6 ms + copy bytes, 1-2 wk — a fault opens 1 of 4 KiB, not the 64 KiB block (63% of refreshed bytes were whole-block).
+- [ ] WIDE_REFRESH + WIDE_WAKE_ONE + WAIT_SPIN=50: 4-8 ms of the 22.1 ms refresher wait, 1-2 wk.
+- [ ] HOST_ALONE + ASK_ONCE + ASK_QUIET=8: 3-6 ms, 1 wk — one GetWriteWatch per submission, quiet blocks once a frame.
+- [ ] HEAP_PASS_DIRTY + HEAP_SCAN_EVERY (heap_pass.rs): 4-8 ms of the 23% heap share, 1 wk — marked-only pass, a 256-pass safety net.
+- [ ] TEXTURE_HASH_BEHIND (texture/hash_behind.rs): 1.8 ms measured, 1 wk — the every-8-frames blind re-hash moves to two threads.
+- [ ] PARALLEL_REFRESH (tex_check.rs): 2-4 ms steady, 9.5x on checks, 1 wk.
+
+PORT LATER / HOLD:
+- [ ] CARD_BLOCK_REUSE + the block pool: +2.4 fps, -1.5 GB, 2-4 wk, HIGH — my card.rs commits per buffer, so this is a new pool, not a patch.
+- [ ] SEND_THREAD + CARD_RECORD_SEND: 1.5-2.5 ms, 1-2 wk — ExecuteCommandLists off the frame thread (their four ordering rules are the spec).
+- [ ] BAKE_INPUTS + BAKE_WORLD_OWN: black faces 0-3/run -> 0, 1 wk, medium — the bake shader ABI (my publish-race class).
+- [ ] HEAP_WARM (one hitch 1048->614 ms, 3-5 d); RAW_CHECK=2 (the 8-9 s stall if I have it, 1-2 d).
+- [ ] JOIN_COPIES (2-4 ms, 1 wk); RESET_ASIDE (1.0 ms); RESULT_RING (0.5 ms).
+- HOLD: PORT_CBV + TABLE_CBV_FAST (22k scratch copies, 2-3 wk, shader ABI risk); TABLE_FAST_ALLOC alone; DIRTY_4K+WATCH_4K (2 wk, high).
+- STUDY: LATE_WAIT=2 merge-under-writes (their run 92 shed 172 of 200 ms of settle waits — a flight-model rewrite).
+- NOT TRANSFERABLE: TABLE_NULL_ONCE (no TABLE_DEFER in my tree — port flicker_catch instead); all NVIDIA wave32/DLSS/Streamline items.
 
 THE GPU FLOOR CONSTRAINT (from theory-gpufloor): 30 fps needs BOTH the CPU serial path AND the layer's GPU overhead cut. The card's busy time is 40.6 ms/frame; the layer adds ~7.5 ms (the hashes 5-10 ms, the fills 1-2 ms). hashcut targets the biggest GPU item.
 
