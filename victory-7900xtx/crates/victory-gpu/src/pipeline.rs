@@ -144,6 +144,13 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// The views its code stores through, as (root parameter, dword offset
+    /// of the descriptor in its table; `None`: any descriptor of that
+    /// parameter), or `None` when the translation cannot tell
+    /// ([`victory_shader::emit::HostShader::stored_views`]). What a draw does
+    /// not declare written is not hashed on the card
+    /// (`crate::draw::narrow_declarations`).
+    pub(crate) stored: Option<Vec<(u8, Option<u32>)>>,
 }
 
 #[cfg(windows)]
@@ -236,6 +243,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let stored = host.stored_views.clone();
     Ok(Translated {
         host,
         threads,
@@ -244,6 +252,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores,
         stores_by_address,
         picks: Default::default(),
+        stored,
     })
 }
 
