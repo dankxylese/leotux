@@ -35,8 +35,16 @@ What has been tried, measured, and closed — so it is not re-litigated. Each en
 - The copies themselves are small (~37 MB/frame actually read); the 20 GB "refreshed" figure is declared span length, not reads.
 - The card is NOT the bound (43% busy); the GPU-only floor question is being measured (theory-gpufloor).
 
+## The GPU floor (theory-gpufloor, 2026-11-28)
+
+- **30 fps is NOT reachable with the current GPU work**: the card's busy time alone is 40.6 ms/frame at the in-world median (per-session 35.8-47.7), so a perfect CPU yields ~24.6 fps (21-28). The title's rendering alone (after stripping the layer's ~7.5 ms) is ~33 ms = the 30 fps boundary with zero CPU headroom.
+- **The layer's own GPU work is 6-13 ms/frame (~7.5)**: (1) CARD_COMPARE hashes 5-10 ms — 2.56 GiB read+hashed EVERY frame whether changed or not (VICTORY_CARD_TOUCHED=1 compares only changed copies, a live switch); (2) card fills 0.8-2 ms (2,622 tiny fills as separate GPU commands — join per submission); (3) copies/uploads ~1 ms. Detiling is CPU, not GPU.
+- To reach 30 fps: cut the layer's GPU overhead (the hashes first) AND the CPU serial path. The GPU floor is a hard constraint, not noise.
+
 ## Open levers (as of 2026-11-28)
 
+- **VICTORY_CARD_TOUCHED=1** (A/B next run): compare only changed copies — cuts the 5-10 ms GPU hash.
+- Joining the card fills per submission (~1-2 ms GPU).
 - Protection-call coalescing (in flight: leotux-coalesce) — fewer VirtualProtect calls at the same atomic points, no deferral.
+- The heap pass's bounded items (~5-7 ms): the retire-driven mark replacing the blind 1/16 sweep (~2-4 ms), the run coalescing in sync_heaps (~1-1.5 ms), the keep/locks de-contending (~5-8 ms).
 - The heap-record waits at the lists' close (~5-6 ms + 31.5 ms contention spikes).
-- The GPU's layer-overhead share (the card compares, detiling, fills) vs the title's rendering — the 30 fps reachability answer.
