@@ -8826,6 +8826,16 @@ fn split_line(frames: f64) {
         s[2] / 1048576.0,
         s[3],
     );
+    let pr: Vec<f64> = crate::watch::protects().iter().map(|&n| n as f64 / frames).collect();
+    tracing::info!(
+        "protections per frame, all threads: {:.0} VirtualProtect calls over {:.0} blocks ({:.2} blocks a call), {:.0} of the \
+         blocks read-only already and passed over in the calls of {:.0} coalesced runs (VICTORY_PROTECT_COALESCE)",
+        pr[0],
+        pr[1],
+        if pr[0] > 0.0 { pr[1] / pr[0] } else { 0.0 },
+        pr[2],
+        pr[3]
+    );
     let (m, hot) = crate::watch::more_asks();
     let m: Vec<f64> = m.iter().map(|&n| n as f64 / frames).collect();
     tracing::info!(

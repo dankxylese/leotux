@@ -164,7 +164,7 @@ same thing: a write that lands after a block is made read-only *faults*, so it i
 the same frame or the next, and never silently dropped. A bit that is cleared by a
 process-wide walk can drop it. That is the second, independent reason the guards stay.
 
-## What would actually be worth trying (measured, not done here)
+## What would actually be worth trying (the coalescing: done below; the rest not done here)
 
 The probe's numbers point at a different cost than the one the design assumed: a change of
 protection is cheap **per call** and ruinous **per block**. 4 MiB coalesced both ways is
@@ -173,3 +173,31 @@ frame arrive as 445 calls — ~2 blocks a run — so their bill is calls, not by
 Wine's mapping-list walk that makes a call 138 µs in the title's process. Coalescing the
 cold blocks' runs across a shard (they are scattered by the allocator, not by need) is worth
 measuring before any kernel bit is asked for.
+
+### What the granularity was, and what coalescing it gave (`VICTORY_PROTECT_COALESCE`)
+
+Counted from the guards' own frame lines of the last run in `LeoTux-logs/victory-trace.log`
+(the 500 frames it ends with, an RX 7900 XTX): **436 blocks made read-only in 345 calls a
+frame — 1.26 blocks a call** — with 20 opened in 20 calls (1.00 a call) and 21.3 ms a frame
+of changing protections. The protection was effectively per block: the blocks a frame writes
+are isolated in the views they lie in, so a "run" of blocks that follow one another is one
+block.
+
+What a call may not do is arrive late (the protection is the write detector), so the
+coalescing is only between pieces of one `apply_runs` plan: blocks whose pages are read-only
+by our hand already are passed over — their protection is what it is before the call and
+after it — and a call of several pieces is asked for at the same point of the asking that the
+pieces' own calls were (`watch::protect_coalesce`, on by default; `=0` asks Windows piece by
+piece, as before).
+
+Measured on one 4 MiB view (64 blocks) with nine scattered blocks written and the guard
+asked again (`watch::tests::a_view_guarded_again_is_protected_in_as_few_calls_as_its_runs`,
+under Wine, no title): **9 calls over 9 blocks with the switch off, 1 call over the 64 blocks
+of the view with it on** (58 µs against 34 µs in the test's small process). A frame's calls
+can only fall — a merge spans calls that were already made at the same point — and by how
+much is what the new frame line says: `protections per frame, all threads: N VirtualProtect
+calls over M blocks (M/N blocks a call), K of the blocks read-only already and passed over in
+the calls of C coalesced runs`. The 9-to-1 above is the ceiling for a view whose gaps are all
+ours; a frame's are broken where a block between two written ones is a hole, another asking's
+to note, or left writable on purpose (hot).
+
