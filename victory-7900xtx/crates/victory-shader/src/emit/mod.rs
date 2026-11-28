@@ -988,9 +988,11 @@ fn emit_program(
 /// ([`crate::resource::Resources::descriptors`]), and the tracer gives that
 /// descriptor's root parameter and table offset. A store through a raw
 /// address ([`crate::resource::MEMORY`]) is not a view and is left out; a
-/// store through a descriptor the code picks per lane, or an instruction the
+/// store through a descriptor the code fetches, or an instruction the
 /// decoder does not name, makes the whole set unknown (`None`): the host
-/// then declares every view, as before.
+/// then declares every view, as before. (A Phi/Select/Lanes/LanePhi source
+/// is flattened by `Source::leaves`, so each leaf's descriptor is declared
+/// individually — conservative, not a `None`.)
 fn stored_views(
     p: &ir::Program,
     res: &resource::Resources,

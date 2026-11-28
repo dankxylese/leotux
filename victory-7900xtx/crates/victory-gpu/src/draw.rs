@@ -2100,7 +2100,7 @@ impl State {
                     address,
                     param,
                     compute,
-                    writes && (!t.stores || may_write(t.stored.as_deref(), slot, 0)),
+                    writes && (!write_skip() || !t.stores || may_write(t.stored.as_deref(), slot, 0)),
                 ) {
                     return false;
                 }
@@ -4943,7 +4943,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, write: bool) {
                 // Narrowed only for a shader that can store somewhere
                 // (`VICTORY_WRITE_SKIP=0` declares every view whatever the
                 // code does, and `narrow_declarations` off with it).
-                if write || !STORES.get() {
+                if write || !STORES.get() || !write_skip() {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(address, len, 0);
                     shadow.gpu_writes(list, address, len);
