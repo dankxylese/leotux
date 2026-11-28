@@ -14,6 +14,17 @@ IN FLIGHT (implementation, each with a verification agent after):
 
 SCOUTING: El1xr (the aggregation; the CPU-prepare 25-26 ms vs my 70; the batch 4+5 items: CARD_BLOCK_REUSE, HEAP_WARM, TABLE_NULL_ONCE, BAKE_INPUTS).
 
+## Omega ranked transfers (scratch/omega-scout.md, 2026-11-28)
+
+DONE: GUARD_SPIN (merged); the translator guard-at-join fix (in flight); WATER WAVE64 confirmed INERT (native wave64).
+- [ ] VICTORY_PORT_JOURNAL=1: the file is already in my tree (port_journal.rs, 224 lines, identical) — enable + A/B (their submit-thread waits ~6 -> 0.3 ms).
+- [ ] VICTORY_INDIRECT_REST=0 A/B in a high-draw scene (the outdoor-flicker class; their default is now off, mine on).
+- [ ] Per-pixel reflection cap (ambient.rs): 2x2 bilinear over the light cells + saturation allowance + optional ceiling, replacing my single global cap (the daytime indoor glare). ~80-120 lines.
+- [ ] VICTORY_HELPER_PRIORITY: my helper threads at lowered priority (nice/SCHED_IDLE) so the title's threads win when all cores are busy. ~10 lines, measure.
+- [ ] The texture-slot-generation pattern: carry the descriptor key with a texture upload and re-validate slot_still_at(handle,key) before publishing (the wrong/stale-texture + device-loss class). Pattern, not a cherry-pick; med cost.
+- [ ] The launcher: presets.conf + --preset in run-victory-direct.sh (0.5 d), then a zenity/GTK front end (0.5-1.5 d) — the preset/game-dir picking UX. UX only, zero fps.
+- [ ] The reflection-tiling + water-light wave-size classes: INERT for me (native wave64); revisit only if forced to 32 lanes (the list is in the scout).
+
 QUEUED FOR LATER:
 - [ ] Anchored A/B benchmark harness (from PROJECT_ALPHA): frames.csv + a world anchor + scripted keys + save slots. Makes every A/B reliable instead of fighting ±6 ms of scene noise. ~1 day, no runtime risk. HIGH VALUE for the measurement problem.
 - [ ] KPort audit 1: the landing-before-notify fence contract (a settled fence must not expose stale GPU writes; host/heat.rs hold/take_all + the upcheck oracle). Touches my publish-race class. ~1 day, unit-testable.
@@ -26,7 +37,7 @@ QUEUED FOR LATER:
 ## El1xr ranked transfers (scratch/el1xr-scout.md, 2026-11-28; ms-per-day ranked)
 
 PORT FIRST:
-- [ ] PAGE_ASK (watch/page_ask.rs): 8-12 ms, 2-3 d, LOW risk — QueryWorkingSetEx for one page instead of VirtualQuery walking the run (the write-fault handler speedup). Needs a Wine-shaped analogue measurement.
+- [x] PAGE_ASK (watch/page_ask.rs): CLOSED 2026-11-28 — already mine, and inverted under Wine. My guarded fault path asks Windows nothing about what is there (one `VirtualProtect`; `watch.rs:4424-4440` is the rejected VirtualQuery-per-block experiment), and `BLOCK = PAGE` (`watch.rs:1443`) makes the alike-run of a faulting page itself — where `VirtualQuery` (892 ns) is half `QueryWorkingSetEx` (1931 ns) under Wine 11.21 (measured; crossover ~64 MiB). No switch added. Evidence: `logs/2026-11-28-page-ask.md`. Reopen only if protection runs (leotux-coalesce) put faults inside long uniform runs, or on a native-Windows host.
 - [ ] SKIP_WC_BACK + SKIP_WC_KEEP=1 MiB (wc_skip.rs): 5-7 ms, 3-4 d — large write-combining writes stay on the card, only <=1 MiB results fetched. Best ms/day.
 - [ ] FLICKER_CATCH (diagnostic): per-present luminance tiles + a per-frame counter ring + `table null:` with cause= and PNGs — the instrument that found their race; port early, it pays for the rest.
 
