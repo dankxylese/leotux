@@ -555,6 +555,15 @@ fn views_whole() -> bool {
         && *ALL.get_or_init(|| std::env::var_os("VICTORY_VIEW_WATCH_ALL").is_some_and(|v| v == "1"))
 }
 
+/// Whether a failed first try on a shard's lock spins briefly before the
+/// thread sleeps (`VICTORY_GUARD_SPIN=0`: block at once, as before). A
+/// shard's hold is usually microseconds; a futex wake costs more than a
+/// 200 us spin.
+fn guard_spin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_SPIN").is_none_or(|v| v != "0"))
+}
+
 /// Whether a block the title keeps writing is asked about with the
 /// kernel's tracking while it is hot ([`hot_frames`]): the views are
 /// tracked, and `VICTORY_VIEW_WATCH_USE` is not `0`.
@@ -3342,9 +3351,35 @@ impl Guards {
         let guard = match slot.try_lock() {
             Ok(g) => g,
             Err(_) => {
+                // Spin briefly before sleeping (VICTORY_GUARD_SPIN): a shard's
+                // hold is usually microseconds, and a Wine futex wake costs
+                // more than a short spin. Their measurement: the title's write
+                // faults waited 30.3 -> 10.6 ms/frame.
+                let mut g = None;
+                if guard_spin() {
+                    let until = std::time::Instant::now() + std::time::Duration::from_micros(200);
+                    loop {
+                        for _ in 0..32 {
+                            std::hint::spin_loop();
+                        }
+                        match slot.try_lock() {
+                            Ok(taken) => {
+                                g = Some(taken);
+                                break;
+                            }
+                            Err(_) => {}
+                        }
+                        if std::time::Instant::now() >= until {
+                            break;
+                        }
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 let began = std::time::Instant::now();
-                let g = waited(3, || slot.lock().unwrap_or_else(|e| e.into_inner()));
+                let g = match g {
+                    Some(taken) => taken,
+                    None => waited(3, || slot.lock().unwrap_or_else(|e| e.into_inner())),
+                };
                 #[cfg(feature = "diagnostics")]
                 {
                     use std::sync::atomic::Ordering::Relaxed;
