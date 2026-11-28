@@ -179,7 +179,10 @@ impl Plane {
 /// (`claim_upload`); what was left per list is the read, on the checks that
 /// read at all (every eighth frame, and every check while a texture is hot):
 /// at most one read a frame now, and the rest of the frame's lists answered
-/// from it.
+/// from it. A guard-reported change mid-frame forces a read on the frame's
+/// FIRST check; a later list of the same frame is answered from that read
+/// (one frame of staleness at most, the same bound as VICTORY_TEXTURE_ONCE's
+/// per-run read).
 fn plane_same() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_SAME").is_none_or(|v| v != "0"))
@@ -1450,6 +1453,11 @@ impl Staging {
             && !through_copy()
             && let Some(read) = self.plane_once(last)
         {
+            if read > 0 {
+                // A blindly-changed plane goes hot, as a refresh's own changed
+                // read does.
+                found_blind(last);
+            }
             return read;
         }
         // From here on the texture's memory may be read in place. Held until
@@ -1610,9 +1618,8 @@ impl Staging {
             }
             None => {
                 // Partly mapped (or a remapping under `no_wait`): the frame
-                // settles on one attempt, and the checks that follow read
-                // what is there as they did before.
-                last.plane.frame = Some(frame);
+                // is NOT marked answered — the checks that follow retry the
+                // read, as they did before this change.
                 None
             }
         }
