@@ -8518,7 +8518,7 @@ impl HostList {
                         continue;
                     }
                     let started = std::time::Instant::now();
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    fill_mapped(dst as *mut u8, src as *const u8, len);
                     (started, len)
                 }
                 Step::Placed(p) => {
@@ -8862,6 +8862,9 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    if let Some(line) = crate::shadow::fill_line(frames) {
+        tracing::info!("{line}");
+    }
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
@@ -9598,6 +9601,30 @@ mod written_spans_tests {
     }
 }
 
+/// A fill of `len` bytes of title memory at `src` into `dst`: read from title
+/// memory, or — `VICTORY_FILL_SHADOW` — from the host copy that holds them,
+/// and given to that copy when they are read here (`crate::shadow::filled`).
+///
+/// A fill is the title's own read of its constants: 1,284 of 480 bytes a
+/// frame out of the 174 MB constant heap, in run 65's card-steps line, while
+/// the heap's refreshes walk the whole buffer 23.8 times to copy 4 KB. What
+/// the fill reads is what those refreshes were looking for, and it is read
+/// here already.
+fn fill_mapped(dst: *mut u8, src: *const u8, len: usize) {
+    if let Some(at) = crate::shadow::serving(src as usize, len) {
+        // SAFETY: a copy holds `len` bytes at `at` (and keeps them until its
+        // list is done with it), and `dst` is the fill's own upload memory.
+        unsafe { std::ptr::copy_nonoverlapping(at, dst, len) };
+        return;
+    }
+    if !copy_mapped(dst, src, len, false) {
+        return;
+    }
+    // SAFETY: the read above put `len` bytes of the title's at `dst`.
+    let bytes = unsafe { std::slice::from_raw_parts(dst, len) };
+    crate::shadow::filled(src as usize, len, bytes);
+}
+
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
 /// lists name them).
@@ -10012,13 +10039,13 @@ impl Batch {
         let started = std::time::Instant::now();
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
-                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                fill_mapped(dst as *mut u8, src as *const u8, len);
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
                 for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    fill_mapped(dst as *mut u8, src as *const u8, len);
                 }
             });
         }
@@ -10209,20 +10236,23 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
-pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+/// `true` when the whole of `[src, src + len)` was read into `dst`: a fill
+/// gives what it read to the host copy holding it only then (`filled`), as
+/// the bytes of a page that is not there are not the title's.
+pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) -> bool {
     let _census = crate::census::tag();
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
             // SAFETY: timing only: the caller vouches for the source.
             unsafe { std::ptr::copy(src, dst, len) };
-            return;
+            return true;
         }
-        2 => return,
+        2 => return false,
         _ => {}
     }
     if len == 0 {
-        return;
+        return true;
     }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
@@ -10235,7 +10265,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let ask_first = title_dst
         && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
     if ask_first && !crate::texture::committed(dst, len) {
-        return;
+        return false;
     }
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
@@ -10250,14 +10280,14 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
-        return;
+        return true;
     }
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
-        return;
+        return false;
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
@@ -10270,6 +10300,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    // (A range read around holes is not all title memory: nothing is given.)
+    false
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
