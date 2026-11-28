@@ -25,6 +25,15 @@ DONE: GUARD_SPIN (merged); the translator guard-at-join fix (in flight); WATER W
 - [ ] The launcher: presets.conf + --preset in run-victory-direct.sh (0.5 d), then a zenity/GTK front end (0.5-1.5 d) — the preset/game-dir picking UX. UX only, zero fps.
 - [ ] The reflection-tiling + water-light wave-size classes: INERT for me (native wave64); revisit only if forced to 32 lanes (the list is in the scout).
 
+## VIctory-RTX transfers (scratch/rtx-scout.md, 2026-11-28)
+
+- [ ] 4 new texture/shader correctness fixes (~2-3 h, tests included): BC7 rotation only in modes 4/5 (bcpack.rs:747 — wrong BC7 colours), division fixup ordering (zero/inf before a NaN quotient, lower.rs v_div_fixup_f32), scalar bounds kept with vector loads (lower.rs:7411 `if count > 1 && wide_loads`), halves lane-bit (console_lane/lane_bit must test exchange OR halves, not exchange only).
+- [ ] warm --used --library (~200 lines, ~1 day): the first play run LOADS pipelines instead of compiling (my warm-up only populates the driver/Mesa cache; the first run still makes every pipeline). known::{use_library,save_library,library_counts,make_all} + warm::into_library + the flag. Measure made/loaded first.
+- [ ] make.rs left_out() default flip (~10 lines): skip CS_RaytracingResolve + CS_ScreenProbes_ActivateRays while the RT builder is off — ~1,000 fewer pipeline translations on RT-off runs.
+- [ ] The banding METHOD (not the fix): a library-bypass guard as a bisect for the RTV-format lead; the +suffix name namespace; determinism-first device state. The fixed-sampler-order fault itself is NVIDIA-only (no driver-global table under vkd3d-proton).
+- [ ] bitcode/sync.rs barrier proof (746 lines + IR adaptation, 2-4 d): QUEUE for whenever RT work resumes (it makes builder-on survivable on RADV — a stuck barrier = a GPU reset).
+- SKIP: the RT builder itself (already mine; rays still miss for a submission-latency reason rt9 also didn't fix); the RT memory rework (a different model); DLSS (NVIDIA-only).
+
 QUEUED FOR LATER:
 - [ ] Anchored A/B benchmark harness (from PROJECT_ALPHA): frames.csv + a world anchor + scripted keys + save slots. Makes every A/B reliable instead of fighting ±6 ms of scene noise. ~1 day, no runtime risk. HIGH VALUE for the measurement problem.
 - [ ] KPort audit 1: the landing-before-notify fence contract (a settled fence must not expose stale GPU writes; host/heat.rs hold/take_all + the upcheck oracle). Touches my publish-race class. ~1 day, unit-testable.
@@ -37,7 +46,7 @@ QUEUED FOR LATER:
 ## El1xr ranked transfers (scratch/el1xr-scout.md, 2026-11-28; ms-per-day ranked)
 
 PORT FIRST:
-- [x] PAGE_ASK (watch/page_ask.rs): CLOSED 2026-11-28 — already mine, and inverted under Wine. My guarded fault path asks Windows nothing about what is there (one `VirtualProtect`; `watch.rs:4424-4440` is the rejected VirtualQuery-per-block experiment), and `BLOCK = PAGE` (`watch.rs:1443`) makes the alike-run of a faulting page itself — where `VirtualQuery` (892 ns) is half `QueryWorkingSetEx` (1931 ns) under Wine 11.21 (measured; crossover ~64 MiB). No switch added. Evidence: `logs/2026-11-28-page-ask.md`. Reopen only if protection runs (leotux-coalesce) put faults inside long uniform runs, or on a native-Windows host.
+- [x] PAGE_ASK (watch/page_ask.rs): CLOSED 2026-11-28 — already mine, and inverted under Wine. My guarded fault path asks Windows nothing about what is there (one `VirtualProtect`; `watch.rs:4424-4440` is the rejected VirtualQuery-per-block experiment), and `BLOCK = PAGE` (`watch.rs:1443`) makes the alike-run of a faulting page itself — where `VirtualQuery` (1178 ns) is half `QueryWorkingSetEx` (2734 ns) under Wine 11.21 (measured in `apps/pageask-probe`; crossover ~8-64 MiB of uniform run). No switch added. Evidence: `logs/2026-11-28-page-ask.md`, `victory-7900xtx/docs/page-ask-probe.md`. Reopen only if protection runs (leotux-coalesce) put faults inside long uniform runs, or on a native-Windows host.
 - [ ] SKIP_WC_BACK + SKIP_WC_KEEP=1 MiB (wc_skip.rs): 5-7 ms, 3-4 d — large write-combining writes stay on the card, only <=1 MiB results fetched. Best ms/day.
 - [ ] FLICKER_CATCH (diagnostic): per-present luminance tiles + a per-frame counter ring + `table null:` with cause= and PNGs — the instrument that found their race; port early, it pays for the rest.
 
