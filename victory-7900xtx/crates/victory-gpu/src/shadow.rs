@@ -32,6 +32,11 @@ struct CopyNotes {
     /// For each page from the buffer's first, the asking after which it
     /// was last copied (0: never).
     pages: Vec<u64>,
+    /// How many of `pages` are still 0: blocks no refresh has copied. A note
+    /// is only ever raised, so this only falls, and 0 says the copy has no
+    /// block left to copy for the first time: the refresh's walk then has only
+    /// the journal's written blocks to look at (`Shadow::walk_stale`).
+    untaken: usize,
     /// The last few ranges taken whole and the longest, and the asking after
     /// each. These also describe copies of partial pages.
     ranges: Ranged,
@@ -4008,7 +4013,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(CopyNotes { pages: vec![0; pages as usize], ranges: Ranged::default() }),
+            copied: Mutex::new(CopyNotes { pages: vec![0; pages as usize], untaken: pages as usize, ranges: Ranged::default() }),
             took: Default::default(),
             ranged_seq: AtomicU64::new(0),
             ranged: Default::default(),
@@ -4671,11 +4676,17 @@ impl Shadow {
             drop(merging);
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                // (Blocks noted for the first time: `CopyNotes::untaken`.)
+                let mut first = 0;
                 for page in taken {
                     if let Some(at) = copied.pages.get_mut(page - base) {
+                        if *at == 0 {
+                            first += 1;
+                        }
                         *at = now;
                     }
                 }
+                copied.untaken -= first;
             }
             under_ns(4, t);
             if over.into_inner() {
@@ -5192,29 +5203,265 @@ impl Shadow {
         }
     }
 
-/// Copies the pages of `[from, to)` written after their last copy
-/// (`written`: last writes by page, in page order; `now`: this
-/// asking), whole pages within the buffer.
-fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], later: Option<&mut Later>) -> usize {
-    let base = self.start as usize / PAGE;
-    // (One job a copy is what keeps this lock from being taken twice on one
-    // thread — a flush hands a copy's runs to one job, `Batch`: `runs-hang.md`.
-    // If that ever stops being so, say it instead of waiting for ever: the
-    // job another run of this copy would need is what `wide`'s own drain runs.)
-    if pages_mine() == self.id {
-        // (The deadlock run27 froze in, said instead: `runs-hang.md`.)
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if said <= 8 || said.is_power_of_two() {
-            tracing::error!(
-                copy = self.id,
-                span = format_args!("{from:#x}..{to:#x}"),
-                "a refresh of a copy re-enters the copy's own page notes on the one thread: a second job of that copy is in the air (VICTORY_REFRESH_RUNS hands one job per copy; runs-hang.md)"
-            );
+}
+
+/// What [`Shadow::walk_stale`] looked at: the bytes it found to copy, the
+/// blocks it looked at, and of those the blocks the journal said were written
+/// (the pair the diagnostics log per frame, `C::BlocksWalked`).
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+struct Walked {
+    bytes: usize,
+    blocks: u64,
+    named: u64,
+}
+
+/// Whether a refresh's walk looks only at the blocks it can find anything in,
+/// and not at every 64 KiB block of its range ([`Shadow::walk_stale`]).
+/// `VICTORY_SPARSE_WALK=0`: every block, as before (for the A/B).
+fn sparse_walk() -> bool {
+    crate::toggled!("VICTORY_SPARSE_WALK")
+}
+
+/// The blocks of page numbers `[first, last]` whose note in `pages` (`base`:
+/// the page the first note is of) is still 0: those no refresh has copied.
+/// Word at a time, eight askings to a test: the common case is that the copy
+/// has no such block at all and the caller does not come here
+/// (`CopyNotes::untaken`).
+fn never_taken(pages: &[u64], base: usize, first: usize, last: usize) -> Vec<usize> {
+    let a = first.saturating_sub(base);
+    let b = (last + 1).saturating_sub(base).min(pages.len());
+    let mut out = Vec::new();
+    if a >= b {
+        return out;
+    }
+    for (word, askings) in pages[a..b].chunks(8).enumerate() {
+        if askings.iter().all(|&at| at != 0) {
+            continue;
+        }
+        for (i, &at) in askings.iter().enumerate() {
+            if at == 0 {
+                out.push(base + a + word * 8 + i);
+            }
         }
     }
-    let mut copied = Pages::new(self.copied.lock().unwrap_or_else(|e| e.into_inner()), self.id);
-    let mut writes = written.iter().peekable();
+    out
+}
+
+#[cfg(test)]
+mod sparse_walk_tests {
+    use super::{Later, PAGE, Shadow, Walked};
+    use std::sync::Arc;
+
+    /// The blocks of a copy here.
+    const BLOCKS: usize = 64;
+
+    /// A copy of `BLOCKS` blocks of "title memory" (its own CPU side: nothing
+    /// is copied from anywhere, `Later` keeps the runs), and the room that side
+    /// is in.
+    fn copy_of() -> (Arc<Shadow>, Vec<u8>) {
+        let mut room = vec![0u8; BLOCKS * PAGE + PAGE];
+        let at = (room.as_mut_ptr() as usize).next_multiple_of(PAGE);
+        let copy = Shadow::unbacked(at as u64, at as *mut u8, (BLOCKS * PAGE) as u64, false);
+        (copy, room)
+    }
+
+    /// The copy's side of "title memory" at a page boundary.
+    fn aligned(room: &mut [u8]) -> usize {
+        (room.as_mut_ptr() as usize).next_multiple_of(PAGE)
+    }
+
+    /// [`Shadow::walk_stale`] of the copy's blocks `[from, to]`, the journal
+    /// naming the blocks of `written` written at `now`: the runs it found
+    /// (offsets in the copy) and what it looked at. (`Later` keeps the runs
+    /// instead of taking them: no byte is copied.)
+    fn walk(copy: &Shadow, from: usize, to: usize, now: u64, written: &[usize], sparse: bool) -> (Vec<(usize, usize, bool)>, Walked) {
+        let (at, base) = (copy.start as usize, copy.start as usize / PAGE);
+        let written: Vec<(usize, u64)> = written.iter().map(|&block| (base + block, now)).collect();
+        let mut later = Later::default();
+        let walked = copy.walk_stale(at + from * PAGE, at + (to + 1) * PAGE, now, &written, Some(&mut later), sparse);
+        (later.runs.iter().map(|&(from, to, known)| (from - at, to - at, known)).collect(), walked)
+    }
+
+    /// The blocks of the copy the runs touch, in order.
+    fn blocks_of(runs: &[(usize, usize, bool)]) -> Vec<usize> {
+        let mut out: Vec<usize> = runs.iter().map(|r| r.0 / PAGE).collect();
+        out.dedup();
+        out
+    }
+
+    /// Sixty-four blocks of which the journal names a handful written: the
+    /// sparse walk copies what the walk of every block copies, and looks at the
+    /// blocks the journal names, not at all sixty-four.
+    #[test]
+    fn the_sparse_walk_copies_the_full_walks_blocks_and_walks_only_those_written() {
+        let (full, mut full_room) = copy_of();
+        assert_eq!(full.start as usize, aligned(&mut full_room));
+        let (sparse, mut sparse_room) = copy_of();
+        assert_eq!(sparse.start as usize, aligned(&mut sparse_room));
+
+        // The copy's first refresh: no block has a note, so both walks look at
+        // all sixty-four and copy all of them, as one run of blocks never
+        // copied before (the journal's few written blocks are in it).
+        let (runs, walked) = walk(&full, 0, BLOCKS - 1, 2, &[3, 17, 18, 60], false);
+        assert_eq!(runs, vec![(0, BLOCKS * PAGE, false)]);
+        assert_eq!((walked.blocks, walked.named, walked.bytes), (BLOCKS as u64, 4, BLOCKS * PAGE));
+        let (runs, walked) = walk(&sparse, 0, BLOCKS - 1, 2, &[3, 17, 18, 60], true);
+        assert_eq!(runs, vec![(0, BLOCKS * PAGE, false)], "the never-taken blocks are copied");
+        assert_eq!((walked.blocks, walked.named, walked.bytes), (BLOCKS as u64, 4, BLOCKS * PAGE));
+
+        // The second: every block is taken, three are written. The walk of
+        // every block looks at sixty-four, the sparse walk at three, and the
+        // runs (and so the bytes) are the same. (The 4 KiB parts
+        // `VICTORY_PAGE_PARTS` may cut a block's run to are cut the same way
+        // in both: the same pages, the same notes.)
+        let (full_runs, full_walked) = walk(&full, 0, BLOCKS - 1, 3, &[5, 31, 40], false);
+        let (sparse_runs, sparse_walked) = walk(&sparse, 0, BLOCKS - 1, 3, &[5, 31, 40], true);
+        assert_eq!(full_walked.blocks, BLOCKS as u64);
+        assert_eq!((sparse_walked.blocks, sparse_walked.named), (3, 3), "three blocks, not sixty-four");
+        assert_eq!(sparse_runs, full_runs);
+        assert_eq!(sparse_walked.bytes, full_walked.bytes);
+        assert_eq!(blocks_of(&sparse_runs), vec![5, 31, 40]);
+
+        // The third, nothing written: neither copies anything, and the sparse
+        // walk looks at no block at all.
+        let (runs, walked) = walk(&sparse, 0, BLOCKS - 1, 4, &[], true);
+        assert!(runs.is_empty());
+        assert_eq!((walked.blocks, walked.bytes), (0, 0));
+        let (runs, walked) = walk(&full, 0, BLOCKS - 1, 4, &[], false);
+        assert!(runs.is_empty());
+        assert_eq!(walked.blocks, BLOCKS as u64);
+    }
+
+    /// A block no refresh has copied is copied even though the journal does
+    /// not name it: the walk of the blocks that can hold anything is the
+    /// journal's blocks and the blocks without a note, and misses neither.
+    #[test]
+    fn a_block_never_taken_is_copied_without_a_write() {
+        let (full, _full_room) = copy_of();
+        let (sparse, _sparse_room) = copy_of();
+
+        // Blocks 2 and 3 are taken; nothing else is.
+        let (runs, _) = walk(&sparse, 2, 3, 2, &[], true);
+        assert_eq!(runs, vec![(2 * PAGE, 4 * PAGE, false)]);
+        let (runs, _) = walk(&full, 2, 3, 2, &[], false);
+        assert_eq!(runs, vec![(2 * PAGE, 4 * PAGE, false)]);
+
+        // Blocks 2 and 4 are written: block 2 is copied (written after it was
+        // taken), block 4 because it was never taken. Block 3, taken and not
+        // written, is looked at by neither.
+        let (full_runs, full_walked) = walk(&full, 2, 4, 3, &[2, 4], false);
+        let (sparse_runs, sparse_walked) = walk(&sparse, 2, 4, 3, &[2, 4], true);
+        assert_eq!(full_walked.blocks, 3);
+        assert_eq!((sparse_walked.blocks, sparse_walked.named), (2, 2));
+        assert_eq!(sparse_runs, full_runs);
+        assert_eq!(blocks_of(&sparse_runs), vec![2, 4]);
+        assert!(sparse_runs.contains(&(4 * PAGE, 5 * PAGE, false)), "the never-taken block, whole");
+    }
+
+    /// Four hundred refreshes of random parts of the copy, the journal naming
+    /// random blocks of them written: the two walks find the same runs, and the
+    /// sparse one never looks at more blocks than the other. (The sequence is
+    /// fixed: `written` is in page order, as `crate::watch::writes` gives it.)
+    #[test]
+    fn every_refresh_of_a_random_sequence_finds_the_same_blocks() {
+        let (full, _full_room) = copy_of();
+        let (sparse, _sparse_room) = copy_of();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut fewer = false;
+        for step in 0..400u64 {
+            let (x, y) = (next(BLOCKS), next(BLOCKS));
+            let (a, b) = (x.min(y), x.max(y));
+            // (None, one or two blocks written.)
+            let mut written: Vec<usize> = (0..next(3)).map(|_| a + next(b - a + 1)).collect();
+            written.sort_unstable();
+            written.dedup();
+            let now = 10 + step;
+            let (full_runs, full_walked) = walk(&full, a, b, now, &written, false);
+            let (sparse_runs, sparse_walked) = walk(&sparse, a, b, now, &written, true);
+            assert_eq!(
+                full_runs, sparse_runs,
+                "step {step}: blocks {a}..={b}, written {written:?}"
+            );
+            assert_eq!(full_walked.bytes, sparse_walked.bytes, "step {step}");
+            assert_eq!(full_walked.named, sparse_walked.named, "step {step}");
+            assert!(sparse_walked.blocks <= full_walked.blocks, "step {step}");
+            fewer |= sparse_walked.blocks < full_walked.blocks;
+        }
+        assert!(fewer, "the sparse walk looked at fewer blocks at least once");
+    }
+}
+
+impl Shadow {
+    /// Copies the pages of `[from, to)` written after their last copy
+    /// (`written`: last writes by page, in page order; `now`: this
+    /// asking), whole pages within the buffer.
+    ///
+    /// The walk looks at the blocks it can find anything in, and not at every
+    /// 64 KiB block of the range ([`Shadow::walk_stale`]; `VICTORY_SPARSE_WALK=0`
+    /// for the full scan): a frame walked 66,406 blocks of the big heap's 182 MB
+    /// copies and copied 580 of them, 17.5 ms of its 31 ms of copies.
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], later: Option<&mut Later>) -> usize {
+        let walked = self.walk_stale(from, to, now, written, later, sparse_walk());
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::BlocksWalked, walked.blocks);
+            add(C::BlocksWritten, walked.named);
+        }
+        walked.bytes
+    }
+
+
+    /// [`Shadow::copy_stale`]: the walk itself, `sparse` choosing between the
+    /// blocks a range can hold anything in and every block of it.
+    ///
+    /// A block is copied when it was never taken or written after it was
+    /// taken (`taken == 0 || write > taken`), so the blocks a range can copy
+    /// are exactly the journal's `written` blocks and the blocks with no note
+    /// yet; every other block only ends a run, and is copied by neither walk.
+    /// The blocks of both are seen in page order and each block is decided by
+    /// the same test, so the runs and the bytes are the same.
+    ///
+    /// The blocks with no note are the ones no refresh of the copy has copied
+    /// yet: the copy is new, or the range is a part of it that no refresh took
+    /// whole. A page note is never cleared, so the copy only ever has fewer of
+    /// them (`CopyNotes::untaken`, 0 for a copy that was taken whole once,
+    /// which is every copy after a frame or two), and a range note holding the
+    /// span (`ranged`) says every block of it is taken: then there are none to
+    /// look for, and the walk is the journal's blocks alone.
+    fn walk_stale(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        later: Option<&mut Later>,
+        sparse: bool,
+    ) -> Walked {
+        let base = self.start as usize / PAGE;
+        // (One job a copy is what keeps this lock from being taken twice on one
+        // thread — a flush hands a copy's runs to one job, `Batch`: `runs-hang.md`.
+        // If that ever stops being so, say it instead of waiting for ever: the
+        // job another run of this copy would need is what `wide`'s own drain runs.)
+        if pages_mine() == self.id {
+            // (The deadlock run27 froze in, said instead: `runs-hang.md`.)
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if said <= 8 || said.is_power_of_two() {
+                tracing::error!(
+                    copy = self.id,
+                    span = format_args!("{from:#x}..{to:#x}"),
+                    "a refresh of a copy re-enters the copy's own page notes on the one thread: a second job of that copy is in the air (VICTORY_REFRESH_RUNS hands one job per copy; runs-hang.md)"
+                );
+            }
+        }
+        let mut copied = Pages::new(self.copied.lock().unwrap_or_else(|e| e.into_inner()), self.id);
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
         // of the heap's buffer views alone two ends for each of 4,400
@@ -5224,68 +5471,138 @@ fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)],
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let at = &mut copied.pages[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
-                    again_at.push((page, taken));
-                }
+        let (first, last) = (from / PAGE, (to - 1) / PAGE);
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        // Where the open run ends: the page after the last block it holds.
+        let mut run_end = 0;
+        let mut walked = Walked {
+            bytes: 0,
+            blocks: 0,
+            named: written.iter().filter(|&&(p, _)| (first..=last).contains(&p)).count() as u64,
+        };
+        {
+            // One block of the walk, in page order: `write` is the journal's
+            // last write of it (0: none). A block that is not copied closes
+            // the run in front of it, which the drivers skip over.
+            let mut visit = |copied: &mut CopyNotes, page: usize, write: u64| {
+                walked.blocks += 1;
                 if let Some((first, known)) = run
-                    && known != again
+                    && run_end != page
                 {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    runs.push(((first * PAGE).max(from), (run_end * PAGE).min(to), known));
                     run = None;
                 }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                let at = copied.pages[page - base];
+                let taken = at.max(ranged);
+                if taken == 0 || write > taken {
+                    // A page only partly in the range is copied in part: it
+                    // stays stale for the rest. (A note once raised is never
+                    // lowered, so the copy's count of blocks with none only
+                    // falls: `CopyNotes::untaken`.)
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        if at == 0 {
+                            copied.untaken -= 1;
+                        }
+                        copied.pages[page - base] = now;
+                    }
+                    // Cut where pages taken before meet pages never taken.
+                    let again = taken != 0;
+                    if again {
+                        again_at.push((page, taken));
+                    }
+                    if let Some((first, known)) = run
+                        && known != again
+                    {
+                        runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                        run = None;
+                    }
+                    run.get_or_insert((page, again));
+                    run_end = page + 1;
+                }
+            };
+            if sparse {
+                // The journal's blocks and the blocks never taken, as one list
+                // in page order: the only blocks either walk copies. (A range
+                // note holding the span says every block of it is taken, and a
+                // copy with no block left untaken has none anywhere: then
+                // neither is looked for, which is every copy in the steady
+                // state.)
+                let never = if ranged == 0 && copied.untaken != 0 {
+                    never_taken(&copied.pages, base, first, last)
+                } else {
+                    Vec::new()
+                };
+                let mut never = never.into_iter().peekable();
+                let mut named = written.iter().filter(|&&(p, _)| (first..=last).contains(&p)).peekable();
+                loop {
+                    let next = match (never.peek().copied(), named.peek().map(|&&(p, _)| p)) {
+                        (Some(p), Some(q)) => Some(p.min(q)),
+                        (Some(p), None) => Some(p),
+                        (None, Some(q)) => Some(q),
+                        (None, None) => None,
+                    };
+                    let Some(page) = next else {
+                        break;
+                    };
+                    let write = if named.peek().is_some_and(|&&(p, _)| p == page) {
+                        named.next().map_or(0, |&(_, w)| w)
+                    } else {
+                        0
+                    };
+                    if never.peek().is_some_and(|&p| p == page) {
+                        never.next();
+                    }
+                    visit(&mut copied, page, write);
+                }
+            } else {
+                // Every block of the range (`VICTORY_SPARSE_WALK=0`).
+                let mut writes = written.iter().peekable();
+                for page in first..=last {
+                    let write = match writes.peek() {
+                        Some(&&(p, w)) if p == page => {
+                            writes.next();
+                            w
+                        }
+                        _ => 0,
+                    };
+                    visit(&mut copied, page, write);
+                }
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+            runs.push(((first * PAGE).max(from), (run_end * PAGE).min(to), known));
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        if let Some(later) = later {
-            // The pages are noted as taken, as they are below before a byte
-            // of them is: the taking follows, and the note of the range.
-            let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-            later.runs.extend(runs);
-            if crate::watch::light() {
-                later.ranged.push((from, to, now));
+        let bytes = match later {
+            Some(later) => {
+                // The pages are noted as taken, as they are below before a byte
+                // of them is: the taking follows, and the note of the range.
+                let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+                later.runs.extend(runs);
+                if crate::watch::light() {
+                    later.ranged.push((from, to, now));
+                }
+                bytes
             }
-            return bytes;
-        }
-        let bytes = self.take_all(runs);
-        if crate::watch::light() {
-            // All of the range is in the copy as of this asking.
-            // The notes are this thread's already (`Pages` holds their lock):
-            // our `Ranged` adds the last few and the longest, and `took` says
-            // a span's summary answer is stale from here on.
-            copied.ranges.add(from, to, now);
-            // (Published with the notes, so an ask off the mirror is the
-            // answer this thread would have given.)
-            self.publish_ranged(&copied);
-            self.took.fetch_add(1, Ordering::Relaxed);
-        }
-        bytes
+            None => {
+                let bytes = self.take_all(runs);
+                if crate::watch::light() {
+                    // All of the range is in the copy as of this asking.
+                    // The notes are this thread's already (`Pages` holds their lock):
+                    // our `Ranged` adds the last few and the longest, and `took` says
+                    // a span's summary answer is stale from here on.
+                    copied.ranges.add(from, to, now);
+                    // (Published with the notes, so an ask off the mirror is the
+                    // answer this thread would have given.)
+                    self.publish_ranged(&copied);
+                    self.took.fetch_add(1, Ordering::Relaxed);
+                }
+                bytes
+            }
+        };
+        walked.bytes = bytes;
+        walked
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
