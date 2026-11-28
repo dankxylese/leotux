@@ -4,6 +4,28 @@ Benchmark scene: THE PROLOGUE (renders real world content; 1-to-1 A/B comparable
 All fps claims reference prologue runs on the 7800 XT. Optimize the prologue first;
 the open world comes after.
 
+## Current queue (2026-11-28, post-rollback; the closed paths are in closed-paths.md)
+
+IN FLIGHT (implementation, each with a verification agent after):
+- leotux-coalesce: protection-call coalescing (~6-8 ms of the 21 ms churn). Verifying.
+- leotux-planesame: skip unchanged movie-plane uploads (foxhound's 21%->2% submitting-thread item).
+- leotux-askings: page-scoped write-watch askings instead of hold_all (1-3 ms).
+- leotux-hashcut: reduce the CARD_COMPARE hash volume (2.56 GiB/frame; the whole-buffer root-view declarations lead).
+
+SCOUTING: El1xr (the aggregation; the CPU-prepare 25-26 ms vs my 70; the batch 4+5 items: CARD_BLOCK_REUSE, HEAP_WARM, TABLE_NULL_ONCE, BAKE_INPUTS).
+
+QUEUED FOR LATER:
+- [ ] Anchored A/B benchmark harness (from PROJECT_ALPHA): frames.csv + a world anchor + scripted keys + save slots. Makes every A/B reliable instead of fighting ±6 ms of scene noise. ~1 day, no runtime risk. HIGH VALUE for the measurement problem.
+- [ ] KPort audit 1: the landing-before-notify fence contract (a settled fence must not expose stale GPU writes; host/heat.rs hold/take_all + the upcheck oracle). Touches my publish-race class. ~1 day, unit-testable.
+- [ ] KPort audit 2: the host-heap identity/generation on descriptor release (VIctory-NVIDIA 47747d6): a latent cross-heap free in the 16,384-shard release_many/DynamicBits freelist. ~half a day.
+- [ ] foxhound residue: the put_changed fallback still uses dword_runs (3-6 lines, 0.1-0.3 ms, only when SAFE_COPY=0); the VICTORY_TEXTURE_NO_WAIT=1 flip (0-2 ms, already written).
+- [ ] El1xr's CARD_BLOCK_REUSE + TABLE_NULL_ONCE + BAKE_INPUTS + HEAP_WARM (pending the scout's verdicts).
+- [ ] The heap pass's bounded items (~5-7 ms): the retire-driven mark (2-4 ms), the sync_heaps run coalescing (1-1.5 ms), the keep/locks de-contending (5-8 ms).
+- [ ] The hook-counter hygiene (the counted stub only when a capture is armed; 1-2 ms, not worth a run slot on its own).
+- [ ] R1 (the F1 residual): memoise a draw's descriptor binding keyed by (pipeline, handles, heap generation, list.moved) — 4-8 ms, needs hit/miss counters + a fixed-scene A/B. Prerequisite: a per-kind calls/ns accumulator in translate.
+
+THE GPU FLOOR CONSTRAINT (from theory-gpufloor): 30 fps needs BOTH the CPU serial path AND the layer's GPU overhead cut. The card's busy time is 40.6 ms/frame; the layer adds ~7.5 ms (the hashes 5-10 ms, the fills 1-2 ms). hashcut targets the biggest GPU item.
+
 ## Pull from Slaktarn700/SlaktarnVI (scout report 2026-11-27; patches extracted in scratch/slaktarn-scout/patches/)
 
 Parallel effort (~10 commits behind our avatarmanz base, zero PR #440 content;
