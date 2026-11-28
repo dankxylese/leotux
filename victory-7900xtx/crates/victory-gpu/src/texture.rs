@@ -93,6 +93,9 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
+    /// A single-level linear R8 plane the CPU writes (a movie's frames are;
+    /// [`plane_same`]): its memory is read once a frame, not once a check.
+    plane: bool,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -107,6 +110,100 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// A linear plane the CPU writes ([`Staging::plane`]): its digest once a
+    /// frame, the video heuristic's state, and what that found
+    /// ([`plane_once`]).
+    plane: Plane,
+}
+
+/// The checks of a linear plane the CPU writes (a movie's frames are): its
+/// memory is read once a frame, and every other list of the frame gets that
+/// read's answer ([`plane_same`]). A plane whose reads find it changed
+/// [`VIDEO`] times in a row is a video: taken as changing for [`TRUST`]
+/// frames, read at every check as before, so each list of a frame shows the
+/// newest picture.
+#[derive(Default)]
+struct Plane {
+    /// The digest of the memory at the last read.
+    hash: Option<Digest>,
+    /// The frame of that read (`None`: never read).
+    frame: Option<u64>,
+    /// How many reads in a row found the memory changed.
+    changes: u32,
+    /// Until this frame the plane is taken as changing unread.
+    trust_until: u64,
+}
+
+/// Reads in a row that find a plane changed: a video.
+const VIDEO: u32 = 4;
+/// Frames a plane so found is taken as changing, without reading it for the
+/// answer ([`Plane`]).
+const TRUST: u64 = 30;
+
+impl Plane {
+    /// Whether the frame's read already answered this check: what keeps a
+    /// plane to one read a frame. (A plane trusted changing is never
+    /// answered this way: every check reads it.)
+    fn answered(&self, frame: u64) -> bool {
+        frame >= self.trust_until && self.frame == Some(frame)
+    }
+
+    /// The frame's read found the memory `now`: whether it changed, and what
+    /// the video heuristic makes of that.
+    fn read(&mut self, frame: u64, now: Digest) -> bool {
+        self.frame = Some(frame);
+        let same = self.hash == Some(now);
+        self.hash = Some(now);
+        if same {
+            self.changes = 0;
+            return false;
+        }
+        self.changes += 1;
+        if self.changes >= VIDEO {
+            self.changes = 0;
+            self.trust_until = frame + TRUST;
+        }
+        true
+    }
+}
+
+/// Whether a linear plane the CPU writes is read and uploaded again only when
+/// its memory changed (`VICTORY_PLANE_SAME=0`: read at every check that would
+/// read it, and uploaded by every list whose claim says so, as before).
+///
+/// Every single-level linear R8 texture counts as such a plane (a video's
+/// frames are), and each list that sampled one read all of its memory to
+/// find out whether to detile it: in a profile of a fork that filled an
+/// upload buffer at every list, a fifth of the submitting thread's samples
+/// were that fill. Here the uploads are already the first list's alone
+/// (`claim_upload`); what was left per list is the read, on the checks that
+/// read at all (every eighth frame, and every check while a texture is hot):
+/// at most one read a frame now, and the rest of the frame's lists answered
+/// from it.
+fn plane_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_SAME").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: reads of such planes, checks left out as the frame's read
+/// had their answer, and the bytes those checks would have read.
+static PLANES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A check of a plane left out ([`Staging::plane_once`]): counted, and said
+/// every twenty thousand.
+fn plane_left_out(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = PLANES[1].fetch_add(1, Relaxed) + 1;
+    let mb = (PLANES[2].fetch_add(bytes as u64, Relaxed) + bytes as u64) >> 20;
+    if n == 1 || n.is_multiple_of(20_000) {
+        tracing::info!(
+            left_out = n,
+            mb,
+            reads = PLANES[0].load(Relaxed),
+            "linear planes the CPU writes: checks left out as the frame's read had their answer (VICTORY_PLANE_SAME=0: a read at every check that reads)"
+        );
+    }
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1344,6 +1441,17 @@ impl Staging {
                 crate::copystat::add(crate::copystat::C::TexHot, 1);
             }
         };
+        // A single-level linear plane the CPU writes (a movie's frames are):
+        // its memory is read once a frame, and every other list of the frame
+        // is answered from that read, changed or not (`VICTORY_PLANE_SAME=0`:
+        // a read at every check that reads, as before).
+        if plane_same()
+            && self.plane
+            && !through_copy()
+            && let Some(read) = self.plane_once(last)
+        {
+            return read;
+        }
         // From here on the texture's memory may be read in place. Held until
         // that read is done: the runtime changes what title memory shows
         // only with this taken alone, so what `committed` finds mapped
@@ -1431,6 +1539,83 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
+    }
+
+    /// A single-level linear plane the CPU writes ([`Staging::plane`]): its
+    /// memory is read once a frame, and every other check of the frame gets
+    /// that read's answer ([`plane_same`]).
+    ///
+    /// `Some(0)`: the frame's read answered this check, or found the memory
+    /// what the last read found — nothing to detile, so nothing for a list to
+    /// upload. `Some(bytes)`: it changed, and was detiled from the frame's one
+    /// read (the list's claim then uploads it). `None`: the memory cannot be
+    /// read whole now, and the checks that follow know how to read what is
+    /// there.
+    fn plane_once(&self, last: &mut Last) -> Option<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let frame = crate::frame::current();
+        // A video: taken as changing without reading it (`Plane`), every
+        // check reads it as before, so each list of a frame shows the newest
+        // picture.
+        if frame < last.plane.trust_until {
+            return None;
+        }
+        let size = self.read;
+        if last.plane.answered(frame) {
+            plane_left_out(size);
+            return Some(0);
+        }
+        let found = with_read(size, |read| {
+            // Read in place first, without the runtime's lock on its
+            // mappings: a read that has every page is the plane's bytes
+            // whatever a mapping does meanwhile, and the lock is waited for
+            // behind the title's own remappings (as the fork's plane fill
+            // read it). A read that misses a page is made again with the
+            // lock, and what is still away is not ours to read: the frame
+            // settles on that, and the checks that follow know how to read
+            // what is there.
+            if !crate::host::read_into(self.memory, read) {
+                if no_wait() {
+                    return None;
+                }
+                let _pin = crate::watch::title_memory_reading();
+                if !crate::host::read_into(self.memory, read) {
+                    return None;
+                }
+            }
+            let now = digest(read);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            if !last.plane.read(frame, now) {
+                return Some(false);
+            }
+            // As a refresh's own read of a texture does: the staging buffer
+            // holds these bytes from now on, and the list that claims the
+            // upload records the copy.
+            last.hash = Some(now);
+            self.detile(read);
+            self.keep_whole(read);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+            Some(true)
+        });
+        match found {
+            Some(true) => {
+                PLANES[0].fetch_add(1, Relaxed);
+                Some(size)
+            }
+            Some(false) => {
+                plane_left_out(size);
+                Some(0)
+            }
+            None => {
+                // Partly mapped (or a remapping under `no_wait`): the frame
+                // settles on one attempt, and the checks that follow read
+                // what is there as they did before.
+                last.plane.frame = Some(frame);
+                None
+            }
+        }
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
@@ -1964,6 +2149,21 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         }
     };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
+    // A single-level linear R8 plane the CPU writes (a movie's frames are):
+    // read once a frame (`plane_same`). The console lays such a texture out
+    // straight, so its one level is its memory.
+    let plane = !on_demand
+        && first == level0
+        && mips == 1
+        && layout.slices == 1
+        && layout.mips.len() == 1
+        && layout.desc.dimension == victory_formats::texture::Dimension::Tex2d
+        && layout.desc.depth == 1
+        && layout.desc.samples == 1
+        && footprints.len() == 1
+        && footprints[0].Offset == 0
+        && footprints[0].Footprint.Format
+            == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
@@ -1995,6 +2195,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
+        plane,
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -2177,6 +2378,76 @@ mod prelude_upload_tests {
                 gpu_frame[slot]
             );
         }
+    }
+}
+
+/// A plane's checks ([`Plane`]): one read a frame, and the video heuristic,
+/// without a card.
+#[cfg(test)]
+mod plane_tests {
+    use super::{Plane, TRUST, digest};
+
+    /// A digest of one byte value, sixty-four times: two of these differ
+    /// unless they are of the same value.
+    fn at(n: u8) -> super::Digest {
+        digest(&[n; 64])
+    }
+
+    /// The frame's read answers every other check of that frame; four reads
+    /// in a row that find the plane changed make it a video, trusted changing
+    /// for thirty frames without a read; past the window the frame's read
+    /// answers the frame's checks again.
+    #[test]
+    fn a_plane_is_read_once_a_frame_and_four_changes_make_it_a_video() {
+        let mut plane = Plane::default();
+        // Nothing answered before the first read (frame 0 included); that
+        // read finds a change (there is nothing to compare with yet) and is
+        // the frame's one read from then on.
+        assert!(!plane.answered(0));
+        assert!(plane.read(0, at(0)));
+        assert!(plane.answered(0));
+        // Not a video yet: one change.
+        assert_eq!(plane.changes, 1);
+        assert_eq!(plane.trust_until, 0);
+        // Two more frames, each read finding a new picture.
+        for frame in 1..3 {
+            assert!(plane.read(frame, at(frame as u8)), "frame {frame} changed");
+            assert_eq!(plane.trust_until, 0, "not a video at frame {frame}");
+        }
+        // The fourth in a row: a video, trusted for TRUST frames. A check of
+        // those frames is not answered by any read: every one reads.
+        assert!(plane.read(3, at(3)));
+        assert_eq!(plane.trust_until, 3 + TRUST);
+        assert!(!plane.answered(3), "a trusted plane's checks read it");
+        assert!(!plane.answered(3 + TRUST - 1));
+        // Past the window, the frame's read answers the frame's checks again.
+        let later = 3 + TRUST;
+        assert!(!plane.answered(later));
+        assert!(plane.read(later, at(9)));
+        assert!(plane.answered(later));
+    }
+
+    /// A read that finds the memory the last read found breaks the run of
+    /// changes: a plane that pauses is read once a frame, not trusted
+    /// changing.
+    #[test]
+    fn a_read_that_finds_it_the_same_breaks_the_run_of_changes() {
+        let mut plane = Plane::default();
+        assert!(plane.read(0, at(0)));
+        for frame in 1..3 {
+            assert!(plane.read(frame, at(frame as u8)));
+        }
+        assert_eq!(plane.changes, 3);
+        assert_eq!(plane.trust_until, 0);
+        // The read that would have made it a video finds what the last one
+        // left: the run is broken, and no window opens.
+        assert!(!plane.read(3, at(2)));
+        assert_eq!(plane.changes, 0);
+        assert_eq!(plane.trust_until, 0);
+        // And the next frame's read is the frame's own again.
+        assert!(!plane.answered(4));
+        assert!(plane.read(4, at(4)));
+        assert!(plane.answered(4));
     }
 }
 
