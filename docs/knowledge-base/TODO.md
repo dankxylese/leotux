@@ -27,7 +27,7 @@ QUEUED FOR LATER:
 
 PORT FIRST:
 - [ ] PAGE_ASK (watch/page_ask.rs): 8-12 ms, 2-3 d, LOW risk — QueryWorkingSetEx for one page instead of VirtualQuery walking the run (the write-fault handler speedup). Needs a Wine-shaped analogue measurement.
-- [ ] SKIP_WC_BACK + SKIP_WC_KEEP=1 MiB (wc_skip.rs): 5-7 ms, 3-4 d — large write-combining writes stay on the card, only <=1 MiB results fetched. Best ms/day.
+- [x] SKIP_WC_BACK + SKIP_WC_KEEP=1 MiB (wc_skip.rs): ALREADY OURS as `VICTORY_WC_NO_BACK` (Belobug#477), on in every run since runs 130/131 (-4 ms, read-back 49 -> 20 ms); no port needed. What the comparison did change: the predicate is now "one write-combining reservation" (their `all_wc_in`) instead of "both ends write-combined", so a range that crosses a non-write-combining hole between two reservations is fetched again; `VICTORY_SKIP_WC_BACK` is accepted as the family's name. Differences kept on purpose: the kept threshold is 64 KiB (`VICTORY_WC_NO_BACK_MIN_KB`) where theirs is 1 MiB, and a range is only left when the copy is in the card's memory and write-watched (theirs leaves it regardless). Correctness rests on the title's own `PAGE_WRITECOMBINE` declaration, not on size; `VICTORY_WC_CENSUS=1` counts what the title actually touches of those ranges (a read there is the falsifier).
 - [ ] FLICKER_CATCH (diagnostic): per-present luminance tiles + a per-frame counter ring + `table null:` with cause= and PNGs — the instrument that found their race; port early, it pays for the rest.
 
 PORT TOGETHER (the guards' structural set):
