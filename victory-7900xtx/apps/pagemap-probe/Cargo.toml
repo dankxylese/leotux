@@ -1,0 +1,23 @@
+[package]
+name = "pagemap-probe"
+description = "P-probe: does the kernel's PAGEMAP_SCAN tell us what title memory changed, for free?"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Windows only for the under-Wine half, as `seccommit-probe` has it; on Linux
+# the same battery runs natively (there is no other way to reach the ioctl on
+# a host whose Wine has no native-call bridge).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true
