@@ -418,6 +418,21 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// The views the shader's code stores through, as (root parameter, dword
+    /// offset of the descriptor in its table; `None` for any descriptor of
+    /// that parameter): a `buffer_store_*`, a `tbuffer_store_*` or a buffer
+    /// atomic names one, and nothing else can write a view. `None` when the
+    /// translation cannot tell (code that does not decode, a descriptor
+    /// picked per lane, a store the tracer could not pin to a root
+    /// parameter): the host then takes every view the shader names as
+    /// written.
+    ///
+    /// The host's copies of title buffers are compared on the card to find
+    /// what the shaders wrote: a view the code cannot store through need not
+    /// be declared written, and its 64 KiB pieces need not be hashed — a
+    /// whole-buffer heap view is declared by every draw that binds one,
+    /// whether it stores there or only reads.
+    pub stored_views: Option<Vec<(u8, Option<u32>)>>,
     /// Table descriptors (root parameter, dword offset in the table) whose
     /// buffer the shader reads or writes sixteen bits a channel
     /// (`buffer_load_format_d16_*`, `buffer_store_format_d16_*`), in
@@ -959,9 +974,85 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        stored_views: stored_views(p, res, &native.layout),
         half_views: l.half_views,
     };
     Ok((shader, wave_size))
+}
+
+/// The views a program's code stores through, as (root parameter, dword
+/// offset of the descriptor in its table; `None`: any descriptor of the
+/// parameter), for [`HostShader::stored_views`].
+///
+/// Every buffer store and atomic the translator lowers names a descriptor
+/// ([`crate::resource::Resources::descriptors`]), and the tracer gives that
+/// descriptor's root parameter and table offset. A store through a raw
+/// address ([`crate::resource::MEMORY`]) is not a view and is left out; a
+/// store through a descriptor the code fetches, or an instruction the
+/// decoder does not name, makes the whole set unknown (`None`): the host
+/// then declares every view, as before. (A Phi/Select/Lanes/LanePhi source
+/// is flattened by `Source::leaves`, so each leaf's descriptor is declared
+/// individually — conservative, not a `None`.)
+fn stored_views(
+    p: &ir::Program,
+    res: &resource::Resources,
+    layout: &[crate::native::RootParam],
+) -> Option<Vec<(u8, Option<u32>)>> {
+    use crate::gfx10::Encoding;
+    use resource::{CODE, MEMORY, Source};
+    let mut out: Vec<(u8, Option<u32>)> = Vec::new();
+    for d in &res.descriptors {
+        let inst = p.blocks.get(d.site.0)?.insts.get(d.site.1)?;
+        // An instruction the decoder does not name could be any store.
+        if inst.machine.name().is_none() {
+            return None;
+        }
+        let name = inst.name();
+        // Only these write a buffer: a texture store writes a texture's own
+        // copy, and a store to LDS or scratch memory reaches no copy of ours.
+        if !matches!(inst.machine.encoding, Encoding::Mubuf | Encoding::Mtbuf)
+            || !(name.contains("_store_") || name.contains("_atomic_"))
+        {
+            continue;
+        }
+        for leaf in d.source.leaves() {
+            match leaf {
+                Source::Loaded { load, first } => {
+                    let (_, a) = res.scalar.iter().find(|(s, _)| s == load)?;
+                    let rp = layout.get(a.param)?;
+                    let dwords = (a.offset + 4 * u32::from(*first)) / 4;
+                    // A descriptor picked by an index the code computes: any
+                    // descriptor of its table may be the one stored through.
+                    out.push((rp.slot, a.dynamic.is_none().then_some(dwords)));
+                }
+                // A descriptor built around an address in the code: a root
+                // view, which the host declares whole ([`Source::Built`]).
+                Source::Built { address, .. } => {
+                    if address.param == MEMORY || address.param == CODE {
+                        continue;
+                    }
+                    let rp = layout.get(address.param)?;
+                    if !matches!(rp.root, RootType::Descriptor) {
+                        return None;
+                    }
+                    out.push((rp.slot, Some(0)));
+                }
+                // A descriptor fixed in the code reads like any other; it
+                // names no root parameter, so no view of the title's.
+                Source::Constant(_) => {}
+                // Per-lane or fetched descriptors: no one view of the slot
+                // can be ruled out.
+                Source::Fetched { .. }
+                | Source::Phi { .. }
+                | Source::Lanes { .. }
+                | Source::Select { .. }
+                | Source::LanePhi { .. } => return None,
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed
@@ -1831,6 +1922,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            stored_views: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1844,6 +1936,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                stored_views: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2454,6 +2547,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: l.half_views,
+            stored_views: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2590,6 +2684,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
+                stored_views: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2738,6 +2833,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
+                stored_views: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3200,6 +3296,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            stored_views: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -3387,3 +3484,4 @@ mod barycentric_tests {
         assert!(pixel(&words, PERSP_CENTER).is_err());
     }
 }
+

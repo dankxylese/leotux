@@ -2604,6 +2604,11 @@ struct CardRange {
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+    /// The declaration reaches the end of the copy: a root view (which has no
+    /// size) or a view of the whole buffer, whose range is the buffer
+    /// whatever the draw writes of it. The rest are spans that end inside
+    /// their copy. For the census ([`crate::shadow::CARD_KINDS`]).
+    whole: bool,
 }
 
 impl CardPlan {
@@ -5167,6 +5172,10 @@ impl Host {
                 }
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            // A declaration that runs to the copy's end: what a root view (no
+            // size at all) or a whole-buffer view of it declares.
+            let (copy_start, copy_len) = shadow.span();
+            let end = (copy_start + copy_len) as usize;
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
@@ -5179,6 +5188,7 @@ impl Host {
                     at,
                     compared,
                     picked: false,
+                    whole: to >= end,
                 });
                 if compared {
                     at += span.pieces;
@@ -5198,6 +5208,7 @@ impl Host {
                     at,
                     compared: true,
                     picked: true,
+                    whole: false,
                 });
                 at += span.pieces;
             }
@@ -5433,9 +5444,11 @@ impl Host {
                             seen.insert((copy, lo, hi));
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
+                            crate::shadow::CARD_KINDS[2 + usize::from(!r.whole)].fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                    crate::shadow::CARD_KINDS[usize::from(!r.whole)].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
         }
@@ -5889,9 +5902,11 @@ impl Host {
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
+                    crate::shadow::CARD_KINDS[2 + usize::from(!r.whole)].fetch_add(1, Ordering::Relaxed);
                 }
             }
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+            crate::shadow::CARD_KINDS[usize::from(!r.whole)].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
@@ -10990,6 +11005,27 @@ impl Meter {
                         per_frame(4) / 1e6,
                         per_frame(5),
                         per_frame(6) / 1e3
+                    );
+                    // Of those pieces, by the kind of declaration that asked
+                    // for them: a whole-buffer one (a root view, which has no
+                    // size, or a view of the whole buffer) against a span that
+                    // ends inside its copy; and what the narrowing left out.
+                    let kinds = crate::shadow::card_kinds();
+                    let per_kind = |i: usize| kinds[i] as f64 / frames;
+                    tracing::info!(
+                        "card compare by declaration: per frame {:.0} pieces compared under whole-buffer declarations ({:.1} MB) \
+                         and {:.0} under precise spans ({:.1} MB), of them fetched {:.1} and {:.1}; \
+                         {:.0} declarations left out as the code cannot store through the view ({:.1} MB, \
+                         VICTORY_CARD_COMPARE_NARROW={})",
+                        per_kind(0),
+                        per_kind(0) * 65536.0f64 / 1e6,
+                        per_kind(1),
+                        per_kind(1) * 65536.0f64 / 1e6,
+                        per_kind(2),
+                        per_kind(3),
+                        per_kind(4),
+                        per_kind(5) / 1e6,
+                        if crate::draw::narrow_declarations() { "on" } else { "0" }
                     );
                 }
                 crate::wc::log(wc_sample);

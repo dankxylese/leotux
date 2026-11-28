@@ -410,6 +410,18 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    // What the code stores through ([`HostShader::stored_views`]): a word of
+    // all ones for "cannot tell".
+    match &s.stored_views {
+        None => word(&mut out, u32::MAX),
+        Some(views) => {
+            word(&mut out, views.len() as u32);
+            for &(slot, at) in views {
+                word(&mut out, u32::from(slot));
+                word(&mut out, at.unwrap_or(u32::MAX));
+            }
+        }
+    }
     out
 }
 
@@ -485,6 +497,22 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let stored_views = match r.word()? {
+        u32::MAX => None,
+        n => {
+            let n = n as usize;
+            let mut views = Vec::with_capacity(n.min(256));
+            for _ in 0..n {
+                let slot = u8::try_from(r.word()?).ok()?;
+                let at = match r.word()? {
+                    u32::MAX => None,
+                    at => Some(at),
+                };
+                views.push((slot, at));
+            }
+            Some(views)
+        }
+    };
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -497,6 +525,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_uavs,
         root_indexed_views,
         half_views,
+        stored_views,
         },
         made_by,
     ))
@@ -534,6 +563,7 @@ mod tests {
                 shift: 5,
             }],
             half_views: vec![(0, 8), (4, 0)],
+            stored_views: None,
         }
     }
 

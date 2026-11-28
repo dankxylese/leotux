@@ -1923,7 +1923,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, &t.host.half_views, compute);
+            let made = self.tables(list, &t.tables, &t.host.half_views, compute, t.stored.as_deref());
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2095,7 +2095,13 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(
+                    list,
+                    address,
+                    param,
+                    compute,
+                    writes && (!write_skip() || !t.stores || may_write(t.stored.as_deref(), slot, 0)),
+                ) {
                     return false;
                 }
             }
@@ -2951,7 +2957,7 @@ impl State {
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 let _ = crate::residency::take_staging_deferred();
-                readable(list, sampled.kind, view);
+                readable(list, sampled.kind, view, true);
                 crate::texture::PICKING.set(None);
             }
             // A staging buffer refused or put off (`crate::residency`) leaves
@@ -3696,7 +3702,13 @@ impl State {
         }
     }
 
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(
+        &mut self,
+        list: &HostList,
+        u: &UsedResource,
+        compute: bool,
+        stored: Option<&[(u8, Option<u32>)]>,
+    ) {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -3730,7 +3742,7 @@ impl State {
         TESTED_DEPTH.set((before.0, false));
         let view = host.mirror(index, handle, true);
         if let Some(view) = &view {
-            readable(list, u.kind, view);
+            readable(list, u.kind, view, may_write(stored, u.slot, u.table_offset_dwords));
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(view) {
                 host.texture_slot_tabled(index, true);
@@ -3783,6 +3795,7 @@ impl State {
         plan: &TablePlan,
         half: &[(u8, u32)],
         compute: bool,
+        stored: Option<&[(u8, Option<u32>)]>,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -3831,7 +3844,7 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                self.table_entry(list, &group.entries[e], compute, stored);
             }
         }
         let mut made = Few::default();
@@ -3923,7 +3936,7 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                        readable(list, u.kind, &view, may_write(stored, u.slot, u.table_offset_dwords));
                     }
                 }
                 for k in selected {
@@ -3934,7 +3947,7 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        readable(list, kind, &view, true);
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -4006,7 +4019,7 @@ impl State {
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            readable(list, kind, &view, true);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv {
@@ -4063,7 +4076,7 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            readable(list, kind, &view, true);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4861,7 +4874,61 @@ impl RecordHash {
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+/// Whether declarations of shader writes are narrowed to the views a shader's
+/// code stores through (`VICTORY_CARD_COMPARE_NARROW`, on by default;
+/// `=0` restores the older rule).
+///
+/// A draw declares the ranges it may write, and the card hashes every 64 KiB
+/// piece of them after every submission to find what changed (`CARD_COMPARE`).
+/// The declaration was made for every *view* a stage names as unordered
+/// access, once the stage's code could store anywhere: a heap view of 174 MB
+/// bound by a pass that writes a few hundred bytes elsewhere declared the
+/// whole heap written, in every submission that bound it, and the compare
+/// hashed it again each time. What the translator says the code stores
+/// through ([`victory_shader::emit::HostShader::stored_views`]) is narrower
+/// and still exact: a store names the descriptor it goes through, and no
+/// other view can be written by that code.
+///
+/// What it can be wrong about: a shader the translation could not pin down
+/// (code it does not decode, a descriptor picked per lane) declares
+/// everything, as before (`stored_views` is `None`), and a store through a
+/// raw address is unaffected (title memory, `crate::memory`).
+///
+/// Under diagnostics it can change while the title runs (`crate::ab`,
+/// `VICTORY_AB=10,VICTORY_CARD_COMPARE_NARROW`): the compare's cost is the
+/// card's clock line of the same run, and no side loses a write when it
+/// changes.
+pub(crate) fn narrow_declarations() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_COMPARE_NARROW") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COMPARE_NARROW").is_none_or(|v| v != "0"))
+}
+
+/// Whether a stage whose code stores through `stored` may write the view at
+/// `slot` (the descriptor `dwords` into its table; `0` for a root view):
+/// false only when the translation names the views it stores through and
+/// this is not one of them. True when it cannot tell.
+///
+/// A view within a descriptor's eight dwords of one the code stores through
+/// counts as stored through: the translation names a store's descriptor by
+/// the dword the load that brought it in starts at, and a descriptor that
+/// straddles such a load would otherwise be left out.
+fn may_write(stored: Option<&[(u8, Option<u32>)]>, slot: u8, dwords: u32) -> bool {
+    if !narrow_declarations() {
+        return true;
+    }
+    match stored {
+        None => true,
+        Some(views) => views.iter().any(|&(s, at)| {
+            s == slot && at.is_none_or(|at| at.abs_diff(dwords) < 8)
+        }),
+    }
+}
+
+fn readable(list: &HostList, kind: ResourceType, view: &View, write: bool) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -4873,9 +4940,19 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                // Narrowed only for a shader that can store somewhere
+                // (`VICTORY_WRITE_SKIP=0` declares every view whatever the
+                // code does, and `narrow_declarations` off with it).
+                if write || !STORES.get() || !write_skip() {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(address, len, 0);
+                    shadow.gpu_writes(list, address, len);
+                } else {
+                    // The code stores elsewhere: this range is only read, and
+                    // the card need not hash it (`narrow_declarations`).
+                    crate::shadow::CARD_KINDS[4].fetch_add(1, Ordering::Relaxed);
+                    crate::shadow::CARD_KINDS[5].fetch_add(len, Ordering::Relaxed);
+                }
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

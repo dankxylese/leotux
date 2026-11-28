@@ -555,6 +555,22 @@ fn carded(shadow: &Arc<Shadow>) {
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Since the last frame-rate line, what the compare of copies in the card's
+/// memory did, by the kind of declaration that asked for it: [0] pieces
+/// compared under a declaration that reaches the end of its copy (a root
+/// view, which has no size, or a view of the whole buffer) and [1] under a
+/// span that ends inside its copy; [2], [3] the pieces fetched under those
+/// (what the shaders wrote); [4] declarations left out because the shader's
+/// code cannot store through the view ([`crate::draw`]'s
+/// `VICTORY_CARD_COMPARE_NARROW`) and [5] their bytes — what the compare no
+/// longer hashes.
+pub(crate) static CARD_KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`CARD_KINDS`], taken.
+pub(crate) fn card_kinds() -> [u64; 6] {
+    [0, 1, 2, 3, 4, 5].map(|i| CARD_KINDS[i].swap(0, Ordering::Relaxed))
+}
+
 /// Bytes of buffer copies in the card's memory and in windows (for the
 /// memory pressure log, [`crate::residency`]).
 pub(crate) fn live_span_bytes() -> u64 {
