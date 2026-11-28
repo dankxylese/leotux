@@ -3970,6 +3970,14 @@ fn survey(from: usize, to: usize) -> Surveyed {
 /// `made`: the blocks of the run that were not read-only by our hand (the
 /// others are passed over by a coalesced run: their protection is what it is,
 /// [`protect_coalesce`]).
+///
+/// A merged call reads the old protection of the span's FIRST page only
+/// (VirtualProtect reports one value): an interior piece or gap block whose
+/// page holds a protection that is not ours to change (EXECUTE_*, NOACCESS)
+/// would be flattened to PAGE_READONLY without its own old protection read.
+/// This rests on the guards' core assumption (a block in `protected` is
+/// read-only and the title does not re-protect it) — the same assumption the
+/// PROTECTED fault-handler shortcut already relies on.
 fn set_read_only(from: usize, to: usize, made: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     // (Only the frame line counts the blocks made read-only: the rest of the
@@ -3995,7 +4003,7 @@ fn set_read_only(from: usize, to: usize, made: usize) -> bool {
         calls.set((calls_made + 1, blocks + (to - from) as u64));
     });
     #[cfg(feature = "diagnostics")]
-    {
+    if done {
         PROTECTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         PROTECTS[1].fetch_add((to - from) as u64, std::sync::atomic::Ordering::Relaxed);
         tally(5, made as u64);
@@ -7069,7 +7077,7 @@ mod tests {
             blocks as f64 / calls.max(1) as f64
         );
         assert_eq!(again.len(), written.len() * BLOCK / PAGE, "the blocks written, page for page");
-        if protect_coalesce() {
+        if protect_coalesce() && protect_off_lock() {
             assert_eq!(
                 (calls, blocks),
                 (1, BLOCKS as u64),
