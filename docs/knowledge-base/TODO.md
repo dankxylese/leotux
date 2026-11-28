@@ -26,7 +26,7 @@ QUEUED FOR LATER:
 ## El1xr ranked transfers (scratch/el1xr-scout.md, 2026-11-28; ms-per-day ranked)
 
 PORT FIRST:
-- [ ] PAGE_ASK (watch/page_ask.rs): 8-12 ms, 2-3 d, LOW risk — QueryWorkingSetEx for one page instead of VirtualQuery walking the run (the write-fault handler speedup). Needs a Wine-shaped analogue measurement.
+- [x] PAGE_ASK (watch/page_ask.rs): CLOSED 2026-11-28 — already mine, and inverted under Wine. My guarded fault path asks Windows nothing about what is there (one `VirtualProtect`; `watch.rs:4424-4440` is the rejected VirtualQuery-per-block experiment), and `BLOCK = PAGE` (`watch.rs:1443`) makes the alike-run of a faulting page itself — where `VirtualQuery` (1178 ns) is half `QueryWorkingSetEx` (2734 ns) under Wine 11.21 (measured in `apps/pageask-probe`; crossover ~8-64 MiB of uniform run). No switch added. Evidence: `logs/2026-11-28-page-ask.md`, `victory-7900xtx/docs/page-ask-probe.md`. Reopen only if protection runs (leotux-coalesce) put faults inside long uniform runs, or on a native-Windows host.
 - [ ] SKIP_WC_BACK + SKIP_WC_KEEP=1 MiB (wc_skip.rs): 5-7 ms, 3-4 d — large write-combining writes stay on the card, only <=1 MiB results fetched. Best ms/day.
 - [ ] FLICKER_CATCH (diagnostic): per-present luminance tiles + a per-frame counter ring + `table null:` with cause= and PNGs — the instrument that found their race; port early, it pays for the rest.
 

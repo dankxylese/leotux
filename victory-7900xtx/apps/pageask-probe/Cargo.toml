@@ -1,0 +1,22 @@
+[package]
+name = "pageask-probe"
+description = "Page-ask probe: QueryWorkingSetEx for one page against VirtualQuery's walk to the run's end, under Wine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Windows only, as the calls are Win32's; on Linux the crate is a stub that says
+# how to build and run it (as `seccommit-probe` has it).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true
