@@ -4835,6 +4835,12 @@ fn make_writable(blocks: &[usize]) -> bool {
 /// replaced was ours or already writable).
 fn writable_one(block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // (Tests only: one block's give-back refused after the others of its run
+    // came back — [`seams::arm_partial_give_back`].)
+    #[cfg(test)]
+    if seams::partial_give_back_one(block) {
+        return false;
+    }
     let mut old = 0;
     // SAFETY: blocks we made read-only; only their protection changes.
     let mut back = false;
@@ -4867,6 +4873,14 @@ fn writable_one(block: usize) -> bool {
 /// for a block at a time.
 fn writable_run(from: usize, to: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // (Tests only: a run's give-back refused over a block one of them is not
+    // to reach, so that `make_writable` asks for it a block at a time and one
+    // of those comes back — the part that came back of a group
+    // [`seams::arm_partial_give_back`] is for.)
+    #[cfg(test)]
+    if seams::partial_give_back_run(from, to) {
+        return false;
+    }
     let bytes = (to - from) * BLOCK;
     let mut old = 0;
     // SAFETY: blocks we made read-only; only their protection changes.
@@ -6605,6 +6619,12 @@ mod seams {
         static WRITE_AT: Cell<usize> = const { Cell::new(0) };
         /// The block whose give-back is to fail (0: none).
         static GIVE_BACK: Cell<usize> = const { Cell::new(0) };
+        /// The block whose give-back is to fail *after* the others of its run
+        /// came back (0: none): the run's call refused, then this block's
+        /// ([`partial_give_back_run`], [`partial_give_back_one`]) — a group
+        /// that comes back in part, which no bool of [`make_writable`]'s says
+        /// ([`arm_partial_give_back`]).
+        static PARTIAL: Cell<usize> = const { Cell::new(0) };
         /// The block `watched` is to say is the journal's (0: none).
         static WATCHED: Cell<usize> = const { Cell::new(0) };
         /// The calls `set_read_only` made on this thread, in order, by span in
@@ -6757,6 +6777,38 @@ mod seams {
         false
     }
 
+    /// One give-back of a run of blocks that comes back for part of it and not
+    /// one block's: the run's own call refused, as one over memory not ours is
+    /// ([`writable_run`]), and then, in the per-block fallback [`make_writable`]
+    /// makes of that, the blocks before this one given back and this one's own
+    /// call refused ([`writable_one`]). The state a group is left in when
+    /// Windows refuses one block of it: some of it writable, one read-only, and
+    /// `make_writable` answering false for the lot. One-shot.
+    pub(super) fn arm_partial_give_back(block: usize) {
+        PARTIAL.set(block);
+    }
+
+    /// [`arm_partial_give_back`]: whether the run `[from, to)` is the one
+    /// armed — not spent here: the block's own call is what spends it, in the
+    /// fallback the refused run sends `make_writable` to.
+    pub(super) fn partial_give_back_run(from: usize, to: usize) -> bool {
+        let block = PARTIAL.get();
+        block != 0 && (from..to).contains(&block)
+    }
+
+    /// [`arm_partial_give_back`]: whether this block's own give-back is the one
+    /// armed, one-shot — and what a refused call leaves: the bit out of
+    /// `PROTECTED` whatever Windows answers, the page as it was (read-only), as
+    /// [`give_back_fails`] leaves its blocks.
+    pub(super) fn partial_give_back_one(block: usize) -> bool {
+        if block != 0 && PARTIAL.get() == block {
+            PARTIAL.set(0);
+            super::PROTECTED.clear(block);
+            return true;
+        }
+        false
+    }
+
     /// `block` as the journal's block, for one test (`0` to disarm).
     pub(super) fn arm_watched(block: usize) {
         WATCHED.set(block);
@@ -6773,6 +6825,7 @@ mod seams {
         WIDENED.set(0);
         WRITE_AT.set(0);
         GIVE_BACK.set(0);
+        PARTIAL.set(0);
         WATCHED.set(0);
         IN_WINDOW.with(|armed| *armed.borrow_mut() = None);
         AFTER_CALL.with(|armed| *armed.borrow_mut() = None);
@@ -9011,6 +9064,246 @@ mod tests {
         );
         assert!(!this_clean && !other_clean, "no copy may trust the page, at either view");
         assert!(!this_published && !other_published, "nor answer from the journal there");
+    }
+
+    /// One give-back over a run of two blocks that comes back for one of them:
+    /// the run's own call refused, then the first block's own taken and the
+    /// second's refused ([`seams::arm_partial_give_back`]) — what a run is left
+    /// as when Windows refuses one block of it. A group is not a bool: `open`
+    /// says one, the block that is writable, and the copy paths go on with what
+    /// came back (`read_sparse`, `read_pieces`); the block it did not reach is
+    /// read-only still and *recorded*, so its own next fault is the handler's
+    /// to take.
+    #[test]
+    fn a_give_back_that_came_back_for_part_of_a_run_opens_only_what_came_back() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let (first, second) = (view / BLOCK, view / BLOCK + 1);
+        assert_eq!(
+            guard(view, view + SIZE),
+            Some(vec![first * BLOCK / PAGE, second * BLOCK / PAGE]),
+            "both blocks' pages, written"
+        );
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        assert!(PROTECTED.all(first, second + 1), "both read-only by our hand");
+        // The give-back of the pair, its second block's refused after the
+        // first's came back.
+        seams::arm_partial_give_back(second);
+        assert_eq!(
+            open(view, view + SIZE),
+            1,
+            "the block the give-back came back for, and only it: a group a call came back for in part \
+             is not all of it opened, and what is open is what the copy paths go on with"
+        );
+        assert!(writable(first * BLOCK), "the block that came back is writable");
+        assert_eq!(
+            protection_of(second * BLOCK),
+            PAGE_READONLY,
+            "and the block it did not reach, read-only still"
+        );
+        // (The state, read out of the lock before anything asserts on it: a
+        // failing assertion must not poison a shard's lock for the suite.)
+        let (bit, clean, recorded, came_back) = {
+            let g = Guards::lock(shard_of(second));
+            (
+                PROTECTED.all(second, second + 1),
+                g.clean.contains(second),
+                g.desynced.contains(&second),
+                g.desynced.contains(&first),
+            )
+        };
+        assert!(!bit, "no bit of ours over the block it did not reach: the give-back takes it with the call");
+        assert!(!clean, "and it is not noted clean");
+        assert!(!came_back, "the block the give-back came back for is not recorded as one left read-only");
+        assert!(
+            recorded,
+            "the block a run's give-back did not reach ({:#x}) is not recorded: its own next fault is \
+             declined, and no copy path is left anything to know it by",
+            second * BLOCK
+        );
+        // The title's write into it: taken on that record, as a single block's
+        // refused give-back is.
+        let at = second * BLOCK + 16;
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { (at as *mut u32).write(0x4D4D_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(
+            declined, 0,
+            "the write at {at:#x} was declined: the block it faulted on was left read-only with no record"
+        );
+        assert!(writable(at), "the store's block is writable, and by the guards' open");
+        assert!(
+            !guarded(second, |g| g.desynced.contains(&second)),
+            "the record the fallback opened the block on is not given up"
+        );
+    }
+
+    /// A block a cut left read-only, with the record of it and nothing else.
+    /// `title_memory_cut` for a 4 KiB range inside a guarded block — one of the
+    /// two of one view — takes that block out of the guards' hands and leaves
+    /// the pages as they are (the unmapping of the part is the host's to make).
+    /// What it must leave with it is the record: a page read-only with no entry,
+    /// no bit and nothing saying it is the guards' is a write declined. The
+    /// block the cut never reached keeps what the guards know of it — the record
+    /// is the block cut into, not the range — and a write into the cut block is
+    /// opened on the record or declined, never resumed onto a page read-only
+    /// still.
+    #[test]
+    fn a_block_a_cut_left_read_only_carries_the_record_a_write_there_is_taken_by() {
+        const SIZE: usize = 2 * BLOCK;
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let (kept, cut_block) = (view / BLOCK, view / BLOCK + 1);
+        let cut = view + BLOCK + 2 * CUT;
+        assert_eq!(
+            guard(view, view + SIZE),
+            Some(vec![view / PAGE, (view + BLOCK) / PAGE]),
+            "both blocks' pages, written"
+        );
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        assert!(guarded(cut_block, |g| g.protected.contains(cut_block) && g.clean.contains(cut_block)));
+        assert!(guarded(kept, |g| g.protected.contains(kept) && g.clean.contains(kept)));
+        // The discriminating precondition: page-aligned *inside* the second
+        // block, not at either end, where a block-granular clear would be the
+        // whole of it.
+        assert_eq!((cut - view) % CUT, 0, "the cut begins on a 4 KiB page");
+        assert_ne!((cut - view) % BLOCK, 0, "and inside a block, not at its edge");
+        assert!(cut + CUT < view + SIZE, "and ends inside it too");
+        // The runtime's own notification, inside the change it makes it in.
+        {
+            let _changing = title_memory_remapping();
+            title_memory_cut(view, SIZE, section, 0, cut, CUT);
+        }
+        let (protected, clean, bit, recorded) = {
+            let g = Guards::lock(shard_of(cut_block));
+            (
+                g.protected.contains(cut_block),
+                g.clean.contains(cut_block),
+                PROTECTED.all(cut_block, cut_block + 1),
+                g.desynced.contains(&cut_block),
+            )
+        };
+        assert!(!protected && !clean, "the notification took the cut block out of the guards' hands");
+        assert!(!bit, "and its bit with it");
+        assert_eq!(
+            protection_of(cut_block * BLOCK),
+            PAGE_READONLY,
+            "read-only still: the unmapping of the part is the host's to make"
+        );
+        assert!(
+            recorded,
+            "the block a cut left read-only ({:#x}) is not recorded: the write after it is declined, and \
+             nothing says the page there is the guards' to open (protected={protected}, clean={clean}, \
+             bit={bit})",
+            cut_block * BLOCK
+        );
+        // (The block the cut did not reach keeps its entry and its cleanness:
+        // the record is the block cut into, not the range.)
+        assert!(
+            guarded(kept, |g| g.protected.contains(kept) && g.clean.contains(kept)),
+            "the block beside the cut lost its guard entry or its cleanness to a cut that never reached it"
+        );
+        // A page of the cut block that stays, written: opened on the record, or
+        // declined — the block is one a part of which the host has unmapped, and
+        // a give-back of it as one block may be refused (`read_only_block` asks
+        // the whole block). Nothing is resumed onto a page read-only still.
+        let at = cut_block * BLOCK + 4 * CUT;
+        assert!(at < (cut_block + 1) * BLOCK, "the page written is inside the cut block");
+        assert_ne!(at / CUT, cut / CUT, "and not the page the title unmapped");
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { (at as *mut u32).write(0x6B6B_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        assert!(
+            declined != 0 || writable(at),
+            "the write at {at:#x} went on with the cut block ({:#x}) left as it was: no record, no open, a \
+             store onto a page that is not writable",
+            cut_block * BLOCK
+        );
+    }
+
+    /// A page shown at two addresses, guarded, noted clean and in the journal at
+    /// both, and a cut inside the block of one of them: `title_memory_cut` takes
+    /// that block out of the guards' hands — and the page's *other* view cannot
+    /// stay clean or published. The bytes a copy there holds are of a page the
+    /// title has unmapped a part of, and a write into that part through the
+    /// other view lands with no fault at all.
+    #[test]
+    fn a_cut_inside_a_page_shown_twice_leaves_no_view_of_it_clean() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        const SIZE: usize = 2 * BLOCK;
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let views = std::sync::Arc::new(std::sync::Mutex::new(Views::take(section, &[(view, SIZE)])));
+        // A second view of the section's second block, at an address of the
+        // OS's choosing: the page the cut is made in, shown twice.
+        // SAFETY: another view of the section; the `Views` of this test unmaps
+        // it.
+        let two = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize };
+        assert_ne!(two, 0, "a second view");
+        forget_test_range(two, BLOCK);
+        views.lock().unwrap_or_else(|e| e.into_inner()).views.push((two, BLOCK));
+        // (Both views told to the census again: the late address's forget takes
+        // the entry of whichever view it overlapped.)
+        crate::inplace::views_gone(view, SIZE);
+        crate::inplace::title_memory_view(view, SIZE, section, 0);
+        crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
+        let other = two / BLOCK;
+        // The other view's own asking: read-only by the guards' hand, clean, and
+        // its page in the journal — a copy of it is current there.
+        assert!(guard(two, two + BLOCK).is_some(), "the page, at its other view");
+        assert!(
+            guarded(other, |g| g.protected.contains(other) && g.clean.contains(other)),
+            "read-only by our hand, and clean"
+        );
+        publish(&[other]);
+        assert!(PUBLISHED.any(other, other + 1), "and its page is in the journal");
+        // The whole view taken with it (the page's other view is covered by the
+        // asking above), and the cut inside that page's block.
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        let cut_block = view / BLOCK + 1;
+        let cut = view + BLOCK + 2 * CUT;
+        assert_eq!(cut_block, cut / BLOCK, "the cut is inside the second block");
+        assert_eq!((cut - view) % CUT, 0, "on a 4 KiB page");
+        assert_ne!((cut - view) % BLOCK, 0, "and inside the block, not at its edge");
+        {
+            let _changing = title_memory_remapping();
+            title_memory_cut(view, SIZE, section, 0, cut, CUT);
+        }
+        let (protected, clean, bit) = {
+            let g = Guards::lock(shard_of(cut_block));
+            (
+                g.protected.contains(cut_block),
+                g.clean.contains(cut_block),
+                PROTECTED.all(cut_block, cut_block + 1),
+            )
+        };
+        assert!(!protected && !clean && !bit, "the cut block is out of the guards' hands");
+        // The page's other view is not left trusting it.
+        let (other_clean, other_published) = (
+            guarded(other, |g| g.clean.contains(other)),
+            PUBLISHED.any(other, other + 1),
+        );
+        assert!(
+            !other_clean,
+            "the page was unmapped in part at {cut:#x} and its other view ({:#x}) is still noted clean: a \
+             copy keeps the bytes from before the unmapping, and a write into it through that view lands \
+             with no fault",
+            other * BLOCK
+        );
+        assert!(
+            !other_published,
+            "and the journal still answers for that view ({:#x}): the same write, one asking later",
+            other * BLOCK
+        );
     }
 
     /// A block is only partly what the runtime takes away: `title_memory_cut`
