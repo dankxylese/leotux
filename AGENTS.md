@@ -110,8 +110,20 @@ Shard runs write `index.part*.json`; merge them into `index.json` with `--merge`
 
 ### /resume
 1. Read the 3 most recent session logs in `docs/knowledge-base/logs/`
-2. Summarize current state and what's left to do
-3. Do not read source files as part of this process
+2. Read `docs/knowledge-base/TODO.md` IN FULL (the engineering queue: in-flight, ranked transfers, queued-for-later)
+3. Read `docs/knowledge-base/closed-paths.md` (what has been tried and closed with evidence — do not re-litigate these)
+4. Summarize current state and what's left to do
+5. Do not read source files as part of this process
+
+### Key files (read as needed; they persist across sessions)
+
+- `docs/knowledge-base/TODO.md` — the engineering queue: in-flight work, ranked fork transfers, queued-for-later items. Update it when items complete or new ones are found.
+- `docs/knowledge-base/closed-paths.md` — the closed and isolated performance paths (probes, theory-fleet verdicts, reverts with reasons, the frame's cost structure, the GPU floor). Check before starting any performance work to avoid re-treading a closed path.
+- `docs/knowledge-base/logs/` — per-session logs (what was done, decisions, pending items). The most recent 3 are the context for /resume.
+- `victory-7900xtx/docs/f-probe.md` — the in-place-memory probe (section imports fail; only private VirtualAlloc works).
+- `victory-7900xtx/docs/kernel-watch-probe.md` — the kernel dirty-bit probe (no usable written bit for ordinary title memory; the guards' fault model stays) and the run70/75 coalescing crash analysis.
+- `victory-7900xtx/docs/page-ask-probe.md` — the PAGE_ASK assessment (already mine; VirtualQuery is cheaper than QueryWorkingSetEx under Wine).
+- Scout/theory reports live in `/home/manse/.hermes/cache/scratch/` (el1xr-scout.md, omega-scout.md, foxhound-scout.md, kport-scout.md, rtx-scout.md, alpha-scout.md, lite-scout.md, theory-*.md, f1-design.md, verify-*.md) — the detailed mechanisms behind the TODO's ranked items.
 
 ### /save
 1. Create a session log at `docs/knowledge-base/logs/YYYY-MM-DD-description.md`
