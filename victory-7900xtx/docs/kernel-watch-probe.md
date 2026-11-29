@@ -173,3 +173,26 @@ frame arrive as 445 calls — ~2 blocks a run — so their bill is calls, not by
 Wine's mapping-list walk that makes a call 138 µs in the title's process. Coalescing the
 cold blocks' runs across a shard (they are scattered by the allocator, not by need) is worth
 measuring before any kernel bit is asked for.
+
+## 2026-11-29: the off-lock fallback and the reviewed coalescing re-land
+
+The run70/run75 crash was not specific to a merged call. A title write could open a block while
+`VirtualProtect(PAGE_READONLY)` was in flight; the call then landed after the open and left the
+block read-only with neither `PROTECTED` nor `g.protected`. The next write was declined.
+
+The handler now carries exact `IN_FLIGHT` + `g.desynced` provenance for that sequence. It opens
+only a committed, whole-64-KiB, non-image view block left exactly `PAGE_READONLY`; title-owned
+read-only pages and foreign/held/absent/kernel/journal/left-alone memory stay refused. A failed
+give-back is recorded and is never resumed. If the physical page has several views, every view
+is invalidated and opened under one `ViewsStep`, or the current store is refused. A free also
+clears a desynced-only record so it cannot authorise a later page at the recycled address.
+
+`VICTORY_PROTECT_COALESCE` is on by default (`=0`: one call per piece). Selection and claiming
+happen under the shard lock before the off-lock call: every block of the actual merged span,
+including clean gaps, is claimed by that one asking. Aliased or already-claimed blocks split the
+span. Post-call give-back clears `clean`/`PUBLISHED`; a refused give-back leaves `desynced` for
+the fallback. The earlier lock-held merge was not sufficient and is not the crash fix.
+
+Master merge `21b2742b`: 497 passed / 0 failed / 41 ignored, serial under Wine; both kill
+switches checked. No prologue run or fps result has been measured for this version. The runtime
+A/B must also watch the new per-gap alias-census cost and per-block give-back on aborted spans.
