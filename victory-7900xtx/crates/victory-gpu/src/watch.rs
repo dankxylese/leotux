@@ -9392,16 +9392,15 @@ mod tests {
         );
     }
 
-    /// A block a cut left read-only, with the record of it and nothing else.
-    /// `title_memory_cut` for a 4 KiB range inside a guarded block — one of the
-    /// two of one view — takes that block out of the guards' hands and leaves
-    /// the pages as they are (the unmapping of the part is the host's to make).
-    /// What it must leave with it is the record: a page read-only with no entry,
-    /// no bit and nothing saying it is the guards' is a write declined. The
-    /// block the cut never reached keeps what the guards know of it — the record
-    /// is the block cut into, not the range — and a write into the cut block is
-    /// opened on the record or declined, never resumed onto a page read-only
-    /// still.
+    /// A block a cut takes in part: `title_memory_cut` for a 4 KiB range inside
+    /// one of the two guarded blocks of one view. What stays of it is not the
+    /// host's to leave read-only and unowned: the block is given back at every
+    /// view of its page (the machinery a write there is opened by,
+    /// [`open_every_view`]) — or, where Windows refuses, left read-only *with
+    /// the record* its next fault is taken by ([`Guards::desynced`]). The block
+    /// the cut never reached keeps its entry and its cleanness — it is the
+    /// block, not the range — and a write into the cut block's surviving page
+    /// is never resumed onto a page read-only still.
     #[test]
     fn a_block_a_cut_left_read_only_carries_the_record_a_write_there_is_taken_by() {
         const SIZE: usize = 2 * BLOCK;
@@ -9430,27 +9429,23 @@ mod tests {
             let _changing = title_memory_remapping();
             title_memory_cut(view, SIZE, section, 0, cut, CUT);
         }
-        let (protected, clean, bit, recorded) = {
+        let (protected, clean, bit, recorded, given_back) = {
             let g = Guards::lock(shard_of(cut_block));
             (
                 g.protected.contains(cut_block),
                 g.clean.contains(cut_block),
                 PROTECTED.all(cut_block, cut_block + 1),
                 g.desynced.contains(&cut_block),
+                writable(cut_block * BLOCK),
             )
         };
         assert!(!protected && !clean, "the notification took the cut block out of the guards' hands");
         assert!(!bit, "and its bit with it");
-        assert_eq!(
-            protection_of(cut_block * BLOCK),
-            PAGE_READONLY,
-            "read-only still: the unmapping of the part is the host's to make"
-        );
         assert!(
-            recorded,
-            "the block a cut left read-only ({:#x}) is not recorded: the write after it is declined, and \
-             nothing says the page there is the guards' to open (protected={protected}, clean={clean}, \
-             bit={bit})",
+            given_back || recorded,
+            "the block a cut left ({:#x}) is neither writable nor recorded: read-only with no entry, no bit and \
+             nothing saying it is the guards' to open — a write there is declined, as run76's was at \
+             0x8a1fffe8 (protected={protected}, clean={clean}, bit={bit})",
             cut_block * BLOCK
         );
         // (The block the cut did not reach keeps its entry and its cleanness:
@@ -9477,6 +9472,212 @@ mod tests {
              store onto a page that is not writable",
             cut_block * BLOCK
         );
+    }
+
+    /// A block the host has *actually* unmapped a view of in part — the shape
+    /// the notification of the test above only announces: a view, its whole
+    /// mapped into a placeholder, taken away and split, and the two parts the
+    /// title keeps mapped again with a hole between them (`xmem`'s cut,
+    /// `join_views`/`split`). What stays is read-only by our hand still and
+    /// carries the record of an open that could not give it back.
+    ///
+    /// A block-granular `VirtualProtect` cannot cover that: the hole is not
+    /// committed. So the give-back is made a committed region at a time
+    /// ([`writable_regions`]) and the record is acted on only where every
+    /// region of the block is a view of the title's, read-only
+    /// ([`read_only_block`]) — the write is taken, the hole is left a hole, and
+    /// a genuine refusal fails closed. Where the host will not take a view away
+    /// into a placeholder and split it, the case cannot be built and says so:
+    /// nothing here claims a hole was exercised then.
+    #[test]
+    fn a_block_the_host_has_unmapped_in_part_is_given_back_by_its_regions() {
+        use windows_sys::Win32::System::Memory::{
+            MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+            MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MapViewOfFile3, UnmapViewOfFile, UnmapViewOfFile2, VirtualFree,
+            VirtualQuery,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let block_view = placeholder(1);
+        let section = unsafe {
+            // SAFETY: a pagefile section of one block, unmapped into the
+            // placeholder.
+            let section = windows_sys::Win32::System::Memory::CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                BLOCK as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            assert_eq!(
+                MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    block_view as *const _,
+                    0,
+                    BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0
+                )
+                .Value as usize,
+                block_view,
+                "the block's view, in the placeholder"
+            );
+            section
+        };
+        // (What the host does when the title unmaps the view and maps the parts
+        // it keeps again: the whole taken away into its placeholder, the
+        // placeholder split, and two views of what stays with a hole between.)
+        let split = unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: block_view as *mut _,
+                },
+                MEM_PRESERVE_PLACEHOLDER,
+            ) != 0
+                // (The suffix off first, then the hole out of what is left: the
+                // three placeholders the parts are mapped into.)
+                && VirtualFree((block_view + 4 * CUT) as *mut _, BLOCK - 4 * CUT, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+                    != 0
+                && VirtualFree((block_view + 2 * CUT) as *mut _, 2 * CUT, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0
+        };
+        if !split {
+            // (This host will not take a view apart: the block with a hole is
+            // not built, and nothing here claims it was.)
+            eprintln!("a view will not be unmapped in part and split here: the hole is not exercised");
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: block_view as *mut _,
+                });
+                VirtualFree(block_view as *mut _, 0, MEM_RELEASE);
+                windows_sys::Win32::Foundation::CloseHandle(section);
+            }
+            forget_guard_state(block_view / BLOCK, (block_view + BLOCK).div_ceil(BLOCK));
+            return;
+        }
+        // (The two parts the title keeps, mapped again: what stays of the block
+        // is views of it and the hole between.)
+        let parts = unsafe {
+            (
+                MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    block_view as *const _,
+                    0,
+                    2 * CUT,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+                .Value as usize,
+                MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (block_view + 4 * CUT) as *const _,
+                    (4 * CUT) as u64,
+                    BLOCK - 4 * CUT,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+                .Value as usize,
+            )
+        };
+        /// (The two views and the hole, unmapped and released however the test
+        /// ends.)
+        struct Apart {
+            section: usize,
+            parts: [(usize, usize); 2],
+            hole: usize,
+        }
+        impl Drop for Apart {
+            fn drop(&mut self) {
+                use windows_sys::Win32::System::Memory::{
+                    MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, UnmapViewOfFile2, VirtualFree,
+                };
+                // SAFETY: our views (each its own placeholder's) taken away into
+                // them and the three placeholders released; the section's last
+                // reference.
+                unsafe {
+                    for (at, _) in self.parts {
+                        UnmapViewOfFile2(
+                            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                            MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ },
+                            MEM_PRESERVE_PLACEHOLDER,
+                        );
+                        VirtualFree(at as *mut _, 0, MEM_RELEASE);
+                    }
+                    VirtualFree(self.hole as *mut _, 0, MEM_RELEASE);
+                    windows_sys::Win32::Foundation::CloseHandle(self.section as *mut _);
+                }
+                forget_guard_state(self.parts[0].0 / BLOCK, (self.parts[0].0 + BLOCK).div_ceil(BLOCK));
+            }
+        }
+        let apart = Apart {
+            section: section as usize,
+            parts: [(parts.0, 2 * CUT), (parts.1, BLOCK - 4 * CUT)],
+            hole: block_view + 2 * CUT,
+        };
+        assert_eq!((apart.parts[0].0, apart.parts[1].0), (block_view, block_view + 4 * CUT), "the two parts");
+        let block = block_view / BLOCK;
+        // (Read-only by our hand, region at a time: one call over the block
+        // would be refused, the hole between the views.)
+        for (at, len) in apart.parts {
+            let mut old = 0;
+            // SAFETY: our views; only their protection changes.
+            assert_ne!(
+                unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, PAGE_READONLY, &mut old) },
+                0,
+                "the part at {at:#x}, read-only"
+            );
+        }
+        // (The record an open leaves where a give-back did not come back.)
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.desynced.insert(block);
+        }
+        assert!(
+            !PROTECTED.all(block, block + 1),
+            "no bit of ours over a block it could not give back"
+        );
+        let at = block_view + 4 * CUT + 16;
+        assert_eq!(protection_of(at), PAGE_READONLY, "read-only by our hand");
+        let probe = DecliningProbe::arm(block_view, block_view + BLOCK);
+        // SAFETY: the view's page, opened by the handler.
+        unsafe { (at as *mut u32).write(0x4848_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        // (The whole block is no longer one region, and the give-back of it was
+        // asked for as one: taken a committed region at a time.)
+        assert_eq!(
+            declined, 0,
+            "the write at {at:#x} was declined: the block is two views and a hole, and the give-back was asked \
+             for the block"
+        );
+        assert!(writable(at), "the part written is writable");
+        assert!(
+            writable(block_view),
+            "the block's other part is not writable: the give-back did not cover every region of it"
+        );
+        // (The hole is left alone: nothing of the title's is there to make
+        // writable.)
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: plain data filled in by the query.
+        unsafe { VirtualQuery((block_view + 2 * CUT) as *const _, &mut info, size_of_val(&info)) };
+        assert_eq!(info.State, MEM_RESERVE, "the hole the host left is committed or gone: {:#x}", block_view + 2 * CUT);
+        assert!(
+            !guarded(block, |g| g.desynced.contains(&block)),
+            "the record the give-back was taken by is not given up"
+        );
+        drop(apart);
     }
 
     /// A page shown at two addresses, guarded, noted clean and in the journal at
