@@ -6913,6 +6913,18 @@ mod tests {
             forget_test_range(at, PAGE);
             PrivatePage(at)
         }
+
+        /// A page of our own at `at`, which the OS has just given out again —
+        /// the title's own memory where a view was. Not [`PrivatePage::take`]'s
+        /// `forget_test_range`: what the guards noted of that address is what
+        /// this is for.
+        fn reclaim(at: usize) -> PrivatePage {
+            // SAFETY: the address is free (the view of it was unmapped) and the
+            // page is ours, freed when this goes.
+            let got = unsafe { VirtualAlloc(at as *const _, PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+            assert_eq!(got, at, "the address given out again");
+            PrivatePage(at)
+        }
     }
 
     impl Drop for PrivatePage {
@@ -9520,6 +9532,56 @@ mod tests {
         assert_declined(&probe, at + 8);
         drop(probe);
         // (The page is freed and forgotten with `page`, assertions or not.)
+    }
+
+    /// The same refusal for a page the OS gives out again where a view was:
+    /// a block whose only note was the record of an open that raced a call
+    /// (`desynced`) — the window's real state, no state put by hand — is freed
+    /// ([`title_memory_freed`]), and the page the title puts there itself, made
+    /// read-only exactly, is not opened on the record of the page that was
+    /// there.
+    ///
+    /// (`title_memory_freed` decides what it has to clear from `protected`,
+    /// `absent`, `foreign` and `aliased` alone: a block whose only mark is
+    /// `desynced` returns before `forget_opened` is reached, and the record
+    /// outlives the page it was made for.)
+    #[test]
+    fn a_freed_block_keeps_no_record_for_the_page_the_title_puts_there() {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        let _seams = seams::armed();
+        let (mut views, view, gap) = window_left_read_only();
+        let (protected, clean) = {
+            let g = Guards::lock(shard_of(gap));
+            (g.protected.contains(gap), g.clean.contains(gap))
+        };
+        assert!(!protected && !clean, "the fixture's state: no entry of ours");
+        assert!(!PROTECTED.all(gap, gap + 1), "and no bit of ours");
+        assert!(guarded(gap, |g| g.desynced.contains(&gap)), "and the record");
+        // (The title takes the view away — the mapping is gone before it tells
+        // the guards the memory is freed — and the `Views` it came from keeps
+        // only the section, which has no view left to unmap.)
+        views.views.clear();
+        // SAFETY: the fixture's view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        title_memory_freed(gap * BLOCK, BLOCK);
+        assert!(
+            !guarded(gap, |g| g.desynced.contains(&gap)),
+            "a freed block keeps the record of the page that was there"
+        );
+        // (The address is the title's again: private memory of its own, made
+        // read-only — no view, nothing of ours to open.)
+        let page = PrivatePage::reclaim(gap * BLOCK);
+        let mut old = 0;
+        // SAFETY: the page is ours; only its protection changes.
+        assert_ne!(unsafe { VirtualProtect(page.0 as *const _, PAGE, PAGE_READONLY, &mut old) }, 0);
+        assert_eq!(protection_of(page.0), PAGE_READONLY, "read-only exactly");
+        let probe = DecliningProbe::arm(page.0, page.0 + PAGE);
+        // SAFETY: the page, opened by the probe once the guards decline.
+        unsafe { ((page.0 + 8) as *mut u32).write(0x7777_7777) };
+        let declined = probe.declined();
+        drop(probe);
+        drop(page);
+        assert_eq!(declined, 1, "a page the title made read-only was opened on a freed block's record");
     }
 
     /// A page the title made inaccessible: read-only for a reason that is not
