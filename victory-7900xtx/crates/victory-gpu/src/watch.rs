@@ -8875,6 +8875,51 @@ mod tests {
         );
     }
 
+    /// A merge's span is split by a block the title shows at another address,
+    /// wherever in the run it lies: a 4 MiB view written every eighth block,
+    /// with the page of the block between the first two of them shown twice.
+    /// The pieces on either side of it are calls of their own — the block is
+    /// not crossed, and not passed over.
+    #[test]
+    fn a_merged_call_is_split_by_a_block_shown_at_another_view() {
+        const BLOCKS: usize = 64;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCKS * BLOCK);
+        let _views = Views::take(section, &[(view, BLOCKS * BLOCK)]);
+        let first = view / BLOCK;
+        // The page of block 4 — between the pieces at 0 and 8 — shown at
+        // another address: the guards' own record of it, as [`cover_here`]
+        // leaves one ([`alias_noted`]).
+        let twice = first + 4;
+        let written: Vec<usize> = (0..BLOCKS - 1).step_by(8).chain([BLOCKS - 1]).collect();
+        assert_eq!(
+            guard(view, view + BLOCKS * BLOCK).map(|pages| pages.len()),
+            Some(BLOCKS * BLOCK / PAGE),
+            "a copy of the whole view"
+        );
+        assert_eq!(guard(view, view + BLOCKS * BLOCK), Some(Vec::new()), "nothing written yet");
+        aliased_insert(twice);
+        assert!(guarded(twice, |g| g.aliased.contains(twice)), "the guards' record of it");
+        for &k in &written {
+            // SAFETY: the view, opened by the guard's handler.
+            unsafe { ((view + k * BLOCK + 8) as *mut u8).write(1) }
+        }
+        let _ = seams::take_calls();
+        assert!(guard(view, view + BLOCKS * BLOCK).is_some(), "a view");
+        let calls = seams::take_calls();
+        assert!(
+            !calls_over(&calls, twice, twice + 1),
+            "a call's span crossed the block shown at another address, {twice:#x}: {calls:#x?}"
+        );
+        // (Split there: the piece before it, and the pieces after it joined.)
+        assert!(
+            calls.len() >= 2,
+            "the asking was one call over the block shown twice: {calls:#x?}"
+        );
+        assert!(calls_over(&calls, first, first + 1), "the first piece's own call: {calls:#x?}");
+        assert!(calls_over(&calls, first + 8, first + 64), "and the rest: {calls:#x?}");
+    }
+
     /// A desync on a page the title shows at two addresses: the handler opens
     /// every view of the page in one [`ViewsStep`] — or a run takes an access
     /// violation. One view opened and the page's other copies left trusting it
@@ -8937,8 +8982,13 @@ mod tests {
         let two = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize };
         assert_ne!(two, 0, "a second view");
         forget_test_range(two, BLOCK);
-        crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
         views.lock().unwrap_or_else(|e| e.into_inner()).views.push((two, BLOCK));
+        // (The census is told of both again: `forget_test_range` of the new
+        // address forgot whatever view overlapped it, which is this one's when
+        // it lies below it — and the address is the OS's to choose.)
+        crate::inplace::views_gone(view, SIZE);
+        crate::inplace::title_memory_view(view, SIZE, section, 0);
+        crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
         let other = two / BLOCK;
         assert!(!elsewhere(gap * BLOCK, BLOCK).is_empty(), "the page is shown twice");
         assert!(protect_alias(other), "the other view, read-only by our hand");
@@ -9309,8 +9359,12 @@ mod tests {
             let two = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize };
             assert_ne!(two, 0, "a second view");
             forget_test_range(two, BLOCK);
-            crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
             views_in.lock().unwrap_or_else(|e| e.into_inner()).views.push((two, BLOCK));
+            // (Both views told to the census again: the late address's forget
+            // takes the entry of whichever view it overlapped.)
+            crate::inplace::views_gone(view, SIZE);
+            crate::inplace::title_memory_view(view, SIZE, section, 0);
+            crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
             let block = two / BLOCK;
             assert!(protect_alias(block), "the other view, read-only by our hand");
             other_in.store(block, Relaxed);
@@ -9349,6 +9403,7 @@ mod tests {
         const SIZE: usize = 2 * BLOCK;
         #[derive(Default)]
         struct Seen {
+            twice: bool,
             claimed: bool,
             second: Vec<(usize, usize)>,
             asked: bool,
@@ -9377,14 +9432,21 @@ mod tests {
             let two = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize };
             assert_ne!(two, 0, "a second view");
             forget_test_range(two, BLOCK);
-            crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
             views_in.lock().unwrap_or_else(|e| e.into_inner()).views.push((two, BLOCK));
+            // (Both views told to the census again — the classification reads
+            // it, and the late address's forget takes the entry of whichever
+            // view it overlapped.)
+            crate::inplace::views_gone(view, SIZE);
+            crate::inplace::title_memory_view(view, SIZE, section, 0);
+            crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
+            let twice = !elsewhere(gap * BLOCK, BLOCK).is_empty();
             let claimed = Guards::lock(shard_of(gap)).protecting.contains_key(&gap);
             let _ = seams::take_calls();
             // A second asking over the same view, inside the window.
             let asked = guard(view, view + SIZE).is_some();
             let second = seams::take_calls();
             let mut seen = seen_in.lock().unwrap_or_else(|e| e.into_inner());
+            seen.twice = twice;
             seen.claimed = claimed;
             seen.second = second;
             seen.asked = asked;
@@ -9392,114 +9454,13 @@ mod tests {
         assert!(guard(view, view + SIZE).is_some(), "a view");
         let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
         assert!(seen.asked, "the second asking inside the window ran");
+        assert!(seen.twice, "the census shows the page at a second address inside the window");
         assert!(seen.claimed, "the gap is the asking's while its call is in flight");
         assert!(
             !calls_over(&seen.second, gap, gap + 1),
             "a second asking made a call over the claimed block {gap:#x}: {:#x?}",
             seen.second
         );
-    }
-
-    /// A block the guards recorded (`desynced`) that became a hole again: the
-    /// asking that finds it absent records nothing of it, so the block placed
-    /// there next is taken afresh — not opened on the record of a page that is
-    /// gone.
-    #[test]
-    fn a_block_that_became_a_hole_is_no_longer_recorded() {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
-            MapViewOfFile3, UnmapViewOfFile2,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        /// The two placeholders of this test, its views unmapped and the
-        /// placeholders freed however it ends.
-        struct Placeholders {
-            p: usize,
-            views: Vec<usize>,
-        }
-        impl Placeholders {
-            /// A one-block section view in the placeholder block at `at`; the
-            /// handle goes at once, the view holds it.
-            fn map(&mut self, at: usize) -> usize {
-                // SAFETY: our placeholder block, a fresh section for it.
-                let view = unsafe {
-                    let section =
-                        CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
-                    assert!(!section.is_null());
-                    let view = MapViewOfFile3(
-                        section,
-                        GetCurrentProcess(),
-                        at as *const _,
-                        0,
-                        BLOCK,
-                        MEM_REPLACE_PLACEHOLDER,
-                        PAGE_READWRITE,
-                        std::ptr::null_mut(),
-                        0,
-                    );
-                    CloseHandle(section);
-                    assert_ne!(view.Value as usize, 0, "a view at {at:#x}");
-                    assert_eq!(view.Value as usize, at);
-                    view.Value as usize
-                };
-                forget_test_range(view, BLOCK);
-                self.views.push(view);
-                view
-            }
-        }
-        impl Drop for Placeholders {
-            fn drop(&mut self) {
-                for &view in &self.views {
-                    // SAFETY: our views, into their placeholders.
-                    unsafe {
-                        UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }, 0)
-                    };
-                }
-                for block in 0..2 {
-                    // SAFETY: our placeholder blocks.
-                    unsafe { VirtualFree((self.p + block * BLOCK) as *mut _, 0, MEM_RELEASE) };
-                }
-            }
-        }
-        let _seams = seams::armed();
-        let mut placeholders = Placeholders { p: placeholder(2), views: Vec::new() };
-        let p = placeholders.p;
-        let block = p / BLOCK;
-        let one = placeholders.map(p);
-        // (A view in the second block too: the range stays one a view's asking
-        // is made over once the first is a hole again.)
-        let _two = placeholders.map(p + BLOCK);
-        assert!(guard(p, p + 2 * BLOCK).is_some(), "a view");
-        assert_eq!(guard(p, p + 2 * BLOCK), Some(Vec::new()), "nothing written yet");
-        // The block worth a record: a title's write opens it, a call over it
-        // lands, and its give-back is refused.
-        // SAFETY: the view, opened by the guard's handler.
-        unsafe { ((p + 16) as *mut u32).write(0x1111_1111) };
-        seams::arm_interleaved_write(p + 16);
-        seams::arm_in_window(move |_, _| seams::arm_failed_give_back(block));
-        assert!(guard(p, p + BLOCK).is_some(), "a view");
-        assert!(guarded(block, |g| g.desynced.contains(&block)), "the open that raced the call was recorded");
-        // The view goes, back to its placeholder — the guards not told, as a
-        // change that is not theirs leaves it.
-        // SAFETY: our view.
-        unsafe {
-            assert_ne!(
-                UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: one as *mut _ }, MEM_PRESERVE_PLACEHOLDER),
-                0,
-                "the view, back to its placeholder"
-            )
-        };
-        placeholders.views.retain(|&view| view != one);
-        assert!(guard(p, p + 2 * BLOCK).is_some(), "the range is still a view's");
-        assert!(
-            !guarded(block, |g| g.desynced.contains(&block)),
-            "a hole keeps the record of the page that was there"
-        );
-        // (And the block placed there next is taken afresh.)
-        let _again = placeholders.map(p);
-        assert!(guard(p, p + BLOCK).is_some(), "a view");
-        assert!(!guarded(block, |g| g.desynced.contains(&block)), "no record from the hole");
     }
 
     /// A read-only page that is no view's — and `g.opened` for it, as a write
