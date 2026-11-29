@@ -54,7 +54,13 @@ old census. `9fbd6a0c` preserves only newly created refusal records across that
 cleanup, and only for owned regions still read-only. The success regression failed
 at the stale-bit assertion; the refusal regression then failed at the erased-record
 assertion before its fix and now completes a real handler write. Ordinary copy
-opens do not gain a range scan.
+opens do not gain a range scan. `aecbb4dd` makes old-record filtering uniform
+across segments and evaluates ownership before census cleanup; the extra record
+snapshot runs only when a bit-only recovery exists.
+
+The final full GPU run initially hit the previously seen resting-view stress
+failure. It passed in isolation and the complete rerun was green, matching the
+established handling for that test.
 
 ## Gates and artifacts
 
