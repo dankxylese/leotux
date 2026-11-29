@@ -2634,6 +2634,12 @@ impl Iterator for BitsOf {
 /// frame opened 880 blocks (run faults-1). A write through one left as it was
 /// faults, and opens it.
 fn open_one_view() -> bool {
+    // (Tests only: the switch is read once for the process, and a fixture of
+    // the page's other views needs the open to take them — [`seams::arm_open_one_view`].)
+    #[cfg(test)]
+    if let Some(one) = seams::open_one_view_in_test() {
+        return one;
+    }
     crate::toggled!("VICTORY_OPEN_ONE_VIEW")
 }
 
@@ -6669,6 +6675,22 @@ mod seams {
         /// the span's call answers "no", as a page it may not change does, and
         /// what the asking took is left for the give-back ([`call_refused`]).
         static REFUSED: Cell<usize> = const { Cell::new(0) };
+        /// [`open_one_view`] for one test (`None`: as the switch has it): the
+        /// switch itself is read once for the process, and a fixture of a
+        /// page's other views needs the open to take them.
+        static ONE_VIEW: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// [`open_one_view`] as the test arming it would have the switch: `false`
+    /// opens the page's other views with the one written
+    /// (`VICTORY_OPEN_ONE_VIEW=0`'s way, one give-back a shard).
+    pub(super) fn arm_open_one_view(one: bool) {
+        ONE_VIEW.set(Some(one));
+    }
+
+    /// [`arm_open_one_view`]: `None` unless a test armed it.
+    pub(super) fn open_one_view_in_test() -> Option<bool> {
+        ONE_VIEW.get()
     }
 
     /// The block after a merge's span that a test asks the selection to
@@ -6808,6 +6830,7 @@ mod seams {
         IN_WINDOW.with(|armed| *armed.borrow_mut() = None);
         AFTER_CALL.with(|armed| *armed.borrow_mut() = None);
         REFUSED.set(0);
+        ONE_VIEW.set(None);
         CALLS.with(|calls| calls.borrow_mut().clear());
     }
 
@@ -8546,6 +8569,21 @@ mod tests {
         panic!("no two-block view in one shard");
     }
 
+    /// [`two_views_of_one_page`] with the page's second view in another
+    /// shard than the faulting view's block: `open_fault` gives each shard's
+    /// blocks their write access back in their own call, so those two
+    /// give-backs are two calls, and one of them may fail alone.
+    fn two_views_of_one_page_in_shards() -> (usize, usize, usize) {
+        for _ in 0..16 {
+            let (section, one, two) = two_views_of_one_page();
+            if shard_of(one / BLOCK + 1) != shard_of(two / BLOCK) {
+                return (section, one, two);
+            }
+            drop(Views::take(section, &[(one, 2 * BLOCK), (two, BLOCK)]));
+        }
+        panic!("no two-block view whose other view is in another shard");
+    }
+
     /// The range a [`DecliningProbe`] watches (0 to 0 when none), and how
     /// many write faults of it got past the guards.
     static PROBE_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -8763,23 +8801,21 @@ mod tests {
         drop(probe);
     }
 
-    /// A give-back the handler's own open is refused leaves the block
-    /// read-only, out of `protected` and `clean`, and out of `PROTECTED` — and
-    /// today it is recorded on nothing: `open_fault` drops `desynced` for a
-    /// fault that did not race a call, and does not take it back when
-    /// `make_writable` answers "no", while it still marks the block opened and
-    /// counts it among those opened. `on_write` then has no branch that
-    /// matches it — the off-lock one wants the bit, `desynced_block` wants the
-    /// record — and the store is declined: run76's `write 0x8a1fffe8:
-    /// read-only`, whose page was left exactly so.
+    /// A give-back the handler's own open is refused is recorded, and the
+    /// store is retried on that record: `open_fault` leaves the block out of
+    /// `protected` and `clean`, out of `PROTECTED`, and in `desynced` — not
+    /// marked opened, and not counted among those opened (a page still
+    /// read-only is no open of ours) — and `on_write`, which has nothing else
+    /// to go on, finds it there and opens the page through its fallback once
+    /// the give-back comes back. Without the record the store is declined and
+    /// the title dies: run76's `write 0x8a1fffe8: read-only`.
     ///
-    /// **RED at the `recorded` assertion.** The refusal is
-    /// [`seams::arm_failed_give_back`], one call's; the state around it is the
-    /// one `writable_one` makes of a refused give-back (the bit cleared with
-    /// the call, the page read-only still — [`seams::give_back_fails`] clears
-    /// it as the call's own failure does).
+    /// The refusal is [`seams::arm_failed_give_back`], one call's; the state
+    /// around it is the one `writable_one` makes of a refused give-back (the
+    /// bit cleared with the call, the page read-only still —
+    /// [`seams::give_back_fails`] clears it as the call's own failure does).
     #[test]
-    fn a_give_back_the_handler_was_refused_leaves_the_block_recorded() {
+    fn a_refused_give_back_in_the_handlers_open_is_recorded_and_the_store_retried() {
         const SIZE: usize = BLOCK;
         let _seams = seams::armed();
         let (section, view) = one_view_one_shard(SIZE);
@@ -8797,51 +8833,46 @@ mod tests {
         seams::arm_failed_give_back(block);
         let probe = DecliningProbe::arm(view, view + SIZE);
         let at = view + 16;
-        // SAFETY: the view, opened by the probe once the guards decline it.
+        // SAFETY: the view, opened by the handler or by the probe.
         unsafe { (at as *mut u32).write(0x1234_5678) };
         assert_eq!(
             probe.declined(),
-            1,
-            "a store resumed onto a page the give-back left read-only would fault again at {at:#x}"
+            0,
+            "the store at {at:#x} was declined: a give-back refused once left nothing to retry it on"
         );
-        // (The state the handler left, read out of the lock before anything
-        // asserts on it: a failing assertion must not poison a shard's lock
-        // for the suite.)
-        let (protected, clean, bit, opened, recorded) = {
+        // (It went on because the guards opened the page on the record the
+        // refusal made, not because the probe did: the probe opens nothing
+        // when the store is taken.)
+        assert!(writable(at), "the store's page is writable, and by the guards' open");
+        // (The state, read out of the lock before anything asserts on it: a
+        // failing assertion must not poison a shard's lock for the suite.)
+        let (protected, clean, bit, recorded, opened) = {
             let g = Guards::lock(shard_of(block));
             (
                 g.protected.contains(block),
                 g.clean.contains(block),
                 PROTECTED.all(block, block + 1),
-                g.opened.contains_key(&block),
                 g.desynced.contains(&block),
+                g.opened.contains_key(&block),
             )
         };
         assert!(!protected, "the block is out of the guards' set");
         assert!(!clean, "and not noted clean");
         assert!(!bit, "and no bit of ours is left over it: the give-back takes it with the call");
-        assert!(opened, "the open is reported as made although nothing was given back");
-        assert!(
-            recorded,
-            "a give-back the handler's own open was refused must record the block it left read-only \
-             (protected={protected}, clean={clean}, bit={bit}): without it `desynced_block` refuses \
-             the page and the next write there is declined — run76's crash, block {block:#x}"
-        );
+        assert!(!recorded, "the fallback opened the page on the record, and took it");
+        assert!(opened, "the open the fallback made is the one reported");
         drop(probe);
     }
 
     /// The same refusal, but over a run of two blocks and through `open` — our
-    /// own copy's path, whose open is asked for a whole run in one
-    /// `make_writable` (`fault` is `None`, so nothing is recorded for it
-    /// either). `make_writable`'s contract is what this pins: one call for the
-    /// run ([`open_runs`]), and a refusal that takes every block's bit with it
-    /// ([`writable_one`] clears it whatever Windows answers) — so the two
-    /// blocks are left read-only, out of the sets, and on no record at all.
-    /// The title's write to either of them is then declined for good.
-    ///
-    /// **RED at the `recorded` assertion.**
+    /// own copy's path, whose open is one `make_writable` for the whole run
+    /// (`fault` is `None`). What `make_writable`'s contract leaves is what this
+    /// pins: every block of the refused run is out of `protected`, out of
+    /// `PROTECTED`, read-only still — and *each* recorded, with none of them
+    /// reported opened (`open` answers 0 for the run). The title's write to
+    /// either block is then taken on that block's own record.
     #[test]
-    fn a_give_back_refused_over_a_run_leaves_every_block_unrecorded() {
+    fn a_give_back_refused_over_a_run_records_every_block_it_left_read_only() {
         const SIZE: usize = 2 * BLOCK;
         let _seams = seams::armed();
         let (section, view) = one_view_one_shard(SIZE);
@@ -8854,29 +8885,98 @@ mod tests {
         // One give-back over the pair, refused: the run `make_writable` asks
         // for is the whole of what the open took.
         seams::arm_failed_give_back(second);
-        assert_eq!(open(view, view + SIZE), 2, "both blocks were the guards' to open");
-        let (bits, held) = {
+        assert_eq!(open(view, view + SIZE), 0, "nothing of the run was given back: none reported opened");
+        let (bits, held, records) = {
             let g = Guards::lock(shard_of(first));
             let held = g.protected.range(first..second + 1).next().is_some();
-            (PROTECTED.any(first, second + 1), held)
+            let records = (g.desynced.contains(&first), g.desynced.contains(&second));
+            (PROTECTED.any(first, second + 1), held, records)
         };
         assert!(!bits, "no bit survives the refused give-back, over the run");
         assert!(!held, "and neither block is in the guards' set");
+        assert_eq!(records, (true, true), "every block the run left read-only is recorded");
         let at = second * BLOCK + 16;
         assert_eq!(protection_of(at), PAGE_READONLY, "the pages it refused are read-only still");
-        // The title's write to the second block: nothing to open it by.
+        // The title's write to the second block: taken on its record.
         let probe = DecliningProbe::arm(view, view + SIZE);
-        // SAFETY: the view, opened by the probe once the guards decline it.
+        // SAFETY: the view, opened by the handler or by the probe.
         unsafe { (at as *mut u32).write(0x2345_6789) };
         let declined = probe.declined();
         drop(probe);
-        assert_eq!(declined, 1, "a write onto a page a refused give-back left read-only went on");
-        let recorded = guarded(second, |g| g.desynced.contains(&second));
+        assert_eq!(declined, 0, "a write onto a page a refused give-back left read-only was declined");
+        assert!(writable(at), "the store's page is writable, and by the guards' open");
+        let (first_record, second_record) = {
+            let g = Guards::lock(shard_of(first));
+            (g.desynced.contains(&first), g.desynced.contains(&second))
+        };
+        assert!(first_record, "the block no write opened keeps the record the refusal made");
+        assert!(!second_record, "the block the fallback opened has given its record up");
+    }
+
+    /// The all-view rule on the handler's own open. A page shown at two
+    /// addresses, both views guarded, and a write through one of them: the
+    /// open gives each shard's blocks their write access back in its own call
+    /// (`VICTORY_OPEN_ONE_VIEW=0`'s way, which the fixture arms), and the call
+    /// of the *other* view is refused while the written one's came back. The
+    /// store may not go on then — a page writable at one view and read-only at
+    /// another is one a copy can take bytes from before a write to it — and
+    /// neither view may be left clean or published. Either the write is
+    /// declined, or the page is writable at every view when it goes on; a view
+    /// left read-only keeps the record its next fault is taken by.
+    #[test]
+    fn a_two_view_open_is_not_resumed_while_a_views_give_back_is_refused() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        // (The switch is read once for the process: the fixture arms it, and
+        // `seams::Armed` puts it back however the test ends.)
+        seams::arm_open_one_view(false);
+        let (section, one, two) = two_views_of_one_page_in_shards();
+        let _views = Views::take(section, &[(one, SIZE), (two, BLOCK)]);
+        let view = one / BLOCK + 1;
+        let other = two / BLOCK;
+        // A copy takes both blocks of `one`, and the second block's page is
+        // also shown at `two`, which the census has from the start: the guards
+        // hold both views, read-only by their hand.
+        assert!(guard(one, one + SIZE).is_some(), "a view");
+        assert!(guard(two, two + BLOCK).is_some(), "the page at its other view");
+        assert!(guarded(view, |g| g.protected.contains(view)), "the view the write goes through");
+        assert!(guarded(other, |g| g.protected.contains(other)), "and the page's other view");
+        assert!(PROTECTED.all(view, view + 1), "read-only by our hand, the one written");
+        assert!(PROTECTED.all(other, other + 1), "and the other view of its page");
+        // The other view's give-back refused, one call (its shard's); the
+        // written view's is another shard's and comes back.
+        seams::arm_failed_give_back(other);
+        let probe = DecliningProbe::arm(one, one + SIZE);
+        let at = view * BLOCK + 16;
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { (at as *mut u32).write(0x5A5A_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        // (The state at both views, out of the locks before anything asserts
+        // on it: a failing assertion must not poison a shard's lock.)
+        let this_read_only = protection_of(at) == PAGE_READONLY;
+        let other_read_only = protection_of(other * BLOCK) == PAGE_READONLY;
+        let (this_clean, this_recorded) = guarded(view, |g| (g.clean.contains(view), g.desynced.contains(&view)));
+        let (other_clean, other_recorded) = guarded(other, |g| (g.clean.contains(other), g.desynced.contains(&other)));
+        let this_published = published(view * BLOCK, (view + 1) * BLOCK);
+        let other_published = published(other * BLOCK, (other + 1) * BLOCK);
         assert!(
-            recorded,
-            "a give-back refused over a run must record every block it left read-only: the write at \
-             {at:#x} was declined with no entry, no bit and no record to take it by"
+            declined != 0 || writable(other * BLOCK),
+            "the store at {at:#x} went on with the page's other view ({:#x}) not open: one view of \
+             the page given back and another left taking it for current (declined={declined}, \
+             read-only={other_read_only})",
+            other * BLOCK
         );
+        assert!(
+            !this_read_only || this_recorded,
+            "the view the write came through is read-only with no record: the next write there is declined"
+        );
+        assert!(
+            !other_read_only || other_recorded,
+            "the page's other view is read-only with no record: the next write through it is declined"
+        );
+        assert!(!this_clean && !other_clean, "no copy may trust the page, at either view");
+        assert!(!this_published && !other_published, "nor answer from the journal there");
     }
 
     /// A block is only partly what the runtime takes away: `title_memory_cut`
@@ -8891,9 +8991,10 @@ mod tests {
     /// range a cut of a view unmapped *in part* makes: the view's ends are
     /// block-aligned, the range the title gave up need not be.)
     ///
-    /// **RED at the invariant below**: the part that stays must be writable, or
-    /// the block must keep exact provenance for the handler — never read-only
-    /// with nothing to know it by.
+    /// **The invariant**: the part that stays must be writable, or the block
+    /// must keep exact provenance for the handler — never read-only with
+    /// nothing to know it by. (It was RED before `title_memory_unmapping`
+    /// gave a partly covered block's pages their write access back.)
     #[test]
     fn a_cut_inside_a_guarded_block_leaves_no_read_only_half_unowned() {
         const SIZE: usize = BLOCK;
