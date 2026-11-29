@@ -4773,9 +4773,10 @@ fn open_runs() -> bool {
     crate::toggled!("VICTORY_OPEN_RUNS")
 }
 
-/// Gives write access back to `blocks`, guarded ones: no question to Windows
-/// about what is there, and one `VirtualProtect` for each run of blocks that
-/// follow one another ([`open_runs`]), as for the guard. Whether every one of
+/// Gives write access back to `blocks`, guarded ones: one region query and
+/// one `VirtualProtect` for each run of blocks that follow one another
+/// ([`open_runs`]), as for the guard. A mixed or holed run goes a block at a
+/// time. Whether every one of
 /// them got it: a caller that goes on to the store must know (a page it did
 /// not open faults again on the same page).
 ///
@@ -4786,14 +4787,21 @@ fn open_runs() -> bool {
 /// faulting threads, and run25 paid it 200–1,100 times a frame without a
 /// counter of the file noticing: hence the [`tally`], which the asks line
 /// prints as "changing protections" beside the calls that make blocks
-/// read-only. This one asks nothing: a run of blocks we guard is read-only
-/// by our hand, and the call says so where it is, and is put back and asked
-/// for a block at a time where it is not.)
+/// read-only. The region query here is per run, not per block; the protection
+/// call says whether the run is one of ours, and is put back and asked a block
+/// at a time where it is not.)
 ///
 /// Called with the shard's lock held, as the protection of a block we guard
 /// is; `blocks` in order, no repeats.
 fn make_writable(blocks: &[usize]) -> bool {
-    make_writable_with(blocks, |_| {})
+    make_writable_with(blocks, |_| {}, false)
+}
+
+/// [`make_writable`] for the all-view recovery of a `desynced` record. With
+/// no protection bit left, each block re-proves its base view before any
+/// whole-block give-back; a protected block keeps the old fast path.
+fn make_writable_recorded(blocks: &[usize]) -> bool {
+    make_writable_with(blocks, |_| {}, true)
 }
 
 /// [`make_writable`], telling `back` each block whose write access came back —
@@ -4802,7 +4810,7 @@ fn make_writable(blocks: &[usize]) -> bool {
 /// refuses is asked for a block at a time, and one of those can refuse too).
 /// `open_fault`'s count and its records are per block, so they are taken here
 /// rather than from the bool.
-fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize)) -> bool {
+fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize), recorded: bool) -> bool {
     if blocks.is_empty() {
         return true;
     }
@@ -4818,9 +4826,12 @@ fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize)) -> bool {
     // (Every one of them: a caller that goes on with the write access of a
     // block that did not get it faults on the same page again.)
     let mut all = true;
-    if !open_runs() {
+    let give_back = |block| {
+        if recorded { writable_one_recorded(block) } else { writable_one(block) }
+    };
+    if !open_runs() || recorded {
         for &block in blocks {
-            if writable_one(block) {
+            if give_back(block) {
                 back(block);
             } else {
                 all = false;
@@ -4857,9 +4868,21 @@ fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize)) -> bool {
     all
 }
 
-/// One block writable again: one `VirtualProtect`, as it was before the runs
-/// ([`make_writable`]); whether it came back (the call succeeded and what it
-/// replaced was ours or already writable).
+/// [`writable_one`] for a block recovered from a `desynced` record. The
+/// protection bit proves a block we made read-only; without it the base view
+/// is revalidated first, and a block whose base is a hole or another owner's
+/// goes through the region-wise ownership checks instead.
+fn writable_one_recorded(block: usize) -> bool {
+    let start = block * BLOCK;
+    if !PROTECTED.all(block, block + 1) && base_owner(start, start + BLOCK).is_none() {
+        return writable_regions(block);
+    }
+    writable_one(block)
+}
+
+/// One block writable again: a region query and one `VirtualProtect` where
+/// the block is one region; whether it came back (the call succeeded and what
+/// it replaced was ours or already writable).
 ///
 /// A block is not always one region: a title unmaps a view in part, and what
 /// stays of the block is views of it and a hole between them — and a
@@ -5037,6 +5060,11 @@ fn writable_run(from: usize, to: usize) -> bool {
     if seams::partial_give_back_run(from, to) {
         return false;
     }
+    // (One block goes through writable_one itself: no duplicate region query,
+    // and its record-only ownership check applies.)
+    if to == from + 1 {
+        return writable_one(from);
+    }
     let bytes = (to - from) * BLOCK;
     if !allocation_at(from * BLOCK).is_some_and(|(_, region_end)| region_end >= to * BLOCK) {
         // (A run may cross regions or owners. The per-block path checks them;
@@ -5195,7 +5223,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                     back_count += usize::from(range.contains(&block));
                     fault_came_back |= fault == Some(block);
                 };
-                make_writable_with(&group, &mut note)
+                make_writable_with(&group, &mut note, false)
             };
             here += back_count;
             fault_back |= fault_came_back;
@@ -5703,11 +5731,13 @@ fn came_back(at: usize, write: bool) -> bool {
 /// all-view fallback that knows the record, immediately and again after the
 /// mapping change. It is never used for an ordinary title fault with no
 /// refused give-back, so the negative desynced controls stay exact.
-fn came_back_with_record(at: usize, block: usize) -> bool {
+fn came_back_with_record(block: usize) -> bool {
     if CHANGING.try_with(|c| c.get().0).unwrap_or(true) {
         return false;
     }
-    let there = || open_every_view(block) || writable(at);
+    // (Only a complete all-view open admits the store. The fault view alone
+    // being writable is the half-open state this recovery must repair.)
+    let there = || open_every_view(block);
     let before = changes();
     if there() || again_after_change(before, there) {
         MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6322,12 +6352,14 @@ pub(crate) fn install() {
                     // before. With no mapping change, a genuine refusal still
                     // declines rather than being retried through came_back.)
                     let moved = mapping_before != changes() || !changes().is_multiple_of(2);
-                    if moved && came_back_with_record(at, block) {
+                    if moved && came_back_with_record(block) {
                         return EXCEPTION_CONTINUE_EXECUTION;
                     }
                     return EXCEPTION_CONTINUE_SEARCH;
                 }
-                journal_write(at, journaled);
+                if opened == 0 {
+                    journal_write(at, journaled);
+                }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // (The store needs the page writable: a give-back Windows refused
@@ -6605,7 +6637,7 @@ fn open_every_view(block: usize) -> bool {
             continue;
         }
         g.protected.remove(each);
-        if make_writable(&[each]) {
+        if make_writable_recorded(&[each]) {
             g.desynced.remove(&each);
         } else {
             // (Read-only still, and no longer ours to call guarded: recorded,
@@ -7157,6 +7189,12 @@ mod seams {
     /// mapping-change recovery to be exercised.
     pub(super) fn arm_failed_give_back_twice(block: usize) {
         GIVE_BACK.set((block, 2));
+    }
+
+    /// Refuse every give-back of `block`: a negative all-view recovery test
+    /// must not turn into a success merely because recovery asked again.
+    pub(super) fn arm_failed_give_back_always(block: usize) {
+        GIVE_BACK.set((block, usize::MAX));
     }
 
     pub(super) fn give_back_fails(blocks: &[usize]) -> bool {
@@ -9304,7 +9342,9 @@ mod tests {
         let changing = std::thread::spawn(move || {
             let _changing = title_memory_remapping();
             ready.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            // (Long enough that a loaded test host cannot end the mapping
+            // window before the handler has looked at it.)
+            std::thread::sleep(std::time::Duration::from_millis(500));
         });
         wait.recv().unwrap();
         let probe = DecliningProbe::arm(view, view + BLOCK);
@@ -9317,6 +9357,44 @@ mod tests {
         changing.join().unwrap();
         assert_eq!(declined, 0, "the mapping-change refusal was declined instead of recovered");
         assert!(writable(at), "the recovered store's page is writable");
+    }
+
+    /// The mapping-change recovery is still an all-view rule. If the written
+    /// view came back but its alias's give-back is permanently refused, the
+    /// writable fault address is not enough to resume the store.
+    #[test]
+    fn a_mapping_change_does_not_resume_a_half_open_page() {
+        let _seams = seams::armed();
+        seams::arm_open_one_view(false);
+        let Some((section, one, two)) = two_views_in_different_shards() else {
+            eprintln!("guards are one shard's: the page's two views cannot be two calls");
+            return;
+        };
+        let _views = Views::take(section, &[(one, BLOCK), (two, BLOCK)]);
+        let (view, other) = (one / BLOCK, two / BLOCK);
+        assert!(guard(one, one + BLOCK).is_some());
+        assert!(guard(two, two + BLOCK).is_some());
+        assert!(guarded(view, |g| g.protected.contains(view)));
+        assert!(guarded(other, |g| g.protected.contains(other)));
+        seams::arm_failed_give_back_always(other);
+        let (ready, wait) = std::sync::mpsc::channel();
+        let changing = std::thread::spawn(move || {
+            let _changing = title_memory_remapping();
+            ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
+        wait.recv().unwrap();
+        let probe = DecliningProbe::arm(one, one + BLOCK);
+        let at = view * BLOCK + 16;
+        // SAFETY: the view, opened by the probe after the guards decline.
+        unsafe { (at as *mut u32).write(0x7174_0002) };
+        let declined = probe.declined();
+        drop(probe);
+        changing.join().unwrap();
+        assert_eq!(declined, 1, "the writable fault view hid its read-only alias");
+        assert!(writable(at), "the probe opened the fault view");
+        assert_eq!(protection_of(other * BLOCK), PAGE_READONLY, "the refused alias stayed read-only");
+        assert!(guarded(other, |g| g.desynced.contains(&other)), "and kept its recovery record");
     }
 
     /// A give-back the handler's own open is refused is recorded, and the
