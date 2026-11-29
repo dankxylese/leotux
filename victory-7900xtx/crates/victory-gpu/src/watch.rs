@@ -6239,6 +6239,25 @@ fn forget_opened(g: &mut Guards, range: std::ops::Range<usize>) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) {
+    let end = at.saturating_add(len);
+    // An off-lock open removes the shard entry before it gives the block back.
+    // Recover a block caught in that interval from its remaining bit, before
+    // the old view census is dropped. Clearing the bit under the shard lock
+    // makes the give-back revalidate ownership instead of taking the ordinary
+    // protected-bit fast path over what may now be a different mapping.
+    let mut bit_only = Vec::new();
+    for (shard, from, to) in segments(at / BLOCK, end.div_ceil(BLOCK)) {
+        let g = Guards::lock(shard);
+        for block in from..to {
+            if PROTECTED.all(block, block + 1) && !g.protected.contains(block) {
+                PROTECTED.clear(block);
+                bit_only.push(block);
+            }
+        }
+    }
+    for block in bit_only {
+        open_every_view(block);
+    }
     title_memory_changed_with_census(at, len, true);
 }
 
@@ -7964,6 +7983,33 @@ mod tests {
         title_memory_unmapping(at, 2 * BLOCK);
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(view) };
+    }
+
+    /// An off-lock open removes the shard entry before it gives the block
+    /// back. If the runtime's remap notification lands in that interval, the
+    /// bit is the only remaining proof of ownership; the remap must still
+    /// recover the page rather than forget a read-only block.
+    #[test]
+    fn a_remap_recovers_a_bit_whose_shard_entry_is_still_opening() {
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        assert!(guard(view, view + BLOCK).is_some());
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()));
+        let block = view / BLOCK;
+        assert!(PROTECTED.all(block, block + 1));
+        // The exact open_fault window: the entry is gone under the shard
+        // lock, while the bit remains until the off-lock give-back.
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+            g.clean.remove(block);
+        }
+        assert!(PROTECTED.all(block, block + 1));
+        assert!(!writable(view));
+        title_memory_remapped(view, BLOCK);
+        assert!(!PROTECTED.any(block, block + 1), "the old protection bit is forgotten");
+        assert!(writable(view), "the remap recovered the bit-only block");
     }
 
     #[test]
