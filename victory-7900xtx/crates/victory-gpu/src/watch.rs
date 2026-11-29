@@ -4300,11 +4300,12 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     while shown.peek().is_some_and(|(page, _)| page / BLOCK < block) {
                         shown.next();
                     }
-                    let aliased = shown.peek().is_some_and(|(page, _)| page / BLOCK == block);
-                    let theirs = !aliased
-                        && (g.protecting.contains_key(&block)
-                            || g.protected.contains(block)
-                            || g.clean.contains(block));
+                    // (A block another asking has claimed is that asking's,
+                    // whatever the census says of its page: a call over one
+                    // whose call is in flight is what the claim is for.)
+                    let claimed = g.protecting.contains_key(&block);
+                    let aliased = !claimed && shown.peek().is_some_and(|(page, _)| page / BLOCK == block);
+                    let theirs = !aliased && (claimed || g.protected.contains(block) || g.clean.contains(block));
                     let class = if aliased {
                         2
                     } else if theirs {
@@ -4454,6 +4455,12 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     g.protected.remove(block);
                     g.clean.remove(block);
                     PROTECTED.clear(block);
+                    // (And nothing of it is the journal's to answer for: the
+                    // write access is given back below, so what is there can
+                    // change with no fault to tell the journal — a page it
+                    // answered "nothing new" for would keep the bytes from
+                    // before the write.)
+                    PUBLISHED.clear(block);
                     back.push(block);
                 }
             }
@@ -4469,9 +4476,14 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
             for &block in &back {
                 if make_writable(&[block]) {
                     g.desynced.remove(&block);
+                } else {
+                    // (One Windows refused: the block is read-only still and
+                    // no longer one of ours to call guarded, so the handler's
+                    // record is the only thing that says why — made here
+                    // whatever opened it, or the write after it is declined
+                    // with nothing to know it by.)
+                    g.desynced.insert(block);
                 }
-                // (One Windows refused keeps it: the handler's fallback is
-                // what opens the block then.)
             }
         }
     }
@@ -6055,6 +6067,14 @@ pub(crate) fn install() {
                     if open_every_view(block) {
                         return EXCEPTION_CONTINUE_EXECUTION;
                     }
+                    // (One view of the page would not open: the store does not
+                    // go on. Fail-closed on a call Windows refused — the fault's
+                    // own page may be writable, and resuming onto it would
+                    // write memory whose other views are read-only still and
+                    // trusted; every view that did not come back is recorded,
+                    // so its own next fault is this handler's, and none of them
+                    // is left clean.)
+                    return EXCEPTION_CONTINUE_SEARCH;
                 }
             }
         }
@@ -6118,7 +6138,12 @@ fn desynced_block(g: &Guards, block: usize) -> bool {
         && !g.absent.contains(block)
         && !g.held.contains(block)
         && !g.foreign.contains(&block)
-        && !g.protecting.contains_key(&block)
+        // (Not while a call is over it — `IN_FLIGHT`, set for the span before
+        // Windows is asked and cleared the moment it answers — and not the
+        // claim: the claim outlives the call, to the note that gives back and
+        // notes, and a write in that interval is a block read-only with the
+        // open recorded, which is this handler's. Asking the claim refused it.)
+        && !IN_FLIGHT.any(block, block + 1)
         && !g.left_alone(block)
         && !watched(block)
         && !g.aliased.contains(block)
@@ -6137,7 +6162,9 @@ fn desynced_alias_block(g: &Guards, block: usize) -> bool {
         && !g.absent.contains(block)
         && !g.held.contains(block)
         && !g.foreign.contains(&block)
-        && !g.protecting.contains_key(&block)
+        // (As [`desynced_block`]: a call in flight is not a claim that has
+        // outlived its call.)
+        && !IN_FLIGHT.any(block, block + 1)
         && !g.left_alone(block)
         && !watched(block)
         && (g.aliased.contains(block) || !elsewhere(block * BLOCK, BLOCK).is_empty())
@@ -6195,6 +6222,10 @@ fn open_every_view(block: usize) -> bool {
         if make_writable(&[each]) {
             g.desynced.remove(&each);
         } else {
+            // (Read-only still, and no longer ours to call guarded: recorded,
+            // so that its own next fault is this handler's to take, and
+            // nothing of the page is left clean above for a copy to trust.)
+            g.desynced.insert(each);
             every = false;
         }
     }
