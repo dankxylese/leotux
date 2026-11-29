@@ -5747,6 +5747,12 @@ pub fn title_memory_freed(at: usize, len: usize) {
             g.absent.range(first..).next(),
             g.foreign.range(first..).next().copied(),
             g.aliased.range(first..).next(),
+            // (And a block whose only note is an open that raced a protection
+            // call: the record is the guards' — the only thing that says a
+            // page read-only there is ours — and what comes next at that
+            // address is no page of ours to open ([`forget_opened`]'s to
+            // drop, and the one this probe would otherwise skip.)
+            g.desynced.range(first..).next().copied(),
         ]
     };
     let Some(noted) = noted.into_iter().flatten().min() else {
