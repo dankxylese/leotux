@@ -5187,7 +5187,12 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
     if fault_back {
         if let Some(block) = fault {
             let mut g = Guards::lock(shard_of(block));
-            if !g.protected.contains(block) && !PROTECTED.any(block, block + 1) && regions_writable(block) {
+            // (Noted only while nothing has re-guarded it since: an asking that
+            // covered it between the give-back and this note has it read-only
+            // and clean again, and it is no open of ours. That is the whole of
+            // the question — the give-back already said it is writable, and a
+            // query here would be one per fault.)
+            if !g.protected.contains(block) && !PROTECTED.any(block, block + 1) {
                 g.opened(block);
                 faulted = true;
             }
