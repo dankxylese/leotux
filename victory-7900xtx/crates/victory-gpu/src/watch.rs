@@ -5645,6 +5645,10 @@ pub(crate) fn install() {
         // SAFETY: as above.
         let context = unsafe { (*info).ContextRecord };
         let fail = move |exit: usize| {
+            const EXCEPTION_GUARD_PAGE: NTSTATUS = 0x8000_0001_u32 as NTSTATUS;
+            if r.ExceptionCode == EXCEPTION_GUARD_PAGE && r.NumberParameters >= 2 {
+                crate::safecopy::restore_guard(r.ExceptionInformation[1]);
+            }
             // SAFETY: the context the system passes, to go on from.
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
@@ -6365,6 +6369,7 @@ mod tests {
     #[test]
     fn what_is_left_alone_is_no_known_hole() {
         let p = placeholder(3);
+        title_memory_placeholder(p, 3 * BLOCK);
         let known = |block: usize| published(p + block * BLOCK, p + (block + 1) * BLOCK);
         let ask = || writes(p, p + 3 * BLOCK, true).expect("as a view");
         ask();
@@ -6392,6 +6397,7 @@ mod tests {
         title_memory_freed(p, BLOCK);
         assert!(!known(0) && !guards_at(p).held.contains(p / BLOCK));
         title_memory_unmapping(p, 3 * BLOCK);
+        title_memory_freed(p, 3 * BLOCK);
         // SAFETY: our placeholders.
         unsafe {
             for block in 0..3 {
@@ -7927,6 +7933,7 @@ mod many_askers_tests {
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section)
         };
+        super::title_memory_placeholder(at, BLOCKS * PAGE);
         let map = |block: usize| unsafe {
             let to = at + block * PAGE;
             VirtualFree(to as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
@@ -7946,7 +7953,8 @@ mod many_askers_tests {
         };
         map(1);
         map(5);
-        assert!(super::placeholder(at / PAGE) && super::placeholder(at / PAGE + 7) && !super::placeholder(at / PAGE + 5));
+        let hole = |block| super::placeholder(block) || super::told_hole_end(block) > block;
+        assert!(hole(at / PAGE) && hole(at / PAGE + 7) && !hole(at / PAGE + 5));
         let end = at + BLOCKS * PAGE;
         let ask = |since: u64| -> (u64, Vec<usize>) {
             let (now, written) = writes(at, end, true).expect("a view");
@@ -7987,6 +7995,7 @@ mod many_askers_tests {
         assert!(!super::published(at, end), "block 0 stays asked about");
         assert!(super::published(at + PAGE, end), "the others are as they were");
         super::title_memory_unmapping(at, BLOCKS * PAGE);
+        super::title_memory_freed(at, BLOCKS * PAGE);
     }
 
     /// Pages mapped into a placeholder, written and unmapped again, each by a
@@ -8017,6 +8026,7 @@ mod many_askers_tests {
             (at, section as usize)
         };
         let end = at + BLOCKS * PAGE;
+        super::title_memory_placeholder(at, BLOCKS * PAGE);
         let (stop, by_bits) = (AtomicBool::new(false), AtomicUsize::new(0));
         let number = |written: &[(usize, u64)], block: usize| written.iter().find(|w| w.0 == at / PAGE + block).map_or(0, |w| w.1);
         std::thread::scope(|s| {
@@ -8080,6 +8090,7 @@ mod many_askers_tests {
         writes(at, end, true).expect("a view");
         assert!(super::published(at, end));
         super::title_memory_unmapping(at, BLOCKS * PAGE);
+        super::title_memory_freed(at, BLOCKS * PAGE);
     }
 
     /// A block's bit goes with everything that makes it the title's to write,

@@ -6,21 +6,17 @@ the open world comes after.
 
 ## Current queue (2026-11-28, post-rollback; the closed paths are in closed-paths.md)
 
-## Next session: the off-lock protection race's real fix + the pre-existing test failures
+## Current work: the off-lock protection race's real fix, then coalescing
 
-THE PRE-EXISTING TEST FAILURES (ignored all session; dedicate time to fix):
-- [ ] safecopy::tests::a_guard_page_fails_the_copy_and_stays_a_guard_page
-- [ ] safecopy::tests::a_guard_page_in_the_destination_fails_a_copy_and_stays_guarded
-- [ ] safecopy::tests::a_guard_page_in_the_destination_fails_a_merge_and_stays_guarded
-- [ ] safecopy::tests::a_guard_page_in_the_destination_fails_a_put_and_stays_guarded
-      (all 4: Wine consumes PAGE_GUARD on fault — the guard flag is consumed, so the copy's guard-page detection doesn't fire. A real behavioral difference under Wine vs Windows; the copies may read through guard pages they shouldn't.)
-- [ ] watch::many_askers_tests::holes_are_known_until_the_runtime_tells
-- [ ] watch::many_askers_tests::no_mapping_is_lost_between_askers
-      (both: Wine's mapping/placeholder behavior — a mapping is lost between askers, or holes aren't known. Could hide a real write-watch bug under Wine's view management.)
-- [ ] watch::tests::what_is_left_alone_is_no_known_hole (same family)
-- [ ] titlewrite::tests::sites_are_not_written_into_the_source_tree (a worktree artifact: victory_core::ensure_outside_repo doesn't recognise a git worktree's .git FILE — fails in every worktree, not a real bug; fix the repo detection to accept worktrees.)
+TEST DEBT CLEARED (2026-11-29):
+- [x] The four safecopy PAGE_GUARD tests: the VEH now restores PAGE_GUARD on EXCEPTION_GUARD_PAGE before a safecopy failing exit, preserving the page's other protection bits. Wine trace confirmed exception code 0x80000001; all four copies still fail as required and the page stays guarded.
+- [x] watch::many_askers_tests::holes_are_known_until_the_runtime_tells
+- [x] watch::many_askers_tests::no_mapping_is_lost_between_askers
+- [x] watch::tests::what_is_left_alone_is_no_known_hole
+      (fixtures now make the same title_memory_placeholder notification as the runtime; the direct hole assertion accepts the production told_hole_end Wine fallback, and each fixture cuts its ARENAS registration on cleanup. No production write-watch change was needed.)
+- [x] titlewrite::tests::sites_are_not_written_into_the_source_tree: NOT REPRODUCED at 274ebe58 in a clean external worktree; the current .victory-root policy passes without a change.
 
-These are the standing 7 (+1 worktree artifact) in every `cargo test --profile diag -p victory-gpu --lib --target x86_64-pc-windows-msvc -- --test-threads=1` run (~460-465 pass / 7-8 fail / 41 ignored). They've been treated as environment noise all session, but the guard-page and holes families could be real Wine-side bugs that also affect the game's write detection.
+Gate: before 465 passed / 7 failed / 41 ignored; after 472 passed / 0 failed / 41 ignored, serial under Wine. Two independent fault-path reviews passed. `git diff --check` and check_no_game_data pass. Workspace-wide cargo fmt has extensive pre-existing divergence and was not applied.
 
 THE HANDLER FALLBACK (the correct general fix, enables the coalescing + hardens the whole off-lock path):
 - [ ] In the VEH write-fault handler (watch.rs:5709 on_write + open_fault): a title write to a read-only DATA page in a tracked view opens it even without the PROTECTED bit (currently open_fault only opens blocks in g.protected, so a read-only page with no bit = declined = the run70/75 crashes). The off-lock model produces these desyncs by design (the give-back isn't atomic with the call); the handler must be robust to them. Then re-enable the coalescing (the ~6-8 ms win) safely. The risk (the title's own intentionally read-only pages get made writable) is bounded: those are rare, and they currently crash anyway. Test: a gap block opened between an off-lock call and its give-back, then a second write — must be opened, not declined.

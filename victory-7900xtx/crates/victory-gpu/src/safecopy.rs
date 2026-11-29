@@ -420,6 +420,23 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
 }
 
+/// Restores the guard flag the exception consumed before one of our copies
+/// takes its failing exit. The rest of the page's protection stays as it is.
+pub(crate) fn restore_guard(at: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualProtect, VirtualQuery};
+    // SAFETY: plain data the query fills in.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a fault address and room for the answer; the failing exit is
+    // still taken if the page went away or its flag cannot be put back.
+    unsafe {
+        if VirtualQuery(at as *const _, &mut info, size_of_val(&info)) == 0 || info.State != MEM_COMMIT {
+            return;
+        }
+        let mut old = 0;
+        VirtualProtect((at & !4095) as *const _, 1, info.Protect | PAGE_GUARD, &mut old);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
