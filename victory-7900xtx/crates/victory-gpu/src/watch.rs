@@ -5772,10 +5772,20 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     // taken for current while any view of it is writable, and what stays
     // read-only keeps the record its next fault is taken by. Run before the
     // change drops the views, or the census has none of them to answer with.)
-    for block in partial {
+    for &block in &partial {
         open_every_view(block);
     }
     title_memory_changed(at, len);
+    // (The change forgets state over the cut range, including a record the
+    // refused give-back just made. Put that record back for a partial block
+    // that is still not writable: its surviving pages stay mapped, and the
+    // record is all their next fault has to know them by. A block that did
+    // come back needs none; the host's unmapping takes the cut itself.)
+    for &block in &partial {
+        if !regions_writable(block) {
+            Guards::lock(shard_of(block)).desynced.insert(block);
+        }
+    }
     // (What the range takes whole is the host's from now: nothing of ours
     // stands over it — entry, bit, copy or record.)
     for (shard, from, to) in segments(first, last) {
@@ -6472,7 +6482,7 @@ fn open_every_view(block: usize) -> bool {
             // not writable at all: read-only for a reason of its own (memory of
             // another owner's, a hole). Nothing to open, and the page is not
             // writable at every view of it unless it is.)
-            every &= writable(each * BLOCK);
+            every &= regions_writable(each);
             continue;
         }
         g.protected.remove(each);
@@ -9398,6 +9408,61 @@ mod tests {
         assert!(
             !guarded(second, |g| g.desynced.contains(&second)),
             "the record the fallback opened the block on is not given up"
+        );
+    }
+
+    /// A view the all-view open does not hold read-only may be writable at its
+    /// base and read-only later in the same block. The base's protection is not
+    /// an answer for the whole view: the open must refuse to resume until every
+    /// committed region of that view is writable.
+    #[test]
+    fn an_all_view_open_asks_every_region_of_a_view_it_does_not_hold() {
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+        let _seams = seams::armed();
+        let (section, one, two) = two_views_of_one_page();
+        let _views = Views::take(section, &[(one, 2 * BLOCK), (two, BLOCK)]);
+        let fault = one / BLOCK + 1;
+        let mut old = 0;
+        // SAFETY: this test's second view; only its protection changes.
+        assert_ne!(
+            unsafe { VirtualProtect((two + KERNEL_PAGE) as *const _, BLOCK - KERNEL_PAGE, PAGE_READONLY, &mut old) },
+            0,
+            "the second view after its first page, read-only"
+        );
+        assert!(writable(two), "the view's first page is writable");
+        assert_eq!(protection_of(two + KERNEL_PAGE), PAGE_READONLY, "a later page is read-only");
+        assert!(
+            !open_every_view(fault),
+            "the open took the other view's writable first page for a writable whole block"
+        );
+        assert!(writable(two), "the first page's protection was not the bug's casualty");
+        assert_eq!(protection_of(two + KERNEL_PAGE), PAGE_READONLY, "nor was the later page opened silently");
+    }
+
+    /// A partial cut whose give-back is refused keeps its recovery record after
+    /// the mapping change has finished. The change clears guard state for the
+    /// cut range, but must not erase the only provenance for the surviving
+    /// read-only pages.
+    #[test]
+    fn a_cut_whose_give_back_is_refused_keeps_the_record_after_the_change() {
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let cut = view + 2 * CUT;
+        assert_eq!(guard(view, view + BLOCK), Some(vec![view / PAGE]));
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()));
+        assert!(guarded(block, |g| g.protected.contains(block)));
+        seams::arm_failed_give_back(block);
+        {
+            let _changing = title_memory_remapping();
+            title_memory_cut(view, BLOCK, section, 0, cut, CUT);
+        }
+        assert_eq!(protection_of(view + BLOCK - CUT), PAGE_READONLY, "the give-back was refused");
+        assert!(
+            guarded(block, |g| g.desynced.contains(&block)),
+            "the mapping change erased the only record of the surviving read-only block"
         );
     }
 
