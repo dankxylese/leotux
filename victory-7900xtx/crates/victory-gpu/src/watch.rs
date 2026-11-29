@@ -6239,26 +6239,61 @@ fn forget_opened(g: &mut Guards, range: std::ops::Range<usize>) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) {
+    if len == 0 {
+        title_memory_changed_with_census(at, len, true);
+        return;
+    }
     let end = at.saturating_add(len);
-    // An off-lock open removes the shard entry before it gives the block back.
-    // Recover a block caught in that interval from its remaining bit, before
-    // the old view census is dropped. Clearing the bit under the shard lock
-    // makes the give-back revalidate ownership instead of taking the ordinary
-    // protected-bit fast path over what may now be a different mapping.
+    // A refused regroup can drop the shard entry before unguard_blocks gives
+    // the block back; Held::drop has a similar interval. Recover any such
+    // bit-only block before the old view census is dropped. Clearing the bit
+    // under the shard lock BEFORE the open is load-bearing: the give-back must
+    // revalidate ownership, not take the ordinary protected-bit fast path over
+    // what may now be a different mapping.
     let mut bit_only = Vec::new();
+    let mut records_before = BTreeSet::new();
     for (shard, from, to) in segments(at / BLOCK, end.div_ceil(BLOCK)) {
+        if !PROTECTED.any(from, to) {
+            continue;
+        }
         let g = Guards::lock(shard);
+        let found = bit_only.len();
         for block in from..to {
             if PROTECTED.all(block, block + 1) && !g.protected.contains(block) {
                 PROTECTED.clear(block);
                 bit_only.push(block);
             }
         }
+        if bit_only.len() != found {
+            records_before.extend(g.desynced.range(from..to).copied());
+        }
     }
-    for block in bit_only {
-        open_every_view(block);
+    let mut refused = BTreeSet::new();
+    if !bit_only.is_empty() {
+        for block in bit_only {
+            open_every_view(block);
+        }
+        // Cleanup below forgets records in this range. Keep only records the
+        // recovery just made (including an aliased view), not stale records a
+        // remap is meant to forget.
+        for (shard, from, to) in segments(at / BLOCK, end.div_ceil(BLOCK)) {
+            let g = Guards::lock(shard);
+            refused.extend(
+                g.desynced
+                    .range(from..to)
+                    .filter(|block| !records_before.contains(*block))
+                    .copied(),
+            );
+        }
     }
     title_memory_changed_with_census(at, len, true);
+    for block in refused {
+        // An owned region still read-only needs its handler record. A region
+        // now gone or foreign needs none and must not carry one into reuse.
+        if !regions_absent_or_writable(block) {
+            Guards::lock(shard_of(block)).desynced.insert(block);
+        }
+    }
 }
 
 /// [`title_memory_changed`], with the census' views optionally left for the
@@ -7985,12 +8020,12 @@ mod tests {
         unsafe { UnmapViewOfFile(view) };
     }
 
-    /// An off-lock open removes the shard entry before it gives the block
-    /// back. If the runtime's remap notification lands in that interval, the
-    /// bit is the only remaining proof of ownership; the remap must still
-    /// recover the page rather than forget a read-only block.
+    /// A refused regroup removes the shard entry before unguard_blocks gives
+    /// the block back. If a remap notification lands in that interval, the bit
+    /// is the only remaining proof of ownership; the remap must still recover
+    /// the page rather than forget a read-only block.
     #[test]
-    fn a_remap_recovers_a_bit_whose_shard_entry_is_still_opening() {
+    fn a_remap_recovers_a_bit_left_by_a_refused_regroup() {
         let _seams = seams::armed();
         let (section, view) = one_view_one_shard(BLOCK);
         let _views = Views::take(section, &[(view, BLOCK)]);
@@ -7998,8 +8033,8 @@ mod tests {
         assert_eq!(guard(view, view + BLOCK), Some(Vec::new()));
         let block = view / BLOCK;
         assert!(PROTECTED.all(block, block + 1));
-        // The exact open_fault window: the entry is gone under the shard
-        // lock, while the bit remains until the off-lock give-back.
+        // The regrouped-refusal window: the entry is gone under the shard
+        // lock, while the bit remains until unguard_blocks runs outside it.
         {
             let mut g = Guards::lock(shard_of(block));
             g.protected.remove(block);
@@ -8010,6 +8045,39 @@ mod tests {
         title_memory_remapped(view, BLOCK);
         assert!(!PROTECTED.any(block, block + 1), "the old protection bit is forgotten");
         assert!(writable(view), "the remap recovered the bit-only block");
+    }
+
+    /// If the bit-only recovery is refused, census cleanup must not erase the
+    /// record that lets the handler take the title's next write.
+    #[test]
+    fn a_remap_keeps_a_refused_bit_only_recovery_takeable() {
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        assert!(guard(view, view + BLOCK).is_some());
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()));
+        let block = view / BLOCK;
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+            g.clean.remove(block);
+        }
+        assert!(PROTECTED.all(block, block + 1));
+        seams::arm_failed_give_back(block);
+        title_memory_remapped(view, BLOCK);
+        assert!(!PROTECTED.any(block, block + 1));
+        assert!(!writable(view));
+        assert!(
+            guarded(block, |g| g.desynced.contains(&block)),
+            "census cleanup erased the refused recovery's record"
+        );
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the handler must open the recorded block or the probe
+        // declines; the probe itself opens nothing on success.
+        unsafe { ((view + 16) as *mut u32).write(0x5251_8181) };
+        assert_eq!(probe.declined(), 0, "the write after the refused remap recovery was declined");
+        assert!(writable(view));
+        drop(probe);
     }
 
     #[test]
