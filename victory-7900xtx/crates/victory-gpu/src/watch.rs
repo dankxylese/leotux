@@ -2634,6 +2634,12 @@ impl Iterator for BitsOf {
 /// frame opened 880 blocks (run faults-1). A write through one left as it was
 /// faults, and opens it.
 fn open_one_view() -> bool {
+    // (Tests only: the switch is read once for the process, and a fixture of
+    // the page's other views needs the open to take them — [`seams::arm_open_one_view`].)
+    #[cfg(test)]
+    if let Some(one) = seams::open_one_view_in_test() {
+        return one;
+    }
     crate::toggled!("VICTORY_OPEN_ONE_VIEW")
 }
 
@@ -2709,11 +2715,12 @@ struct Guards {
     protecting: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// Blocks opened by a write fault, and when ([`rest`]).
     opened: std::collections::HashMap<usize, std::time::Instant, std::hash::BuildHasherDefault<PageHash>>,
-    /// Blocks whose state a title's write took while a protection call was
-    /// over them ([`IN_FLIGHT`]): made read-only again when that call landed,
-    /// with no bit or entry of ours to say so. Opened by the handler's
-    /// fallback (`desynced_block`), and dropped wherever the block is noted
-    /// guarded, opened, or forgotten.
+    /// Read-only blocks with no bit or entry of ours, but with exact recovery
+    /// provenance: a title's write took their state while a protection call
+    /// was over them ([`IN_FLIGHT`]), a give-back was refused, or a partial
+    /// cut left their surviving pages so. Opened by the handler's fallback
+    /// (`desynced_block`) only when the current protection and view ownership
+    /// agree, and dropped wherever the block is guarded, opened, or forgotten.
     desynced: BTreeSet<usize>,
     /// Blocks whose write faults follow one another ([`hot_frames`]).
     heat: std::collections::HashMap<usize, Heat, std::hash::BuildHasherDefault<PageHash>>,
@@ -4766,9 +4773,10 @@ fn open_runs() -> bool {
     crate::toggled!("VICTORY_OPEN_RUNS")
 }
 
-/// Gives write access back to `blocks`, guarded ones: no question to Windows
-/// about what is there, and one `VirtualProtect` for each run of blocks that
-/// follow one another ([`open_runs`]), as for the guard. Whether every one of
+/// Gives write access back to `blocks`, guarded ones: one region query and
+/// one `VirtualProtect` for each run of blocks that follow one another
+/// ([`open_runs`]), as for the guard. A mixed or holed run goes a block at a
+/// time. Whether every one of
 /// them got it: a caller that goes on to the store must know (a page it did
 /// not open faults again on the same page).
 ///
@@ -4779,13 +4787,30 @@ fn open_runs() -> bool {
 /// faulting threads, and run25 paid it 200–1,100 times a frame without a
 /// counter of the file noticing: hence the [`tally`], which the asks line
 /// prints as "changing protections" beside the calls that make blocks
-/// read-only. This one asks nothing: a run of blocks we guard is read-only
-/// by our hand, and the call says so where it is, and is put back and asked
-/// for a block at a time where it is not.)
+/// read-only. The region query here is per run, not per block; the protection
+/// call says whether the run is one of ours, and is put back and asked a block
+/// at a time where it is not.)
 ///
 /// Called with the shard's lock held, as the protection of a block we guard
 /// is; `blocks` in order, no repeats.
 fn make_writable(blocks: &[usize]) -> bool {
+    make_writable_with(blocks, |_| {}, false)
+}
+
+/// [`make_writable`] for the all-view recovery of a `desynced` record. With
+/// no protection bit left, each block re-proves its base view before any
+/// whole-block give-back; a protected block keeps the old fast path.
+fn make_writable_recorded(blocks: &[usize]) -> bool {
+    make_writable_with(blocks, |_| {}, true)
+}
+
+/// [`make_writable`], telling `back` each block whose write access came back —
+/// which, of a group a run was refused over, is not all of them: the answer is
+/// one bool for the group, and half of a group can be openable (a run Windows
+/// refuses is asked for a block at a time, and one of those can refuse too).
+/// `open_fault`'s count and its records are per block, so they are taken here
+/// rather than from the bool.
+fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize), recorded: bool) -> bool {
     if blocks.is_empty() {
         return true;
     }
@@ -4801,20 +4826,39 @@ fn make_writable(blocks: &[usize]) -> bool {
     // (Every one of them: a caller that goes on with the write access of a
     // block that did not get it faults on the same page again.)
     let mut all = true;
-    if !open_runs() {
+    let give_back = |block| {
+        if recorded { writable_one_recorded(block) } else { writable_one(block) }
+    };
+    if !open_runs() || recorded {
         for &block in blocks {
-            all &= writable_one(block);
+            if give_back(block) {
+                back(block);
+            } else {
+                all = false;
+            }
         }
     } else {
         for (from, to) in runs_of(blocks) {
-            let taken = writable_run(from, to);
-            all &= taken;
-            if !taken {
-                // Not ours to give back as one (a block of the run is other
-                // memory's now, and the run was put back as it was): asked
-                // for a block at a time, as it was before.
+            if writable_run(from, to) {
                 for block in from..to {
-                    all &= writable_one(block);
+                    back(block);
+                }
+            } else {
+                // Not ours to give back as one (a block of the run is other
+                // memory's now, and the run was put back as it was — or the run
+                // is no one region: a view the host has unmapped in part leaves
+                // a hole in its block, and a call over the whole of the block
+                // is refused). Asked for a block at a time, as it was before,
+                // and the answer is those blocks' own: the run's refused call
+                // says nothing of the blocks that did come back — a consumer
+                // that keeps a record of one that did not must not be told
+                // "none of them" when every one of them did.
+                for block in from..to {
+                    if writable_one(block) {
+                        back(block);
+                    } else {
+                        all = false;
+                    }
                 }
             }
         }
@@ -4824,16 +4868,47 @@ fn make_writable(blocks: &[usize]) -> bool {
     all
 }
 
-/// One block writable again: one `VirtualProtect`, as it was before the runs
-/// ([`make_writable`]); whether it came back (the call succeeded and what it
-/// replaced was ours or already writable).
+/// [`writable_one`] for a block recovered from a `desynced` record. The
+/// protection bit proves a block we made read-only; without it the base view
+/// is revalidated first, and a block whose base is a hole or another owner's
+/// goes through the region-wise ownership checks instead.
+fn writable_one_recorded(block: usize) -> bool {
+    let start = block * BLOCK;
+    if !PROTECTED.all(block, block + 1) && base_owner(start, start + BLOCK).is_none() {
+        return writable_regions(block);
+    }
+    writable_one(block)
+}
+
+/// One block writable again: a region query and one `VirtualProtect` where
+/// the block is one region; whether it came back (the call succeeded and what
+/// it replaced was ours or already writable).
+///
+/// A block is not always one region: a title unmaps a view in part, and what
+/// stays of the block is views of it and a hole between them — and a
+/// `VirtualProtect` over the whole of it is refused. Then it is given back a
+/// committed region at a time ([`writable_regions`]): the holes skipped,
+/// memory that is not a view of the title's left as it is.
 fn writable_one(block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // (Tests only: one block's give-back refused after the others of its run
+    // came back — [`seams::arm_partial_give_back`].)
+    #[cfg(test)]
+    if seams::partial_give_back_one(block) {
+        return false;
+    }
     let mut old = 0;
     // SAFETY: blocks we made read-only; only their protection changes.
     let mut back = false;
+    let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
+    let one_region = allocation_at(start).is_some_and(|(_, region_end)| region_end >= end);
     unsafe {
-        if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0 {
+        if !one_region {
+            // (More than one region or allocation: the first page's old
+            // protection does not speak for a foreign tail. Check each region
+            // before changing any of them.)
+            back = writable_regions(block);
+        } else if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0 {
             if matches!(old, PAGE_READONLY | PAGE_READWRITE) {
                 back = true;
             } else {
@@ -4841,6 +4916,10 @@ fn writable_one(block: usize) -> bool {
                 // (code's, say), which keeps its protection.
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
             }
+        } else {
+            // (The block is not one region — the host has unmapped a view in
+            // part — or is gone. Given back by its regions.)
+            back = writable_regions(block);
         }
     }
     // (As it was before: the bit goes with the give-back, back or not — a
@@ -4848,6 +4927,118 @@ fn writable_one(block: usize) -> bool {
     // guarded, and the next asking plans it again.)
     PROTECTED.clear(block);
     back
+}
+
+/// [`writable_one`] for a block that is not one region: each committed view
+/// region of it given back, one call a region — the holes skipped (a view the
+/// host has unmapped in part leaves a placeholder, and there is nothing there
+/// to make writable), memory that is not a view of the title's left as it is,
+/// and a protection of the title's own (guarded, executable, inaccessible) not
+/// touched. Whether every committed view region of it came back, and there was
+/// one at all.
+fn writable_regions(block: usize) -> bool {
+    regions_of(block, true)
+}
+
+/// Whether every committed view region of `block` is writable now — what
+/// [`writable_one`] answers "back" with, region at a time, asked without
+/// changing anything: a block that is two views and a hole is no block whose
+/// base alone says whether it came back.
+fn regions_writable(block: usize) -> bool {
+    regions_of(block, false)
+}
+
+/// The allocation owning `at` and the end of its current region, if any.
+fn allocation_at(at: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    (n != 0).then_some((info.AllocationBase as usize, (info.BaseAddress as usize).saturating_add(info.RegionSize)))
+}
+
+/// Whether a committed region is title view memory the guards may touch.
+/// The block's first allocation is one owner; the runtime's view reservation
+/// and section census prove the others (a cut view may be mapped again under
+/// another allocation base). A different section merely sharing the block is
+/// none of those, and pages at home stay writable for their host heap.
+fn owned_region(at: usize, end: usize, allocation: usize, owner: Option<usize>) -> bool {
+    if crate::inplace::home_stays_writable(at, end.saturating_sub(at)) {
+        return false;
+    }
+    Some(allocation) == owner
+        || (end > at && in_view_space(at) && in_view_space(end - 1))
+        || crate::inplace::shown_bytes(at, end.saturating_sub(at)) == Some(end.saturating_sub(at) as u64)
+}
+
+/// The first region's allocation if it is a view the guards may own. This is
+/// the proof that distinguishes the base from a foreign tail; merely being
+/// the block's first AllocationBase is not itself ownership.
+fn base_owner(start: usize, end: usize) -> Option<usize> {
+    let (allocation, region_end) = allocation_at(start)?;
+    let region_end = region_end.min(end);
+    (is_view(start, region_end) && !crate::inplace::home_stays_writable(start, region_end - start)).then_some(allocation)
+}
+
+/// [`writable_regions`] (`give`: the regions made writable) and
+/// [`regions_writable`] (whether they are): the committed view regions of the
+/// block, one at a time.
+fn regions_of(block: usize, give: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
+    let owner = base_owner(start, end);
+    let mut at = start;
+    let mut all = true;
+    let mut any = false;
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 {
+            return false;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if region_end <= at {
+            return false;
+        }
+        if info.State == MEM_COMMIT {
+            if owned_region(at, region_end, info.AllocationBase as usize, owner) {
+                any = true;
+                if give {
+                    match info.Protect {
+                        // (Given back already: nothing to do.)
+                        PAGE_READWRITE => {}
+                        PAGE_READONLY => {
+                            let mut old = 0;
+                            // SAFETY: a region of a view of the title's, read-only
+                            // by our hand; only its protection changes.
+                            let done = unsafe { VirtualProtect(at as *const _, region_end - at, PAGE_READWRITE, &mut old) } != 0;
+                            if !done || !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                                if done {
+                                    // (Not ours: put back as it was.)
+                                    let mut was = old;
+                                    // SAFETY: as above; what it was, put back.
+                                    unsafe { VirtualProtect(at as *const _, region_end - at, old, &mut was) };
+                                }
+                                all = false;
+                            }
+                        }
+                        // (A protection of the title's own, or a guard: not for us
+                        // to change.)
+                        _ => all = false,
+                    }
+                } else if info.Protect != PAGE_READWRITE {
+                    all = false;
+                }
+            }
+        }
+        at = region_end;
+    }
+    all && any
 }
 
 /// Blocks `[from, to)` writable in one call: whether Windows took them as
@@ -4861,7 +5052,26 @@ fn writable_one(block: usize) -> bool {
 /// for a block at a time.
 fn writable_run(from: usize, to: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // (Tests only: a run's give-back refused over a block one of them is not
+    // to reach, so that `make_writable` asks for it a block at a time and one
+    // of those comes back — the part that came back of a group
+    // [`seams::arm_partial_give_back`] is for.)
+    #[cfg(test)]
+    if seams::partial_give_back_run(from, to) {
+        return false;
+    }
+    // (One block goes through writable_one itself: no duplicate region query,
+    // and its record-only ownership check applies.)
+    if to == from + 1 {
+        return writable_one(from);
+    }
     let bytes = (to - from) * BLOCK;
+    if !allocation_at(from * BLOCK).is_some_and(|(_, region_end)| region_end >= to * BLOCK) {
+        // (A run may cross regions or owners. The per-block path checks them;
+        // one call over the run does not get to assume the first page speaks
+        // for all of them.)
+        return false;
+    }
     let mut old = 0;
     // SAFETY: blocks we made read-only; only their protection changes.
     let ok = unsafe { VirtualProtect((from * BLOCK) as *const _, bytes, PAGE_READWRITE, &mut old) != 0 };
@@ -4894,8 +5104,19 @@ fn open(at: usize, end: usize) -> usize {
 /// opened ([`Guards::opened`]) in the same step as the open; `kernel`: the
 /// runtime is about to have the kernel write the range ([`kernel_writing`]),
 /// so the census' guards come off and the range is noted as the kernel's here
-/// too. Returns how many blocks of the range were guarded, whether the
-/// faulting block was noted, and the parts noted as the kernel's.
+/// too. Returns how many blocks of the range actually got their write access
+/// back (a block Windows did not give back is not counted: of a group a run
+/// was refused over, some can come back and some not), whether the faulting
+/// block was noted, the parts noted as the kernel's, and whether any block of
+/// the range was refused — the handler's to act on ([`on_write`]: a page
+/// writable at one view and read-only at another is not one a store may go on
+/// onto).
+///
+/// A block the give-back did not reach is left read-only and recorded in
+/// [`Guards::desynced`] — the record is what the handler's fallback takes it
+/// by ([`desynced_block`], [`open_every_view`]) — and nothing that did come
+/// back is taken again: the copy paths go on with the part of a range that is
+/// open (`read_sparse`, `read_pieces`).
 ///
 /// Two steps for each part of the range, one shard's lock at a time: every
 /// view of the pages opened there is told its bytes change (its `clean` taken
@@ -4909,10 +5130,10 @@ fn open(at: usize, end: usize) -> usize {
 /// opened and not yet told does not rest, so the next asking guards it again
 /// and the title faults on it once more (run25's guard faults, +95 % on a
 /// +40 % workload).
-fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usize, bool, Vec<(usize, usize, usize)>) {
+fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usize, bool, Vec<(usize, usize, usize)>, bool) {
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
-        return (0, false, Vec::new());
+        return (0, false, Vec::new(), false);
     }
     let one = open_one_view();
     // (Only a range with a block guarded together with the other views of its
@@ -4921,6 +5142,8 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
     let _views = views_step_over(first, last);
     let mut here = 0;
     let mut faulted = false;
+    let mut fault_back = false;
+    let mut refused_any = false;
     let mut kernel_noted: Vec<(usize, usize, usize)> = Vec::new();
     for (shard, from, to) in segments(first, last) {
         // What this part of the range has guarded, and every view of the pages
@@ -4939,8 +5162,8 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
         };
         told.sort_unstable();
         told.dedup();
+        #[cfg(feature = "diagnostics")]
         let mine_len = mine.len();
-        here += mine_len;
         // (Their bytes change, and before the first of them can be written:
         // each in its own shard's state, one lock at a time. What was guarded
         // together with them is not from now on — a cover says so again, and
@@ -4955,6 +5178,9 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                 }
             }
         }
+        // (The answer counts this range's blocks, not aliases opened with
+        // them; `open` can reach views at other addresses below.)
+        let range = mine.clone();
         let mut open: Vec<usize> = mine;
         if !one {
             // (And opened where we hold them read-only: a write through any
@@ -4987,10 +5213,38 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                     g.desynced.remove(&block);
                 }
             }
-            make_writable(&group);
-            if let Some(block) = fault.filter(|block| group.binary_search(block).is_ok()) {
-                g.opened(block);
-                faulted = true;
+            // (Which of them got it: the group's answer is one bool, and of a
+            // run Windows refused some can come back and some not — the count
+            // and the record are per block, not for the group.)
+            let mut back_count = 0usize;
+            let mut fault_came_back = false;
+            let all = {
+                let mut note = |block: usize| {
+                    back_count += usize::from(range.contains(&block));
+                    fault_came_back |= fault == Some(block);
+                };
+                make_writable_with(&group, &mut note, false)
+            };
+            here += back_count;
+            fault_back |= fault_came_back;
+            if !all {
+                // (What the call did not reach, asked rather than derived: a
+                // block of the group that is not writable now is one it left
+                // read-only. Read-only with no entry, no bit and the open on
+                // record is what the handler's fallback takes it by
+                // ([`desynced_block`], [`open_every_view`]) — and nothing that
+                // did come back is taken again: the copy paths go on with it.)
+                refused_any = true;
+                for &block in &group {
+                    if regions_writable(block) {
+                        // (A record an in-flight protection call made before
+                        // this open is spent where the block actually came
+                        // back; it is not a refusal record any more.)
+                        g.desynced.remove(&block);
+                    } else {
+                        g.desynced.insert(block);
+                    }
+                }
             }
         }
         // (The runtime's own kernel write, in this same step and after the
@@ -5014,7 +5268,27 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             kernel_noted.push((shard, from, to));
         }
     }
-    (here, faulted, kernel_noted)
+    // (The faulting block reported opened now that its write access is back —
+    // and only while nothing has taken it back since: an asking that re-guarded
+    // it between the give-back and this note has it read-only and clean again,
+    // and it is no open of ours. Nothing of the range that did come back is
+    // taken again ([`refused_any`] is the handler's, not ours: the copy paths
+    // go on with the part of a range that is open).)
+    if fault_back {
+        if let Some(block) = fault {
+            let mut g = Guards::lock(shard_of(block));
+            // (Noted only while nothing has re-guarded it since: an asking that
+            // covered it between the give-back and this note has it read-only
+            // and clean again, and it is no open of ours. That is the whole of
+            // the question — the give-back already said it is writable, and a
+            // query here would be one per fault.)
+            if !g.protected.contains(block) && !PROTECTED.any(block, block + 1) {
+                g.opened(block);
+                faulted = true;
+            }
+        }
+    }
+    (here, faulted, kernel_noted, refused_any)
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -5051,7 +5325,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // ([`open_fault`] gives the range's write access back, takes the census'
     // guards off and notes the parts as the kernel's, one part at a time and
     // each in one step under its shard's lock.)
-    let (_, _, noted) = open_fault(at, at.saturating_add(len), None, len != 0);
+    let (_, _, noted, _) = open_fault(at, at.saturating_add(len), None, len != 0);
     crate::descriptor::host::remapped(at, len);
     KernelWrite(noted)
 }
@@ -5452,6 +5726,26 @@ fn came_back(at: usize, write: bool) -> bool {
     false
 }
 
+/// [`came_back`] for a fault whose give-back left a `desynced` record. The
+/// ordinary open used there only looks at `protected`; this recovery uses the
+/// all-view fallback that knows the record, immediately and again after the
+/// mapping change. It is never used for an ordinary title fault with no
+/// refused give-back, so the negative desynced controls stay exact.
+fn came_back_with_record(block: usize) -> bool {
+    if CHANGING.try_with(|c| c.get().0).unwrap_or(true) {
+        return false;
+    }
+    // (Only a complete all-view open admits the store. The fault view alone
+    // being writable is the half-open state this recovery must repair.)
+    let there = || open_every_view(block);
+    let before = changes();
+    if there() || again_after_change(before, there) {
+        MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 /// Whether `at` is in a committed page of a view that can be read.
 fn readable_view(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
@@ -5547,23 +5841,83 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    title_memory_unmapping_with_census(at, len, true);
+}
+
+/// [`title_memory_unmapping`], optionally leaving the census' views for the
+/// caller to replace atomically after the guards have been given back
+/// ([`title_memory_cut`]).
+fn title_memory_unmapping_with_census(at: usize, len: usize, forget_views: bool) {
     views_changed(at, len);
     crate::texback::remapped(at, len);
-    title_memory_changed(at, len);
     if len == 0 {
+        title_memory_changed_with_census(at, len, forget_views);
         return;
     }
-    for (shard, from, to) in segments(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK)) {
+    let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    // (What of ours the range reaches — the guards' entries *and* the records
+    // an open left read-only ([`Guards::desynced`]) — gathered before
+    // [`title_memory_changed`] drops what says which views of their pages there
+    // are. What it takes whole goes with the unmapping; what it takes in part
+    // stays mapped, and cannot stay read-only with nothing saying it is ours.)
+    let (mut whole, mut partial) = (Vec::new(), Vec::new());
+    for (shard, from, to) in segments(first, last) {
+        let g = Guards::lock(shard);
+        let mut ours: Vec<usize> = g.protected.range(from..to).collect();
+        ours.extend(g.desynced.range(from..to).copied());
+        for block in ours {
+            if block * BLOCK >= at && (block + 1) * BLOCK <= end {
+                whole.push(block);
+            } else {
+                partial.push(block);
+            }
+        }
+    }
+    whole.sort_unstable();
+    whole.dedup();
+    partial.sort_unstable();
+    partial.dedup();
+    // (The blocks the range takes in part: every view of their pages is told
+    // written and given back where the guards hold it read-only — or, where
+    // Windows refuses, recorded — in one step, by the machinery a write into
+    // them is opened by ([`open_every_view`]). Nothing of such a page is left
+    // taken for current while any view of it is writable, and what stays
+    // read-only keeps the record its next fault is taken by. Run before the
+    // change drops the views, or the census has none of them to answer with.)
+    let refused: Vec<usize> = partial
+        .iter()
+        .copied()
+        .filter(|&block| !open_every_view(block))
+        .collect();
+    title_memory_changed_with_census(at, len, forget_views);
+    // (The change forgets state over the cut range, including a record the
+    // refused give-back just made. Put back exactly the refusals: a block that
+    // came back needs no record, and the cut range is still committed here, so
+    // asking its new census coverage would mistake every success for a
+    // refusal.)
+    for block in refused {
+        Guards::lock(shard_of(block)).desynced.insert(block);
+    }
+    // (What the range takes whole is the host's from now: nothing of ours
+    // stands over it — entry, bit, copy or record.)
+    for (shard, from, to) in segments(first, last) {
         if CHANGING.get().0 {
             note_changing(shard, from, to, true);
         }
+        // (A bit can exist without a shard entry while an off-lock
+        // protection call is in flight. It goes with the unmapped range too,
+        // whether the block was in `whole`, `partial`, or only this bitmap.)
+        for block in from..to {
+            PROTECTED.clear(block);
+        }
         let mut g = Guards::lock(shard);
-        let blocks: Vec<usize> = g.protected.range(from..to).collect();
-        for block in blocks {
+        for &block in whole.iter().filter(|block| (from..to).contains(*block)) {
             g.protected.remove(block);
             g.clean.remove(block);
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
+            g.desynced.remove(&block);
         }
     }
 }
@@ -5615,6 +5969,10 @@ pub fn title_memory_cut(at: usize, len: usize, section: usize, offset: u64, cut:
     views_changed(at, len);
     let end = at.saturating_add(len);
     let (cut, cut_end) = (cut.clamp(at, end), cut.saturating_add(cut_len).clamp(at, end));
+    // Give the old view back while the census still proves the whole block is
+    // ours; leave that census here so the surviving views replace it in one
+    // step below, with no uncovered interval in between.
+    title_memory_unmapping_with_census(cut, cut_end - cut, false);
     // In one step: nobody who asks where a page is shown finds the parts
     // that stay missing.
     crate::inplace::views_regrouped(
@@ -5632,7 +5990,6 @@ pub fn title_memory_cut(at: usize, len: usize, section: usize, offset: u64, cut:
             }
         }
     }
-    title_memory_unmapping(cut, cut_end - cut);
 }
 
 /// The runtime mapped `[at, at + len)` as one view of `section` from
@@ -5831,11 +6188,19 @@ fn forget_opened(g: &mut Guards, range: std::ops::Range<usize>) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) {
+    title_memory_changed_with_census(at, len, true);
+}
+
+/// [`title_memory_changed`], with the census' views optionally left for the
+/// caller to replace in one step ([`title_memory_cut`]).
+fn title_memory_changed_with_census(at: usize, len: usize, forget_views: bool) {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
-    crate::inplace::views_gone(at, len);
+    if forget_views {
+        crate::inplace::views_gone(at, len);
+    }
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     for (shard, from, to) in segments(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK)) {
@@ -5964,7 +6329,8 @@ pub(crate) fn install() {
             // (Let go again before the next look: the runtime wants the
             // guards to end a change. [`open`] holds a shard's lock only for
             // its lookups, and asks Windows with none held.)
-            let (opened, noted, _) = open_fault(at, at + 1, Some(block), false);
+            let mapping_before = changes();
+            let (opened, noted, _, refused) = open_fault(at, at + 1, Some(block), false);
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
             // (After the write access is back, and after the fault's own time
@@ -5973,15 +6339,53 @@ pub(crate) fn install() {
             if opened != 0 {
                 journal_write(at, journaled);
             }
+            // (A block of that open was refused: the page is writable at one
+            // view and read-only at another, and the look the loop makes next
+            // would find it writable and let the store go on onto it. Every
+            // view of the page is opened at once here — resumed only if all of
+            // them are writable — or the store is declined: nothing goes on
+            // onto half a page.)
+            if refused {
+                if !open_every_view(block) {
+                    // (A page away for a mapping change is not a genuine
+                    // protection refusal: wait for the change and open it as
+                    // before. With no mapping change, a genuine refusal still
+                    // declines rather than being retried through came_back.)
+                    let moved = mapping_before != changes() || !changes().is_multiple_of(2);
+                    if moved && came_back_with_record(block) {
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                if opened == 0 {
+                    journal_write(at, journaled);
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             // (The store needs the page writable: a give-back Windows refused
             // would make it fault here again, on the same page, for ever.)
             if opened != 0 && !writable(at) {
+                // (A refresh may have taken the block back between its
+                // give-back and this look. It is ours again then, and the next
+                // pass opens it; declining here would strand an owned block.)
+                let guarded_again = {
+                    let g = guards_at(at);
+                    g.protected.contains(block) || PROTECTED.any(block, block + 1)
+                };
+                if guarded_again {
+                    continue;
+                }
                 break;
             }
             if opened != 0 {
                 if !noted {
-                    // (Its state is another shard's: noted there.)
-                    guards_at(at).opened(block);
+                    // (Its state is another shard's: noted there — and only
+                    // while nothing has re-guarded it since, which a cover
+                    // between the give-back and this note does.)
+                    let mut g = guards_at(at);
+                    if !g.protected.contains(block) && !PROTECTED.any(block, block + 1) && writable(at) {
+                        g.opened(block);
+                    }
                 }
                 // Every address of the page: the refreshes ask at another
                 // than the title writes at ([`views_hot`]).
@@ -6215,17 +6619,25 @@ fn open_every_view(block: usize) -> bool {
     // back, one shard's lock at a time.)
     let mut every = true;
     for &each in &views {
+        let mut g = Guards::lock(shard_of(each));
+        // (Held read-only by the guards: an entry of theirs, the bit, or the
+        // record of an open whose give-back was refused — a view left read-only
+        // with nothing else to know it by, which is [`desynced_block`]'s case
+        // and what [`open_fault`] leaves of a block it could not give back.)
         let held = each == block
-            || Guards::lock(shard_of(each)).protected.contains(each)
-            || PROTECTED.all(each, each + 1);
+            || g.protected.contains(each)
+            || PROTECTED.all(each, each + 1)
+            || g.desynced.contains(&each);
         if !held {
-            // (A view the title has mapped writable already: nothing to open,
-            // and nothing of the page's left clean above.)
+            // (A view the title has mapped writable already — or one that is
+            // not writable at all: read-only for a reason of its own (memory of
+            // another owner's, a hole). Nothing to open, and the page is not
+            // writable at every view of it unless it is.)
+            every &= regions_writable(each);
             continue;
         }
-        let mut g = Guards::lock(shard_of(each));
         g.protected.remove(each);
-        if make_writable(&[each]) {
+        if make_writable_recorded(&[each]) {
             g.desynced.remove(&each);
         } else {
             // (Read-only still, and no longer ours to call guarded: recorded,
@@ -6245,33 +6657,65 @@ fn open_every_view(block: usize) -> bool {
     every
 }
 
-/// Whether the whole 64 KiB block `block` is committed data of a view that is
-/// read-only *exactly*: one region covering the block, `PAGE_READONLY` with no
-/// `PAGE_GUARD`, no `PAGE_NOACCESS`, no execute and no write-copy (the
-/// protections that stay refused, as [`set_read_only`] and [`writable_one`] ask
-/// of what Windows reports), no image (code), and a view over the whole block
-/// ([`is_view`], as [`guard`] asks it).
+/// Whether the whole 64 KiB block `block` is committed data of views of the
+/// title's that is read-only *exactly*: each committed region of it one
+/// protection — `PAGE_READONLY` with no `PAGE_GUARD`, no `PAGE_NOACCESS`, no
+/// execute and no write-copy (the protections that stay refused, as
+/// [`set_read_only`] and [`writable_one`] ask of what Windows reports), no
+/// image (code), and a view over the region ([`is_view`], as [`guard`] asks
+/// it) — and the page `at` in one of them.
+///
+/// A block is not always one region: a view the host has unmapped in part
+/// leaves views of the block and a hole between them, and what stays is
+/// read-only by our hand still. The hole is nothing to validate (it is not
+/// writable and never will be through the guards), and the regions after it
+/// are looked at in their turn: a record kept for such a block
+/// ([`Guards::desynced`]) is one the handler can act on, a region at a time
+/// ([`writable_regions`]).
 fn read_only_block(block: usize, at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
+        MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
     };
     let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
     if !(start..end).contains(&at) {
         return false;
     }
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(start as *const _, &mut info, size_of_val(&info)) };
-    // (The region a query at the block's base answers for is the block's whole
-    // only if it reaches its end: one protection over it, no hole and no other
-    // page's protection inside it.)
-    n != 0
-        && info.State == MEM_COMMIT
-        && info.Protect == PAGE_READONLY
-        && info.Type != MEM_IMAGE
-        && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= end
-        && is_view(start, end)
+    let owner = base_owner(start, end);
+    let mut walk = start;
+    let mut here = false;
+    while walk < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(walk as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 {
+            return false;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if region_end <= walk {
+            return false;
+        }
+        match info.State {
+            // (A hole — a placeholder a view was unmapped out of, or memory the
+            // host has given back: nothing of the title's to write there, and
+            // nothing of the block's to validate.)
+            MEM_FREE | MEM_RESERVE => {}
+            MEM_COMMIT => {
+                if info.Protect != PAGE_READONLY
+                    || info.Type == MEM_IMAGE
+                    || !owned_region(walk, region_end, info.AllocationBase as usize, owner)
+                {
+                    return false;
+                }
+                if (walk..region_end).contains(&at) {
+                    here = true;
+                }
+            }
+            _ => return false,
+        }
+        walk = region_end;
+    }
+    here
 }
 
 /// Serializes tests that exercise the single process-global standing asking
@@ -6598,7 +7042,13 @@ mod seams {
         /// call's claim and the call (0: none).
         static WRITE_AT: Cell<usize> = const { Cell::new(0) };
         /// The block whose give-back is to fail (0: none).
-        static GIVE_BACK: Cell<usize> = const { Cell::new(0) };
+        static GIVE_BACK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        /// The block whose give-back is to fail *after* the others of its run
+        /// came back (0: none): the run's call refused, then this block's
+        /// ([`partial_give_back_run`], [`partial_give_back_one`]) — a group
+        /// that comes back in part, which no bool of [`make_writable`]'s says
+        /// ([`arm_partial_give_back`]).
+        static PARTIAL: Cell<usize> = const { Cell::new(0) };
         /// The block `watched` is to say is the journal's (0: none).
         static WATCHED: Cell<usize> = const { Cell::new(0) };
         /// The calls `set_read_only` made on this thread, in order, by span in
@@ -6616,6 +7066,22 @@ mod seams {
         /// the span's call answers "no", as a page it may not change does, and
         /// what the asking took is left for the give-back ([`call_refused`]).
         static REFUSED: Cell<usize> = const { Cell::new(0) };
+        /// [`open_one_view`] for one test (`None`: as the switch has it): the
+        /// switch itself is read once for the process, and a fixture of a
+        /// page's other views needs the open to take them.
+        static ONE_VIEW: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// [`open_one_view`] as the test arming it would have the switch: `false`
+    /// opens the page's other views with the one written
+    /// (`VICTORY_OPEN_ONE_VIEW=0`'s way, one give-back a shard).
+    pub(super) fn arm_open_one_view(one: bool) {
+        ONE_VIEW.set(Some(one));
+    }
+
+    /// [`arm_open_one_view`]: `None` unless a test armed it.
+    pub(super) fn open_one_view_in_test() -> Option<bool> {
+        ONE_VIEW.get()
     }
 
     /// The block after a merge's span that a test asks the selection to
@@ -6715,13 +7181,66 @@ mod seams {
 
     /// One give-back that Windows refuses: `block`'s, one-shot.
     pub(super) fn arm_failed_give_back(block: usize) {
-        GIVE_BACK.set(block);
+        GIVE_BACK.set((block, 1));
+    }
+
+    /// Two refused give-backs of the same block, then one that can come back:
+    /// the handler's open and its all-view repair both refuse, leaving its
+    /// mapping-change recovery to be exercised.
+    pub(super) fn arm_failed_give_back_twice(block: usize) {
+        GIVE_BACK.set((block, 2));
+    }
+
+    /// Refuse every give-back of `block`: a negative all-view recovery test
+    /// must not turn into a success merely because recovery asked again.
+    pub(super) fn arm_failed_give_back_always(block: usize) {
+        GIVE_BACK.set((block, usize::MAX));
     }
 
     pub(super) fn give_back_fails(blocks: &[usize]) -> bool {
-        let block = GIVE_BACK.get();
+        let (block, left) = GIVE_BACK.get();
         if block != 0 && blocks.contains(&block) {
-            GIVE_BACK.set(0);
+            GIVE_BACK.set(if left > 1 { (block, left - 1) } else { (0, 0) });
+            // (What a refused call leaves: `writable_one` takes the bit out of
+            // `PROTECTED` whatever Windows answers, so the pages are read-only
+            // and nothing of the guards' holds them — the state a fault after
+            // it meets. A seam that skipped that would hand a test a state no
+            // run makes.)
+            for &each in blocks {
+                super::PROTECTED.clear(each);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// One give-back of a run of blocks that comes back for part of it and not
+    /// one block's: the run's own call refused, as one over memory not ours is
+    /// ([`writable_run`]), and then, in the per-block fallback [`make_writable`]
+    /// makes of that, the blocks before this one given back and this one's own
+    /// call refused ([`writable_one`]). The state a group is left in when
+    /// Windows refuses one block of it: some of it writable, one read-only, and
+    /// `make_writable` answering false for the lot. One-shot.
+    pub(super) fn arm_partial_give_back(block: usize) {
+        PARTIAL.set(block);
+    }
+
+    /// [`arm_partial_give_back`]: whether the run `[from, to)` is the one
+    /// armed — not spent here: the block's own call is what spends it, in the
+    /// fallback the refused run sends `make_writable` to.
+    pub(super) fn partial_give_back_run(from: usize, to: usize) -> bool {
+        let block = PARTIAL.get();
+        block != 0 && (from..to).contains(&block)
+    }
+
+    /// [`arm_partial_give_back`]: whether this block's own give-back is the one
+    /// armed, one-shot — and what a refused call leaves: the bit out of
+    /// `PROTECTED` whatever Windows answers, the page as it was (read-only), as
+    /// [`give_back_fails`] leaves its blocks.
+    pub(super) fn partial_give_back_one(block: usize) -> bool {
+        if block != 0 && PARTIAL.get() == block {
+            PARTIAL.set(0);
+            super::PROTECTED.clear(block);
             return true;
         }
         false
@@ -6742,11 +7261,13 @@ mod seams {
     pub(super) fn disarm() {
         WIDENED.set(0);
         WRITE_AT.set(0);
-        GIVE_BACK.set(0);
+        GIVE_BACK.set((0, 0));
+        PARTIAL.set(0);
         WATCHED.set(0);
         IN_WINDOW.with(|armed| *armed.borrow_mut() = None);
         AFTER_CALL.with(|armed| *armed.borrow_mut() = None);
         REFUSED.set(0);
+        ONE_VIEW.set(None);
         CALLS.with(|calls| calls.borrow_mut().clear());
     }
 
@@ -8485,6 +9006,105 @@ mod tests {
         panic!("no two-block view in one shard");
     }
 
+    /// Two views of one page of a pagefile section, in **different shards**:
+    /// one placeholder reservation of eight shard regions, cut down to two
+    /// 64 KiB placeholders — the second as many whole regions on as its
+    /// `shard_of` differs from the first's by, read from the hash, so it is
+    /// chosen and not hoped for. The two views of that page are then given
+    /// their write access back in two calls, one a shard's: what a fixture of
+    /// the handler's all-view rule needs, and what two views the OS happened to
+    /// place side by side (one region, one shard) can never be.
+    ///
+    /// `None` where the guards are one shard's: no two addresses differ then.
+    fn two_views_in_different_shards() -> Option<(usize, usize, usize)> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER,
+            MapViewOfFile3, VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if shard_count() == 1 {
+            return None;
+        }
+        let region = SHARD_REGION_BLOCKS * BLOCK;
+        // (Eight regions: a region's shard is a hash of it, spread over the
+        // eight with no order between neighbours, so one of the seven after
+        // the first is another shard's — and a reservation whose regions do
+        // not spread is given back and another asked for.)
+        const REGIONS: usize = 8;
+        // SAFETY (the whole function): a fresh placeholder reservation of
+        // ours, cut down to the two pages kept; the two placeholders the cut
+        // leaves are released here, and the kept ones' go with the views
+        // ([`Views`] unmaps them).
+        unsafe {
+            for _ in 0..4 {
+                let hole = VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    REGIONS * region,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                ) as usize;
+                assert_ne!(hole, 0, "a placeholder of {REGIONS} shard regions");
+                let second = (1..REGIONS)
+                    .map(|i| hole + i * region)
+                    .find(|&at| shard_of(at / BLOCK) != shard_of(hole / BLOCK));
+                let Some(second) = second else {
+                    // (These regions one shard's: give it back and ask again.)
+                    assert_ne!(VirtualFree(hole as *mut _, 0, MEM_RELEASE), 0, "the placeholder, given back");
+                    continue;
+                };
+                let end = hole + REGIONS * region;
+                if second > hole + BLOCK {
+                    assert_ne!(
+                        VirtualFree((hole + BLOCK) as *mut _, second - (hole + BLOCK), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                        0,
+                        "the range between the two pages kept"
+                    );
+                }
+                if end > second + BLOCK {
+                    assert_ne!(
+                        VirtualFree((second + BLOCK) as *mut _, end - (second + BLOCK), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                        0,
+                        "the range after them"
+                    );
+                }
+                let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+                assert!(!section.is_null());
+                let map = |at: usize| {
+                    MapViewOfFile3(
+                        section,
+                        GetCurrentProcess(),
+                        at as *const _,
+                        0,
+                        BLOCK,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                    .Value as usize
+                };
+                let one = map(hole);
+                let two = map(second);
+                // (What is left of the reservation, as two placeholders of its
+                // own: released now. The kept two are the views'.)
+                VirtualFree((hole + BLOCK) as *mut _, 0, MEM_RELEASE);
+                VirtualFree((second + BLOCK) as *mut _, 0, MEM_RELEASE);
+                assert!(one == hole && two == second, "the views where their placeholders were cut");
+                assert_ne!(shard_of(one / BLOCK), shard_of(two / BLOCK), "the two views of the page, two shards");
+                forget_test_range(one, BLOCK);
+                forget_test_range(two, BLOCK);
+                crate::inplace::title_memory_view(one, BLOCK, section as usize, 0);
+                crate::inplace::title_memory_view(two, BLOCK, section as usize, 0);
+                return Some((section as usize, one, two));
+            }
+            panic!("no placeholder whose regions are two shards");
+        }
+    }
+
     /// The range a [`DecliningProbe`] watches (0 to 0 when none), and how
     /// many write faults of it got past the guards.
     static PROBE_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -8700,6 +9320,930 @@ mod tests {
         assert_eq!(unsafe { (at as *const u32).read() }, 0x3333_3333);
         assert!(writable(at), "and the probe made the page writable, once");
         drop(probe);
+    }
+
+    /// A refusal while a mapping change is under way is not a permanent
+    /// protection failure: after the handler's open and its all-view repair
+    /// both refuse, the mapping-change path gets another try and the store is
+    /// resumed rather than declined (the run-71/74 recovery).
+    #[test]
+    fn a_give_back_refused_during_a_mapping_change_is_recovered() {
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert_eq!(guard(view, view + BLOCK), Some(vec![view / PAGE]));
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()));
+        assert!(guarded(block, |g| g.protected.contains(block)));
+        seams::arm_failed_give_back_twice(block);
+        // The mapping guard belongs to another thread, as in the title: this
+        // thread is a title writer, not the thread making the change.
+        let (ready, wait) = std::sync::mpsc::channel();
+        let changing = std::thread::spawn(move || {
+            let _changing = title_memory_remapping();
+            ready.send(()).unwrap();
+            // (Long enough that a loaded test host cannot end the mapping
+            // window before the handler has looked at it.)
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        });
+        wait.recv().unwrap();
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        let at = view + 16;
+        // SAFETY: the view, opened by the handler's mapping-change recovery or
+        // by the probe if that recovery regresses.
+        unsafe { (at as *mut u32).write(0x7174_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        changing.join().unwrap();
+        assert_eq!(declined, 0, "the mapping-change refusal was declined instead of recovered");
+        assert!(writable(at), "the recovered store's page is writable");
+    }
+
+    /// The mapping-change recovery is still an all-view rule. If the written
+    /// view came back but its alias's give-back is permanently refused, the
+    /// writable fault address is not enough to resume the store.
+    #[test]
+    fn a_mapping_change_does_not_resume_a_half_open_page() {
+        let _seams = seams::armed();
+        seams::arm_open_one_view(false);
+        let Some((section, one, two)) = two_views_in_different_shards() else {
+            eprintln!("guards are one shard's: the page's two views cannot be two calls");
+            return;
+        };
+        let _views = Views::take(section, &[(one, BLOCK), (two, BLOCK)]);
+        let (view, other) = (one / BLOCK, two / BLOCK);
+        assert!(guard(one, one + BLOCK).is_some());
+        assert!(guard(two, two + BLOCK).is_some());
+        assert!(guarded(view, |g| g.protected.contains(view)));
+        assert!(guarded(other, |g| g.protected.contains(other)));
+        seams::arm_failed_give_back_always(other);
+        let (ready, wait) = std::sync::mpsc::channel();
+        let changing = std::thread::spawn(move || {
+            let _changing = title_memory_remapping();
+            ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
+        wait.recv().unwrap();
+        let probe = DecliningProbe::arm(one, one + BLOCK);
+        let at = view * BLOCK + 16;
+        // SAFETY: the view, opened by the probe after the guards decline.
+        unsafe { (at as *mut u32).write(0x7174_0002) };
+        let declined = probe.declined();
+        drop(probe);
+        changing.join().unwrap();
+        assert_eq!(declined, 1, "the writable fault view hid its read-only alias");
+        assert!(writable(at), "the probe opened the fault view");
+        assert_eq!(protection_of(other * BLOCK), PAGE_READONLY, "the refused alias stayed read-only");
+        assert!(guarded(other, |g| g.desynced.contains(&other)), "and kept its recovery record");
+    }
+
+    /// A give-back the handler's own open is refused is recorded, and the
+    /// store is retried on that record: `open_fault` leaves the block out of
+    /// `protected` and `clean`, out of `PROTECTED`, and in `desynced` — not
+    /// marked opened, and not counted among those opened (a page still
+    /// read-only is no open of ours) — and `on_write`, which has nothing else
+    /// to go on, finds it there and opens the page through its fallback once
+    /// the give-back comes back. Without the record the store is declined and
+    /// the title dies: run76's `write 0x8a1fffe8: read-only`.
+    ///
+    /// The refusal is [`seams::arm_failed_give_back`], one call's; the state
+    /// around it is the one `writable_one` makes of a refused give-back (the
+    /// bit cleared with the call, the page read-only still —
+    /// [`seams::give_back_fails`] clears it as the call's own failure does).
+    #[test]
+    fn a_refused_give_back_in_the_handlers_open_is_recorded_and_the_store_retried() {
+        const SIZE: usize = BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let block = view / BLOCK;
+        // A copy takes the block: read-only by our hand, guarded and clean.
+        assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE]), "the block's page, written");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        assert_eq!(protection_of(view), PAGE_READONLY, "read-only by our hand");
+        assert!(guarded(block, |g| g.protected.contains(block) && g.clean.contains(block)));
+        assert!(PROTECTED.all(block, block + 1), "a bit of ours over it");
+        // The title's write: the handler opens the block to let the store
+        // through, and the give-back that open needs is refused (a page the
+        // host will not give write access back to).
+        seams::arm_failed_give_back(block);
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        let at = view + 16;
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { (at as *mut u32).write(0x1234_5678) };
+        assert_eq!(
+            probe.declined(),
+            0,
+            "the store at {at:#x} was declined: a give-back refused once left nothing to retry it on"
+        );
+        // (It went on because the guards opened the page on the record the
+        // refusal made, not because the probe did: the probe opens nothing
+        // when the store is taken.)
+        assert!(writable(at), "the store's page is writable, and by the guards' open");
+        // (The state, read out of the lock before anything asserts on it: a
+        // failing assertion must not poison a shard's lock for the suite.)
+        let (protected, clean, bit, recorded, opened) = {
+            let g = Guards::lock(shard_of(block));
+            (
+                g.protected.contains(block),
+                g.clean.contains(block),
+                PROTECTED.all(block, block + 1),
+                g.desynced.contains(&block),
+                g.opened.contains_key(&block),
+            )
+        };
+        assert!(!protected, "the block is out of the guards' set");
+        assert!(!clean, "and not noted clean");
+        assert!(!bit, "and no bit of ours is left over it: the give-back takes it with the call");
+        assert!(!recorded, "the fallback opened the page on the record, and took it");
+        assert!(opened, "the open the fallback made is the one reported");
+        drop(probe);
+    }
+
+    /// The same refusal, but over a run of two blocks and through `open` — our
+    /// own copy's path, whose open is one `make_writable` for the whole run
+    /// (`fault` is `None`). What `make_writable`'s contract leaves is what this
+    /// pins: every block of the refused run is out of `protected`, out of
+    /// `PROTECTED`, read-only still — and *each* recorded, with none of them
+    /// reported opened (`open` answers 0 for the run). The title's write to
+    /// either block is then taken on that block's own record.
+    #[test]
+    fn a_give_back_refused_over_a_run_records_every_block_it_left_read_only() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let (first, second) = (view / BLOCK, view / BLOCK + 1);
+        let pages = vec![first * BLOCK / PAGE, second * BLOCK / PAGE];
+        assert_eq!(guard(view, view + SIZE), Some(pages), "both blocks' pages, written");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        assert!(PROTECTED.all(first, second + 1), "both read-only by our hand");
+        // One give-back over the pair, refused: the run `make_writable` asks
+        // for is the whole of what the open took.
+        seams::arm_failed_give_back(second);
+        assert_eq!(open(view, view + SIZE), 0, "nothing of the run was given back: none reported opened");
+        let (bits, held, records) = {
+            let g = Guards::lock(shard_of(first));
+            let held = g.protected.range(first..second + 1).next().is_some();
+            let records = (g.desynced.contains(&first), g.desynced.contains(&second));
+            (PROTECTED.any(first, second + 1), held, records)
+        };
+        assert!(!bits, "no bit survives the refused give-back, over the run");
+        assert!(!held, "and neither block is in the guards' set");
+        assert_eq!(records, (true, true), "every block the run left read-only is recorded");
+        let at = second * BLOCK + 16;
+        assert_eq!(protection_of(at), PAGE_READONLY, "the pages it refused are read-only still");
+        // The title's write to the second block: taken on its record.
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { (at as *mut u32).write(0x2345_6789) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(declined, 0, "a write onto a page a refused give-back left read-only was declined");
+        assert!(writable(at), "the store's page is writable, and by the guards' open");
+        let (first_record, second_record) = {
+            let g = Guards::lock(shard_of(first));
+            (g.desynced.contains(&first), g.desynced.contains(&second))
+        };
+        assert!(first_record, "the block no write opened keeps the record the refusal made");
+        assert!(!second_record, "the block the fallback opened has given its record up");
+    }
+
+    /// Opening a page also opens its aliases when configured, but the count is
+    /// the caller's range alone: an alias outside that range is not another
+    /// block of the caller's own open.
+    #[test]
+    fn an_open_counts_its_own_range_not_the_aliases_it_opens_too() {
+        let _seams = seams::armed();
+        seams::arm_open_one_view(false);
+        let (section, one, two) = two_views_of_one_page();
+        let _views = Views::take(section, &[(one, 2 * BLOCK), (two, BLOCK)]);
+        assert!(guard(one + BLOCK, one + 2 * BLOCK).is_some(), "the range's page");
+        assert!(guard(two, two + BLOCK).is_some(), "its alias at another address");
+        assert_eq!(
+            open(one + BLOCK, one + 2 * BLOCK),
+            1,
+            "the alias outside the caller's range was counted as a block of the range"
+        );
+    }
+
+    /// The all-view rule on the handler's own open. A page shown at two
+    /// addresses, both views guarded, and a write through one of them: the
+    /// open gives each shard's blocks their write access back in its own call
+    /// (`VICTORY_OPEN_ONE_VIEW=0`'s way, which the fixture arms), and the call
+    /// of the *other* view is refused while the written one's came back. The
+    /// store may not go on then — a page writable at one view and read-only at
+    /// another is one a copy can take bytes from before a write to it — and
+    /// neither view may be left clean or published. Either the write is
+    /// declined, or the page is writable at every view when it goes on; a view
+    /// left read-only keeps the record its next fault is taken by.
+    #[test]
+    fn a_two_view_open_is_not_resumed_while_a_views_give_back_is_refused() {
+        const SIZE: usize = BLOCK;
+        let _seams = seams::armed();
+        // (The switch is read once for the process: the fixture arms it, and
+        // `seams::Armed` puts it back however the test ends.)
+        seams::arm_open_one_view(false);
+        let Some((section, one, two)) = two_views_in_different_shards() else {
+            // (One shard of guards: no page can be at two shards' addresses,
+            // so the rule this test is of cannot be shown.)
+            eprintln!("guards are one shard's: the page's two views cannot be two calls");
+            return;
+        };
+        let _views = Views::take(section, &[(one, SIZE), (two, SIZE)]);
+        let (view, other) = (one / BLOCK, two / BLOCK);
+        // A copy takes the page at both of its addresses: read-only by our
+        // hand, guarded, at either view.
+        assert!(guard(one, one + SIZE).is_some(), "a view");
+        assert!(guard(two, two + SIZE).is_some(), "the page at its other view");
+        assert!(guarded(view, |g| g.protected.contains(view)), "the view the write goes through");
+        assert!(guarded(other, |g| g.protected.contains(other)), "and the page's other view");
+        assert!(PROTECTED.all(view, view + 1), "read-only by our hand, the one written");
+        assert!(PROTECTED.all(other, other + 1), "and the other view of its page");
+        // The other view's give-back refused, one call (its shard's); the
+        // written view's is another shard's and comes back.
+        seams::arm_failed_give_back(other);
+        let probe = DecliningProbe::arm(one, one + SIZE);
+        let at = view * BLOCK + 16;
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { (at as *mut u32).write(0x5A5A_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        // (The state at both views, out of the locks before anything asserts
+        // on it: a failing assertion must not poison a shard's lock.)
+        let this_read_only = protection_of(at) == PAGE_READONLY;
+        let other_read_only = protection_of(other * BLOCK) == PAGE_READONLY;
+        let (this_clean, this_recorded) = guarded(view, |g| (g.clean.contains(view), g.desynced.contains(&view)));
+        let (other_clean, other_recorded) = guarded(other, |g| (g.clean.contains(other), g.desynced.contains(&other)));
+        let this_published = published(view * BLOCK, (view + 1) * BLOCK);
+        let other_published = published(other * BLOCK, (other + 1) * BLOCK);
+        assert!(
+            declined != 0 || writable(other * BLOCK),
+            "the store at {at:#x} went on with the page's other view ({:#x}) not open: one view of \
+             the page given back and another left taking it for current (declined={declined}, \
+             read-only={other_read_only})",
+            other * BLOCK
+        );
+        assert!(
+            !this_read_only || this_recorded,
+            "the view the write came through is read-only with no record: the next write there is declined"
+        );
+        assert!(
+            !other_read_only || other_recorded,
+            "the page's other view is read-only with no record: the next write through it is declined"
+        );
+        assert!(!this_clean && !other_clean, "no copy may trust the page, at either view");
+        assert!(!this_published && !other_published, "nor answer from the journal there");
+    }
+
+    /// One give-back over a run of two blocks that comes back for one of them:
+    /// the run's own call refused, then the first block's own taken and the
+    /// second's refused ([`seams::arm_partial_give_back`]) — what a run is left
+    /// as when Windows refuses one block of it. A group is not a bool: `open`
+    /// says one, the block that is writable, and the copy paths go on with what
+    /// came back (`read_sparse`, `read_pieces`); the block it did not reach is
+    /// read-only still and *recorded*, so its own next fault is the handler's
+    /// to take.
+    #[test]
+    fn a_give_back_that_came_back_for_part_of_a_run_opens_only_what_came_back() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let (first, second) = (view / BLOCK, view / BLOCK + 1);
+        assert_eq!(
+            guard(view, view + SIZE),
+            Some(vec![first * BLOCK / PAGE, second * BLOCK / PAGE]),
+            "both blocks' pages, written"
+        );
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        assert!(PROTECTED.all(first, second + 1), "both read-only by our hand");
+        // The give-back of the pair, its second block's refused after the
+        // first's came back.
+        seams::arm_partial_give_back(second);
+        assert_eq!(
+            open(view, view + SIZE),
+            1,
+            "the block the give-back came back for, and only it: a group a call came back for in part \
+             is not all of it opened, and what is open is what the copy paths go on with"
+        );
+        assert!(writable(first * BLOCK), "the block that came back is writable");
+        assert_eq!(
+            protection_of(second * BLOCK),
+            PAGE_READONLY,
+            "and the block it did not reach, read-only still"
+        );
+        // (The state, read out of the lock before anything asserts on it: a
+        // failing assertion must not poison a shard's lock for the suite.)
+        let (bit, clean, recorded, came_back) = {
+            let g = Guards::lock(shard_of(second));
+            (
+                PROTECTED.all(second, second + 1),
+                g.clean.contains(second),
+                g.desynced.contains(&second),
+                g.desynced.contains(&first),
+            )
+        };
+        assert!(!bit, "no bit of ours over the block it did not reach: the give-back takes it with the call");
+        assert!(!clean, "and it is not noted clean");
+        assert!(!came_back, "the block the give-back came back for is not recorded as one left read-only");
+        assert!(
+            recorded,
+            "the block a run's give-back did not reach ({:#x}) is not recorded: its own next fault is \
+             declined, and no copy path is left anything to know it by",
+            second * BLOCK
+        );
+        // The title's write into it: taken on that record, as a single block's
+        // refused give-back is.
+        let at = second * BLOCK + 16;
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { (at as *mut u32).write(0x4D4D_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(
+            declined, 0,
+            "the write at {at:#x} was declined: the block it faulted on was left read-only with no record"
+        );
+        assert!(writable(at), "the store's block is writable, and by the guards' open");
+        assert!(
+            !guarded(second, |g| g.desynced.contains(&second)),
+            "the record the fallback opened the block on is not given up"
+        );
+    }
+
+    /// A view the all-view open does not hold read-only may be writable at its
+    /// base and read-only later in the same block. The base's protection is not
+    /// an answer for the whole view: the open must refuse to resume until every
+    /// committed region of that view is writable.
+    #[test]
+    fn an_all_view_open_asks_every_region_of_a_view_it_does_not_hold() {
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+        let _seams = seams::armed();
+        let (section, one, two) = two_views_of_one_page();
+        let _views = Views::take(section, &[(one, 2 * BLOCK), (two, BLOCK)]);
+        let fault = one / BLOCK + 1;
+        let mut old = 0;
+        // SAFETY: this test's second view; only its protection changes.
+        assert_ne!(
+            unsafe { VirtualProtect((two + KERNEL_PAGE) as *const _, BLOCK - KERNEL_PAGE, PAGE_READONLY, &mut old) },
+            0,
+            "the second view after its first page, read-only"
+        );
+        assert!(writable(two), "the view's first page is writable");
+        assert_eq!(protection_of(two + KERNEL_PAGE), PAGE_READONLY, "a later page is read-only");
+        assert!(
+            !open_every_view(fault),
+            "the open took the other view's writable first page for a writable whole block"
+        );
+        assert!(writable(two), "the first page's protection was not the bug's casualty");
+        assert_eq!(protection_of(two + KERNEL_PAGE), PAGE_READONLY, "nor was the later page opened silently");
+    }
+
+    /// A title view and a different owner's section can share one 64 KiB
+    /// block. A whole-block give-back must not make the foreign tail writable
+    /// on the title page's evidence; the region walk opens only the owned
+    /// regions and leaves the foreign tail exactly as it was.
+    #[test]
+    fn a_region_give_back_refuses_a_foreign_section_view() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3,
+            UnmapViewOfFile2, VirtualFree, VirtualProtect,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        struct Mixed {
+            base: usize,
+            title: *mut core::ffi::c_void,
+            foreign: *mut core::ffi::c_void,
+        }
+        impl Drop for Mixed {
+            fn drop(&mut self) {
+                // SAFETY: this test's two views, their two placeholders, and
+                // the section handles. Unmapping is harmless if a setup
+                // assertion failed before a view was mapped.
+                unsafe {
+                    for at in [self.base, self.base + KERNEL_PAGE] {
+                        UnmapViewOfFile2(GetCurrentProcess(), windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }, MEM_PRESERVE_PLACEHOLDER);
+                        VirtualFree(at as *mut _, 0, MEM_RELEASE);
+                    }
+                    for handle in [self.title, self.foreign] {
+                        if !handle.is_null() {
+                            CloseHandle(handle);
+                        }
+                    }
+                }
+                crate::inplace::views_gone(self.base, BLOCK);
+                forget_guard_state(self.base / BLOCK, self.base / BLOCK + 1);
+            }
+        }
+        let _seams = seams::armed();
+        let base = placeholder(1);
+        let mut mixed = Mixed { base, title: std::ptr::null_mut(), foreign: std::ptr::null_mut() };
+        unsafe {
+            // SAFETY: two fresh sections and two views in the test's
+            // placeholder, split after the first 4 KiB page.
+            mixed.title = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, KERNEL_PAGE as u32, std::ptr::null());
+            mixed.foreign = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (BLOCK - KERNEL_PAGE) as u32, std::ptr::null());
+            assert!(!mixed.title.is_null() && !mixed.foreign.is_null());
+            assert_ne!(VirtualFree((base + KERNEL_PAGE) as *mut _, BLOCK - KERNEL_PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_eq!(
+                MapViewOfFile3(mixed.title, GetCurrentProcess(), base as *const _, 0, KERNEL_PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0).Value as usize,
+                base,
+                "the title's first page"
+            );
+            assert_eq!(
+                MapViewOfFile3(mixed.foreign, GetCurrentProcess(), (base + KERNEL_PAGE) as *const _, 0, BLOCK - KERNEL_PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0).Value as usize,
+                base + KERNEL_PAGE,
+                "the foreign section's tail"
+            );
+        }
+        crate::inplace::title_memory_view(base, KERNEL_PAGE, mixed.title as usize, 0);
+        assert!(!set_read_only(base / BLOCK, base / BLOCK + 1), "the mixed-owner guard call must fail");
+        assert!(!protect_alias(base / BLOCK), "the mixed-owner alias guard call must fail");
+        assert!(
+            writable(base) && writable(base + KERNEL_PAGE),
+            "a refused mixed-owner guard changed one owner's protection"
+        );
+        let mut old = 0;
+        // SAFETY: the two views; only their protection changes. They are two
+        // allocations, so each is protected in its own call.
+        assert_ne!(unsafe { VirtualProtect(base as *const _, KERNEL_PAGE, PAGE_READONLY, &mut old) }, 0);
+        assert_ne!(unsafe { VirtualProtect((base + KERNEL_PAGE) as *const _, BLOCK - KERNEL_PAGE, PAGE_READONLY, &mut old) }, 0);
+        assert!(
+            writable_one(base / BLOCK),
+            "the title-owned region was not given back because a foreign region shares the block"
+        );
+        assert!(writable(base), "the title-owned first page was given back");
+        assert_eq!(
+            protection_of(base + KERNEL_PAGE),
+            PAGE_READONLY,
+            "the foreign section's tail was made writable by the title page's give-back"
+        );
+        drop(mixed);
+    }
+
+    /// A partial cut whose give-back is refused keeps its recovery record after
+    /// the mapping change has finished. The change clears guard state for the
+    /// cut range, but must not erase the only provenance for the surviving
+    /// read-only pages.
+    #[test]
+    fn a_cut_whose_give_back_is_refused_keeps_the_record_after_the_change() {
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let cut = view + 2 * CUT;
+        assert_eq!(guard(view, view + BLOCK), Some(vec![view / PAGE]));
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()));
+        assert!(guarded(block, |g| g.protected.contains(block)));
+        seams::arm_failed_give_back(block);
+        {
+            let _changing = title_memory_remapping();
+            title_memory_cut(view, BLOCK, section, 0, cut, CUT);
+        }
+        assert_eq!(protection_of(view + BLOCK - CUT), PAGE_READONLY, "the give-back was refused");
+        assert!(
+            guarded(block, |g| g.desynced.contains(&block)),
+            "the mapping change erased the only record of the surviving read-only block"
+        );
+    }
+
+    /// A block a cut takes in part: `title_memory_cut` for a 4 KiB range inside
+    /// one of the two guarded blocks of one view. What stays of it is not the
+    /// host's to leave read-only and unowned: the block is given back at every
+    /// view of its page (the machinery a write there is opened by,
+    /// [`open_every_view`]) — or, where Windows refuses, left read-only *with
+    /// the record* its next fault is taken by ([`Guards::desynced`]). The block
+    /// the cut never reached keeps its entry and its cleanness — it is the
+    /// block, not the range — and a write into the cut block's surviving page
+    /// is never resumed onto a page read-only still.
+    #[test]
+    fn a_block_a_cut_left_read_only_carries_the_record_a_write_there_is_taken_by() {
+        const SIZE: usize = 2 * BLOCK;
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let (kept, cut_block) = (view / BLOCK, view / BLOCK + 1);
+        let cut = view + BLOCK + 2 * CUT;
+        assert_eq!(
+            guard(view, view + SIZE),
+            Some(vec![view / PAGE, (view + BLOCK) / PAGE]),
+            "both blocks' pages, written"
+        );
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        assert!(guarded(cut_block, |g| g.protected.contains(cut_block) && g.clean.contains(cut_block)));
+        assert!(guarded(kept, |g| g.protected.contains(kept) && g.clean.contains(kept)));
+        // The discriminating precondition: page-aligned *inside* the second
+        // block, not at either end, where a block-granular clear would be the
+        // whole of it.
+        assert_eq!((cut - view) % CUT, 0, "the cut begins on a 4 KiB page");
+        assert_ne!((cut - view) % BLOCK, 0, "and inside a block, not at its edge");
+        assert!(cut + CUT < view + SIZE, "and ends inside it too");
+        // The runtime's own notification, inside the change it makes it in.
+        {
+            let _changing = title_memory_remapping();
+            title_memory_cut(view, SIZE, section, 0, cut, CUT);
+        }
+        let (protected, clean, bit, recorded, given_back) = {
+            let g = Guards::lock(shard_of(cut_block));
+            (
+                g.protected.contains(cut_block),
+                g.clean.contains(cut_block),
+                PROTECTED.all(cut_block, cut_block + 1),
+                g.desynced.contains(&cut_block),
+                writable(cut_block * BLOCK),
+            )
+        };
+        assert!(!protected && !clean, "the notification took the cut block out of the guards' hands");
+        assert!(!bit, "and its bit with it");
+        assert!(
+            given_back || recorded,
+            "the block a cut left ({:#x}) is neither writable nor recorded: read-only with no entry, no bit and \
+             nothing saying it is the guards' to open — a write there is declined, as run76's was at \
+             0x8a1fffe8 (protected={protected}, clean={clean}, bit={bit})",
+            cut_block * BLOCK
+        );
+        // (The block the cut did not reach keeps its entry and its cleanness:
+        // the record is the block cut into, not the range.)
+        assert!(
+            guarded(kept, |g| g.protected.contains(kept) && g.clean.contains(kept)),
+            "the block beside the cut lost its guard entry or its cleanness to a cut that never reached it"
+        );
+        // A page of the cut block that stays, written: opened on the record, or
+        // declined — the block is one a part of which the host has unmapped, and
+        // a give-back of it as one block may be refused (`read_only_block` asks
+        // the whole block). Nothing is resumed onto a page read-only still.
+        let at = cut_block * BLOCK + 4 * CUT;
+        assert!(at < (cut_block + 1) * BLOCK, "the page written is inside the cut block");
+        assert_ne!(at / CUT, cut / CUT, "and not the page the title unmapped");
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { (at as *mut u32).write(0x6B6B_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        assert!(
+            declined != 0 || writable(at),
+            "the write at {at:#x} went on with the cut block ({:#x}) left as it was: no record, no open, a \
+             store onto a page that is not writable",
+            cut_block * BLOCK
+        );
+    }
+
+    /// A block the host has *actually* unmapped a view of in part — the shape
+    /// the notification of the test above only announces: a view, its whole
+    /// mapped into a placeholder, taken away and split, and the two parts the
+    /// title keeps mapped again with a hole between them (`xmem`'s cut,
+    /// `join_views`/`split`). What stays is read-only by our hand still and
+    /// carries the record of an open that could not give it back.
+    ///
+    /// A block-granular `VirtualProtect` cannot cover that: the hole is not
+    /// committed. So the give-back is made a committed region at a time
+    /// ([`writable_regions`]) and the record is acted on only where every
+    /// region of the block is a view of the title's, read-only
+    /// ([`read_only_block`]) — the write is taken, the hole is left a hole, and
+    /// a genuine refusal fails closed. Where the host will not take a view away
+    /// into a placeholder and split it, the case cannot be built and says so:
+    /// nothing here claims a hole was exercised then.
+    #[test]
+    fn a_block_the_host_has_unmapped_in_part_is_given_back_by_its_regions() {
+        use windows_sys::Win32::System::Memory::{
+            MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+            MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MapViewOfFile3, UnmapViewOfFile, UnmapViewOfFile2, VirtualFree,
+            VirtualQuery,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let block_view = placeholder(1);
+        let section = unsafe {
+            // SAFETY: a pagefile section of one block, unmapped into the
+            // placeholder.
+            let section = windows_sys::Win32::System::Memory::CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                BLOCK as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            assert_eq!(
+                MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    block_view as *const _,
+                    0,
+                    BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0
+                )
+                .Value as usize,
+                block_view,
+                "the block's view, in the placeholder"
+            );
+            section
+        };
+        // (What the host does when the title unmaps the view and maps the parts
+        // it keeps again: the whole taken away into its placeholder, the
+        // placeholder split, and two views of what stays with a hole between.)
+        let split = unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: block_view as *mut _,
+                },
+                MEM_PRESERVE_PLACEHOLDER,
+            ) != 0
+                // (The suffix off first, then the hole out of what is left: the
+                // three placeholders the parts are mapped into.)
+                && VirtualFree((block_view + 4 * CUT) as *mut _, BLOCK - 4 * CUT, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+                    != 0
+                && VirtualFree((block_view + 2 * CUT) as *mut _, 2 * CUT, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0
+        };
+        if !split {
+            // (This host will not take a view apart: the block with a hole is
+            // not built, and nothing here claims it was.)
+            eprintln!("a view will not be unmapped in part and split here: the hole is not exercised");
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: block_view as *mut _,
+                });
+                VirtualFree(block_view as *mut _, 0, MEM_RELEASE);
+                windows_sys::Win32::Foundation::CloseHandle(section);
+            }
+            forget_guard_state(block_view / BLOCK, (block_view + BLOCK).div_ceil(BLOCK));
+            return;
+        }
+        // (The two parts the title keeps, mapped again: what stays of the block
+        // is views of it and the hole between.)
+        let parts = unsafe {
+            (
+                MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    block_view as *const _,
+                    0,
+                    2 * CUT,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+                .Value as usize,
+                MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (block_view + 4 * CUT) as *const _,
+                    (4 * CUT) as u64,
+                    BLOCK - 4 * CUT,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+                .Value as usize,
+            )
+        };
+        /// (The two views and the hole, unmapped and released however the test
+        /// ends.)
+        struct Apart {
+            section: usize,
+            parts: [(usize, usize); 2],
+            hole: usize,
+        }
+        impl Drop for Apart {
+            fn drop(&mut self) {
+                use windows_sys::Win32::System::Memory::{
+                    MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, UnmapViewOfFile2, VirtualFree,
+                };
+                // SAFETY: our views (each its own placeholder's) taken away into
+                // them and the three placeholders released; the section's last
+                // reference.
+                unsafe {
+                    for (at, _) in self.parts {
+                        UnmapViewOfFile2(
+                            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                            MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ },
+                            MEM_PRESERVE_PLACEHOLDER,
+                        );
+                        VirtualFree(at as *mut _, 0, MEM_RELEASE);
+                    }
+                    VirtualFree(self.hole as *mut _, 0, MEM_RELEASE);
+                    windows_sys::Win32::Foundation::CloseHandle(self.section as *mut _);
+                }
+                crate::inplace::views_gone(self.parts[0].0, BLOCK);
+                forget_guard_state(self.parts[0].0 / BLOCK, (self.parts[0].0 + BLOCK).div_ceil(BLOCK));
+            }
+        }
+        let apart = Apart {
+            section: section as usize,
+            parts: [(parts.0, 2 * CUT), (parts.1, BLOCK - 4 * CUT)],
+            hole: block_view + 2 * CUT,
+        };
+        assert_eq!((apart.parts[0].0, apart.parts[1].0), (block_view, block_view + 4 * CUT), "the two parts");
+        // The census knows the surviving title views and their section
+        // offsets; the reserved hole between them is not title memory.
+        crate::inplace::title_memory_view(block_view, 2 * CUT, section as usize, 0);
+        crate::inplace::title_memory_view(block_view + 4 * CUT, BLOCK - 4 * CUT, section as usize, (4 * CUT) as u64);
+        let block = block_view / BLOCK;
+        // (Read-only by our hand, region at a time: one call over the block
+        // would be refused, the hole between the views.)
+        for (at, len) in apart.parts {
+            let mut old = 0;
+            // SAFETY: our views; only their protection changes.
+            assert_ne!(
+                unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, PAGE_READONLY, &mut old) },
+                0,
+                "the part at {at:#x}, read-only"
+            );
+        }
+        // (The record an open leaves where a give-back did not come back.)
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.desynced.insert(block);
+        }
+        assert!(
+            !PROTECTED.all(block, block + 1),
+            "no bit of ours over a block it could not give back"
+        );
+        let at = block_view + 4 * CUT + 16;
+        assert_eq!(protection_of(at), PAGE_READONLY, "read-only by our hand");
+        let probe = DecliningProbe::arm(block_view, block_view + BLOCK);
+        // SAFETY: the view's page, opened by the handler.
+        unsafe { (at as *mut u32).write(0x4848_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        // (The whole block is no longer one region, and the give-back of it was
+        // asked for as one: taken a committed region at a time.)
+        assert_eq!(
+            declined, 0,
+            "the write at {at:#x} was declined: the block is two views and a hole, and the give-back was asked \
+             for the block"
+        );
+        assert!(writable(at), "the part written is writable");
+        assert!(
+            writable(block_view),
+            "the block's other part is not writable: the give-back did not cover every region of it"
+        );
+        // (The hole is left alone: nothing of the title's is there to make
+        // writable.)
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: plain data filled in by the query.
+        unsafe { VirtualQuery((block_view + 2 * CUT) as *const _, &mut info, size_of_val(&info)) };
+        assert_eq!(info.State, MEM_RESERVE, "the hole the host left is committed or gone: {:#x}", block_view + 2 * CUT);
+        assert!(
+            !guarded(block, |g| g.desynced.contains(&block)),
+            "the record the give-back was taken by is not given up"
+        );
+        drop(apart);
+    }
+
+    /// A page shown at two addresses, guarded, noted clean and in the journal at
+    /// both, and a cut inside the block of one of them: `title_memory_cut` takes
+    /// that block out of the guards' hands — and the page's *other* view cannot
+    /// stay clean or published. The bytes a copy there holds are of a page the
+    /// title has unmapped a part of, and a write into that part through the
+    /// other view lands with no fault at all.
+    #[test]
+    fn a_cut_inside_a_page_shown_twice_leaves_no_view_of_it_clean() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        const SIZE: usize = 2 * BLOCK;
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let views = std::sync::Arc::new(std::sync::Mutex::new(Views::take(section, &[(view, SIZE)])));
+        // A second view of the section's second block, at an address of the
+        // OS's choosing: the page the cut is made in, shown twice.
+        // SAFETY: another view of the section; the `Views` of this test unmaps
+        // it.
+        let two = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize };
+        assert_ne!(two, 0, "a second view");
+        forget_test_range(two, BLOCK);
+        views.lock().unwrap_or_else(|e| e.into_inner()).views.push((two, BLOCK));
+        // (Both views told to the census again: the late address's forget takes
+        // the entry of whichever view it overlapped.)
+        crate::inplace::views_gone(view, SIZE);
+        crate::inplace::title_memory_view(view, SIZE, section, 0);
+        crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
+        let other = two / BLOCK;
+        // The other view's own asking: read-only by the guards' hand, clean, and
+        // its page in the journal — a copy of it is current there.
+        assert!(guard(two, two + BLOCK).is_some(), "the page, at its other view");
+        assert!(
+            guarded(other, |g| g.protected.contains(other) && g.clean.contains(other)),
+            "read-only by our hand, and clean"
+        );
+        publish(&[other]);
+        assert!(PUBLISHED.any(other, other + 1), "and its page is in the journal");
+        // The whole view taken with it (the page's other view is covered by the
+        // asking above), and the cut inside that page's block.
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        let cut_block = view / BLOCK + 1;
+        let cut = view + BLOCK + 2 * CUT;
+        assert_eq!(cut_block, cut / BLOCK, "the cut is inside the second block");
+        assert_eq!((cut - view) % CUT, 0, "on a 4 KiB page");
+        assert_ne!((cut - view) % BLOCK, 0, "and inside the block, not at its edge");
+        {
+            let _changing = title_memory_remapping();
+            title_memory_cut(view, SIZE, section, 0, cut, CUT);
+        }
+        let (protected, clean, bit) = {
+            let g = Guards::lock(shard_of(cut_block));
+            (
+                g.protected.contains(cut_block),
+                g.clean.contains(cut_block),
+                PROTECTED.all(cut_block, cut_block + 1),
+            )
+        };
+        assert!(!protected && !clean && !bit, "the cut block is out of the guards' hands");
+        // The page's other view is not left trusting it.
+        let (other_clean, other_published) = (
+            guarded(other, |g| g.clean.contains(other)),
+            PUBLISHED.any(other, other + 1),
+        );
+        assert!(
+            !other_clean,
+            "the page was unmapped in part at {cut:#x} and its other view ({:#x}) is still noted clean: a \
+             copy keeps the bytes from before the unmapping, and a write into it through that view lands \
+             with no fault",
+            other * BLOCK
+        );
+        assert!(
+            !other_published,
+            "and the journal still answers for that view ({:#x}): the same write, one asking later",
+            other * BLOCK
+        );
+    }
+
+    /// A block is only partly what the runtime takes away: `title_memory_cut`
+    /// for a 4 KiB range inside a guarded 64 KiB block (`xmem::unmap`'s cut, a
+    /// view the title unmaps in part, `xmem.rs` `unmap`). The notification is
+    /// block-granular — `title_memory_unmapping` clears *whole* blocks
+    /// overlapping the range and gives no write access back, its protection
+    /// being the host's unmapping to take — so where the range does not cover
+    /// the block, the part that stays is left `PAGE_READONLY`, out of the sets
+    /// and out of `PROTECTED`: read-only with no ownership, the one state
+    /// `on_write` declines. (xmem's own `PAGE` is [`BLOCK`], so this is the
+    /// range a cut of a view unmapped *in part* makes: the view's ends are
+    /// block-aligned, the range the title gave up need not be.)
+    ///
+    /// **The invariant**: the part that stays must be writable, or the block
+    /// must keep exact provenance for the handler — never read-only with
+    /// nothing to know it by. (It was RED before `title_memory_unmapping`
+    /// gave a partly covered block's pages their write access back.)
+    #[test]
+    fn a_cut_inside_a_guarded_block_leaves_no_read_only_half_unowned() {
+        const SIZE: usize = BLOCK;
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let block = view / BLOCK;
+        let cut = view + 2 * CUT;
+        assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE]), "the block's page, written");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        // The discriminating precondition: the block is the guards', clean and
+        // read-only, and the cut is page-aligned *inside* it — not at either
+        // end, where a block-granular clear would be the whole of it.
+        assert!(guarded(block, |g| g.protected.contains(block) && g.clean.contains(block)));
+        assert!(PROTECTED.all(block, block + 1), "a bit of ours over it");
+        assert_eq!((cut - view) % CUT, 0, "the cut begins on a 4 KiB page");
+        assert_ne!((cut - view) % BLOCK, 0, "and inside the block, not at its edge");
+        assert!(cut + CUT <= view + SIZE, "the cut ends inside the block too");
+        // The runtime's own notification, inside the change it makes it in.
+        {
+            let _changing = title_memory_remapping();
+            title_memory_cut(view, SIZE, section, 0, cut, CUT);
+        }
+        // What the notification left: the whole block out of the guards' hands
+        // and nothing recorded of it — and the pages as we made them (the
+        // unmapping and remapping of the parts is the host's to make).
+        let (protected, clean, bit, recorded) = {
+            let g = Guards::lock(shard_of(block));
+            (
+                g.protected.contains(block),
+                g.clean.contains(block),
+                PROTECTED.all(block, block + 1),
+                g.desynced.contains(&block),
+            )
+        };
+        assert!(!protected && !clean, "the notification took the block out of the guards' hands");
+        assert!(!bit, "and its bit with it");
+        assert!(!recorded, "a successful give-back must not leave a refusal record");
+        let surviving = view + SIZE - CUT;
+        let protection = protection_of(surviving);
+        assert_ne!(protection, PAGE_READONLY, "the successful give-back left the surviving page read-only");
+        assert!(
+            protection != PAGE_READONLY || recorded,
+            "a cut inside block {block:#x} left the page that stays ({surviving:#x}) read-only \
+             ({protection:#x}) with no guard entry, no bit and no record (protected={protected}, \
+             clean={clean}, bit={bit}): a title write there is declined, as run76's was at 0x8a1fffe8"
+        );
     }
 
     /// Whether any of `calls`' spans covers a block of `[first, last)`.
