@@ -133,6 +133,7 @@ pub fn report_crashes() {
     SKIP_NULL_VTABLE.store(switch("VICTORY_SKIP_NULL_VTABLE"), Relaxed);
     SKIP_NULL_CHAIN.store(switch("VICTORY_SKIP_NULL_CHAIN"), Relaxed);
     SKIP_SMALL_WRITE.store(switch("VICTORY_SKIP_SMALL_WRITE"), Relaxed);
+    SKIP_NULL_PROBE.store(switch("VICTORY_SKIP_NULL_PROBE"), Relaxed);
     static AT_EXIT: std::sync::Once = std::sync::Once::new();
     // SAFETY: registers a function with the host CRT's exit table; it reads
     // our counters and logs, nothing else.
@@ -526,6 +527,18 @@ static SKIP_SMALL_WRITE: AtomicBool = AtomicBool::new(true);
 /// The stores [`skip_small_write`] skipped: `WRITE_SKIPS` at exit and in
 /// every crash report, beside the other two.
 static WRITE_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_SKIP_NULL_PROBE` (on unless it is `0`): the title's linear probe
+/// of a table that the same race left null is answered with the probe's own
+/// not-found value instead of ending the process (see [`skip_null_probe`]).
+/// Its own switch, as the other three have theirs: it is the same race's
+/// fourth symptom, and a run may want this one reported while the others are
+/// skipped. Read once by [`report_crashes`], as above.
+static SKIP_NULL_PROBE: AtomicBool = AtomicBool::new(true);
+
+/// The probes [`skip_null_probe`] answered not-found for: `NULL_PROBE_SKIPS`
+/// at exit and in every crash report, beside the other three.
+static NULL_PROBE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// Title images the loader mapped, that [`skip_null_chain`] may skip in: a
 /// fixed table, so that the handler reads it without a lock (the faulting
@@ -1305,16 +1318,162 @@ fn skip_small_write(context: &mut CONTEXT, record: &EXCEPTION_RECORD) -> bool {
     true
 }
 
+/// run81's site: the title's linear probe of a table, in its own code at the
+/// image's `0x6bb80`. It puts `-1` in `ax` (the not-found value its caller
+/// tests: `cmpw $-1,%ax; je`, at the image's `0x1400b8cf1`), returns at once
+/// for a count of zero, and otherwise scans `dx` records `0x70` bytes apart,
+/// comparing the key in `r8d` against the first dword of each; the record it
+/// finds is named in `r9d`, and falling off the end returns with `ax` still
+/// `-1`.
+///
+/// The fault it took in run81 was its first comparison — `44 39 01`, `cmp
+/// [rcx], r8d` — with `rcx = 8`: the table pointer the prologue advanced by 8
+/// was null, and the count was 2. The race that left it null is the chain
+/// guard's: the trace records the guard skipping that null object's field 28
+/// ms before (`null chain load skipped … base=0x0 disp=0x18 dst=8`). This is
+/// that race's fourth symptom, not a new one.
+///
+/// Only `cmp` reads here: no register takes a value, so the chain guard's
+/// "skip the load, the destination is 0" is not this fault's shape. Skipping
+/// the comparison alone would be worse than doing nothing: the flags it must
+/// set would be invented, and the loop would go on to `rcx = 0x78`, then
+/// `0xe8` — the same fault, one stride at a time, until the site's allowance
+/// ran out. What is skipped instead is the rest of the function, as the
+/// not-found answer it already has a path for: `rip` to the function's own
+/// `ret` (its stack and return address untouched, so it returns to its caller
+/// natively), `ax` the `-1` the prologue put there. The caller then takes its
+/// own fallback — `0x1400b8ced`'s `cmpw $-1,%ax; je 0x1400b8cfe` — which is
+/// what a probe of a table that is not there means.
+const PROBE_FUNCTION: [u8; 0x25] = [
+    0x66, 0xb8, 0xff, 0xff, // mov ax,0xffff — the not-found value
+    0x66, 0x85, 0xd2, // test dx,dx — a count of zero returns at once
+    0x7e, 0x1b, // jle +0x1b: the ret below
+    0x0f, 0xb7, 0xd2, // movzx edx,dx
+    0x48, 0x83, 0xc1, 0x08, // add rcx,8 — past the table's first dword
+    0x45, 0x31, 0xc9, // xor r9d,r9d — the record being looked at
+    0x44, 0x39, 0x01, // cmp [rcx],r8d — the key, against a record's first dword
+    0x74, 0x0d, // je +0x0d: found, r9d = eax
+    0x49, 0xff, 0xc1, // inc r9
+    0x48, 0x83, 0xc1, 0x70, // add rcx,0x70 — the stride
+    0x4c, 0x39, 0xca, // cmp rdx,r9 — the count
+    0x75, 0xef, // jne back to the comparison
+    0xc3, // ret: not found, and the count-of-zero path's
+];
+
+/// The comparison's offset in [`PROBE_FUNCTION`]: the instruction that faults
+/// when the table is not there.
+const PROBE_FAULT_AT: usize = 0x13;
+/// Its `ret`: where a not-found return leaves the function.
+const PROBE_RET_AT: usize = 0x24;
+/// The prologue's `add rcx,8`: the table pointer is `rcx` less this, so a null
+/// table leaves `rcx` at it.
+const PROBE_TABLE_AT: u64 = 8;
+/// The not-found value in `ax`, which the function's caller tests.
+const PROBE_NOT_FOUND: u64 = 0xffff;
+
+/// The guard for that fourth symptom: [`PROBE_FUNCTION`]'s comparison,
+/// reached with the table it scans null. Skipped: the rest of the function, by
+/// `rip` to its own `ret` and `ax` to the not-found value the prologue set —
+/// see [`PROBE_FUNCTION`] for why nothing per instruction is emulated.
+///
+/// Fail-closed, all of: a read (not a write, not an execute); an address
+/// below [`NULL_LIMIT`]; `rip` inside a title image the loader mapped; every
+/// byte of [`PROBE_FUNCTION`] between the function's first byte, which the
+/// fault's offset names, and its `ret` — the whole function, not an
+/// instruction of its shape, so that nothing but this function is answered;
+/// and the state it has at the comparison — `rcx` exactly the null table's
+/// `8`, the fault exactly the address the comparison reads (its displacement
+/// is none), `r9` exactly 0 (the first record), `rdx` a count the prologue's
+/// `movzx` of `dx` and its `jle` allow (`1..=0xffff`), and `ax` already the
+/// not-found value this returns, so that the answer given is the one the
+/// function's own path would have. Anything else returns `false` and is
+/// reported as before: a guard that guesses is worse than a crash that says
+/// where it was.
+///
+/// The site table and its loop breaker are the other guards', keyed by `rip`:
+/// a caller that keeps probing a table that is not there must stop being
+/// answered just the same.
+fn skip_null_probe(context: &mut CONTEXT, record: &EXCEPTION_RECORD) -> bool {
+    let p = record.ExceptionInformation;
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        || record.NumberParameters < 2
+        || p[0] != 0
+        || p[1] >= NULL_LIMIT
+    {
+        return false;
+    }
+    let rip = context.Rip as usize;
+    if !in_title_image(rip) {
+        return false;
+    }
+    let Some(start) = rip.checked_sub(PROBE_FAULT_AT) else {
+        return false;
+    };
+    // The function whole, from its first byte, and none of it past its page:
+    // one that straddles a page is not read here, and is reported as before.
+    if 0x1000 - (start & 0xfff) < PROBE_FUNCTION.len() {
+        return false;
+    }
+    let mut code = [0u8; PROBE_FUNCTION.len()];
+    // SAFETY: reads the title's code at `start` through the system, which
+    // faults nothing of ours; the buffer is ours.
+    if !unsafe { read_into(start, &mut code[..]) } {
+        return false;
+    }
+    if code != PROBE_FUNCTION {
+        return false;
+    }
+    // The state as well as the bytes: the table is null (`rcx` is the
+    // prologue's `base + 8`), the fault is the read the comparison makes of
+    // it, the scan is at its first record of a count that lets it run, and
+    // `ax` holds the value a not-found return leaves.
+    if context.Rcx != PROBE_TABLE_AT
+        || p[1] as u64 != context.Rcx
+        || context.R9 != 0
+        || context.Rdx == 0
+        || context.Rdx > 0xffff
+        || context.Rax & 0xffff != PROBE_NOT_FOUND
+    {
+        return false;
+    }
+    let Some(n) = count_skip(rip) else {
+        tracing::warn!(
+            site = %locate(rip),
+            "null table probe not answered as not found: too many at this site"
+        );
+        return false;
+    };
+    // The not-found return the rest of the function would make: its own `ret`
+    // (the stack and the return address as they are), and `ax` as the
+    // prologue left it. A call's flags are the caller's to set after it, so
+    // they are left as they were, as the vtable guard leaves a call's.
+    context.Rax = context.Rax & !0xffff | PROBE_NOT_FOUND;
+    context.Rip = (start + PROBE_RET_AT) as u64;
+    let total = NULL_PROBE_SKIPS.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(4) {
+        tracing::warn!(
+            site = %locate(rip),
+            count = context.Rdx,
+            key = format_args!("{:#x}", context.R8 as u32),
+            skip = n,
+            total,
+            "null table probe answered as not found"
+        );
+    }
+    true
+}
+
 /// The survival guards, in the order the handler runs them; `vtable`,
-/// `chain` and `write` are their switches as [`report_crashes`] read them.
-/// Their own switches, not each other's: a run that turns one off keeps the
-/// others.
+/// `chain`, `write` and `probe` are their switches as [`report_crashes`] read
+/// them. Their own switches, not each other's: a run that turns one off keeps
+/// the others.
 fn skip_null_faults(
     context: &mut CONTEXT,
     record: &EXCEPTION_RECORD,
     vtable: bool,
     chain: bool,
     write: bool,
+    probe: bool,
 ) -> bool {
     if vtable && skip_null_vtable(context, record) {
         return true;
@@ -1323,6 +1482,9 @@ fn skip_null_faults(
         return true;
     }
     if write && skip_small_write(context, record) {
+        return true;
+    }
+    if probe && skip_null_probe(context, record) {
         return true;
     }
     false
@@ -1367,12 +1529,15 @@ extern "C" fn skips_at_exit() {
     let vtable = NULL_VTABLE_SKIPS.load(Relaxed);
     let chain = NULL_CHAIN_SKIPS.load(Relaxed);
     let writes = WRITE_SKIPS.load(Relaxed);
+    let probes = NULL_PROBE_SKIPS.load(Relaxed);
     tracing::info!(
         null_vtable = vtable,
         null_chain = chain,
         small_write = writes,
+        null_probe = probes,
         sites,
-        "NULL_VTABLE_SKIPS {vtable} NULL_CHAIN_SKIPS {chain} WRITE_SKIPS {writes} SITES {sites} (at exit)"
+        "NULL_VTABLE_SKIPS {vtable} NULL_CHAIN_SKIPS {chain} WRITE_SKIPS {writes} \
+         NULL_PROBE_SKIPS {probes} SITES {sites} (at exit)"
     );
     if vtable != 0 {
         tracing::info!(skips = vtable, sites, "null vtable calls skipped (at exit)");
@@ -1382,6 +1547,9 @@ extern "C" fn skips_at_exit() {
     }
     if writes != 0 {
         tracing::info!(skips = writes, sites, "writes through a small pointer skipped (at exit)");
+    }
+    if probes != 0 {
+        tracing::info!(skips = probes, sites, "null table probes answered not found (at exit)");
     }
 }
 
@@ -1428,10 +1596,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
     }
     // `VICTORY_SKIP_NULL_VTABLE` / `VICTORY_SKIP_NULL_CHAIN` /
-    // `VICTORY_SKIP_SMALL_WRITE` (each on unless `0`): a virtual call through
-    // a null vtable pointer, a load through a null pointer in a chain of
-    // them, or a store through a small non-null pointer (a size where a
-    // pointer belongs) is the title's own lifecycle race, and is skipped
+    // `VICTORY_SKIP_SMALL_WRITE` / `VICTORY_SKIP_NULL_PROBE` (each on unless
+    // `0`): a virtual call through a null vtable pointer, a load through a
+    // null pointer in a chain of them, a store through a small non-null
+    // pointer (a size where a pointer belongs), or a linear probe of a table
+    // that is not there is the title's own lifecycle race, and is answered
     // rather than ending the process (see [`skip_null_faults`]).
     let skipped = {
         // SAFETY: the system passes the exception being dispatched, and
@@ -1443,6 +1612,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
                 SKIP_NULL_VTABLE.load(Relaxed),
                 SKIP_NULL_CHAIN.load(Relaxed),
                 SKIP_SMALL_WRITE.load(Relaxed),
+                SKIP_NULL_PROBE.load(Relaxed),
             )
         }
     };
@@ -1675,6 +1845,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         (
             WRITE_SKIPS.load(Relaxed),
             "writes through a small pointer skipped before this",
+        ),
+        (
+            NULL_PROBE_SKIPS.load(Relaxed),
+            "null table probes answered not found before this",
         ),
     ] {
         if skips != 0 {
@@ -2680,9 +2854,13 @@ mod tests {
     /// lives in a page registered as one. The page is leaked: its address
     /// stays out of every other test's allocations, so no other test's code
     /// can land inside the span, and the span stays good for the process.
+    ///
+    /// A slot is 0x40 bytes — the widest code here is the null-table probe's
+    /// whole function, 0x25 — so a code longer than a slot would run into the
+    /// next test's.
     fn title_code(slot: usize, code: &[u8]) -> usize {
         assert!(slot < 60, "slot {slot} is past the page's 60");
-        assert!(code.len() <= 0x20, "{} bytes is past a slot", code.len());
+        assert!(code.len() <= 0x40, "{} bytes is past a slot", code.len());
         static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let base = *BASE.get_or_init(|| {
             #[repr(align(4096))]
@@ -3215,31 +3393,256 @@ mod tests {
         );
     }
 
+    /// run81's probe, as the run reported it: the log's "code before" from the
+    /// function's first byte (behind five `cc`s of padding), then the
+    /// instruction the fault names, to the `ret` the count-of-zero path and
+    /// the loop's end both fall to.
+    fn probe_bytes() -> Vec<u8> {
+        // `66 b8 ff ff 66 85 d2 7e 1b 0f b7 d2 48 83 c1 08 45 31 c9`.
+        let mut code = vec![
+            0x66, 0xb8, 0xff, 0xff, 0x66, 0x85, 0xd2, 0x7e, 0x1b, 0x0f, 0xb7, 0xd2, 0x48, 0x83,
+            0xc1, 0x08, 0x45, 0x31, 0xc9,
+        ];
+        // `44 39 01 74 0d 49 ff c1 48 83 c1 70 4c 39 ca 75` and the `ef` the
+        // log cut off at: the `jne` back to the comparison.
+        code.extend_from_slice(&[
+            0x44, 0x39, 0x01, 0x74, 0x0d, 0x49, 0xff, 0xc1, 0x48, 0x83, 0xc1, 0x70, 0x4c, 0x39,
+            0xca, 0x75, 0xef,
+        ]);
+        // The not-found `ret` at 0x24.
+        code.push(0xc3);
+        assert_eq!(code.as_slice(), &PROBE_FUNCTION[..], "the bytes as run81 reported them");
+        code
+    }
+
+    /// The state run81's fault had at the comparison: a null table (`rcx` the
+    /// prologue's `8`), a count of 2, the scan at its first record, and the
+    /// prologue's `-1` in `ax`.
+    fn null_table(context: &mut CONTEXT) {
+        context.Rcx = 8;
+        context.Rdx = 2;
+        context.R9 = 0;
+        context.Rax = 0x6368_0ffff;
+    }
+
+    /// As if the title's probe in `code`, at `slot` of the title page, were
+    /// entered at `at` and faulted `kind` at `fault` with `state` set after
+    /// `rip`: how far the guard moved `rip` from the code's start, and the
+    /// context after.
+    fn probe_skip(
+        slot: usize,
+        code: &[u8],
+        at: usize,
+        fault: usize,
+        kind: usize,
+        state: impl Fn(&mut CONTEXT),
+    ) -> (Option<usize>, CONTEXT) {
+        let start = title_code(slot, code);
+        // SAFETY: an all-zero context is valid.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = (start + at) as u64;
+        context.EFlags = 0x202 | CMP_FLAGS;
+        state(&mut context);
+        let record = access_violation(fault, kind);
+        let answered = skip_null_probe(&mut context, &record);
+        (answered.then(|| context.Rip as usize - start), context)
+    }
+
     #[test]
-    fn the_three_survival_guards_keep_their_own_switch() {
+    fn a_probe_of_a_null_table_is_answered_as_its_not_found() {
+        let before = NULL_PROBE_SKIPS.load(Relaxed);
+        let code = probe_bytes();
+        // run81's fault, through the guard: the comparison at the function's
+        // 0x13, reading 0x8 — the null table's first dword — with a count of
+        // 2. Answered: the function's own `ret`, `ax` the -1 the prologue put
+        // there, the stack and the other registers as they were.
+        let (answered, context) = probe_skip(25, &code, 0x13, 0x8, 0, null_table);
+        assert_eq!(answered, Some(PROBE_RET_AT));
+        assert_eq!(context.Rax, 0x6368_0ffff, "ax is the -1 the prologue set");
+        assert_eq!(context.Rsp, 0, "the return address is the stack's to pop");
+        assert_eq!(context.Rcx, 8, "the table pointer is not touched");
+        assert_eq!(context.R9, 0);
+        assert_eq!(context.EFlags, 0x202 | CMP_FLAGS, "a call's flags are its caller's");
+        assert!(NULL_PROBE_SKIPS.load(Relaxed) > before, "answered probes are counted");
+        // A table of one record, and of every record a `dx` can count: the
+        // same answer.
+        assert_eq!(
+            probe_skip(25, &code, 0x13, 0x8, 0, |c| {
+                null_table(c);
+                c.Rdx = 1;
+            })
+            .0,
+            Some(PROBE_RET_AT)
+        );
+        assert_eq!(
+            probe_skip(25, &code, 0x13, 0x8, 0, |c| {
+                null_table(c);
+                c.Rdx = 0xffff;
+            })
+            .0,
+            Some(PROBE_RET_AT)
+        );
+    }
+
+    #[test]
+    fn anything_but_a_null_table_at_the_probe_is_not_answered() {
+        let code = probe_bytes();
+        // A base that is not null: 0x18 is small and is still a table that is
+        // there, and 0x1018 a page under it.
+        assert_eq!(
+            probe_skip(27, &code, 0x13, 0x18, 0, |c| {
+                null_table(c);
+                c.Rcx = 0x18;
+            })
+            .0,
+            None
+        );
+        assert_eq!(
+            probe_skip(27, &code, 0x13, 0x1018, 0, |c| {
+                null_table(c);
+                c.Rcx = 0x1018;
+            })
+            .0,
+            None
+        );
+        // A fault at another address than the one the comparison reads (it has
+        // no displacement), a write, and one above the null page.
+        assert_eq!(probe_skip(27, &code, 0x13, 0x10, 0, null_table).0, None);
+        assert_eq!(probe_skip(27, &code, 0x13, 0x8, 1, null_table).0, None);
+        assert_eq!(probe_skip(27, &code, 0x13, 0x1_0000, 0, null_table).0, None);
+        // A scan past its first record (the loop would have had to read one
+        // that was there), a count of zero (the prologue returns before the
+        // comparison), a count a `dx` cannot hold, and `ax` no longer the
+        // not-found value this would return.
+        assert_eq!(
+            probe_skip(27, &code, 0x13, 0x8, 0, |c| {
+                null_table(c);
+                c.R9 = 1;
+            })
+            .0,
+            None
+        );
+        assert_eq!(
+            probe_skip(27, &code, 0x13, 0x8, 0, |c| {
+                null_table(c);
+                c.Rdx = 0;
+            })
+            .0,
+            None
+        );
+        assert_eq!(
+            probe_skip(27, &code, 0x13, 0x8, 0, |c| {
+                null_table(c);
+                c.Rdx = 0x1_0000;
+            })
+            .0,
+            None
+        );
+        assert_eq!(
+            probe_skip(27, &code, 0x13, 0x8, 0, |c| {
+                null_table(c);
+                c.Rax = 0x1234_0007;
+            })
+            .0,
+            None
+        );
+        // Another instruction at the comparison — `45 39 01`, the key in r9d
+        // — and a function with a `ret` where its loop should be: not this
+        // function either.
+        let mut other = code.clone();
+        other[0x13] = 0x45;
+        assert_eq!(probe_skip(29, &other, 0x13, 0x8, 0, null_table).0, None);
+        let mut cut = code.clone();
+        cut[0x22] = 0xc3;
+        assert_eq!(probe_skip(29, &cut, 0x13, 0x8, 0, null_table).0, None);
+        // Not an access violation.
+        let at = title_code(28, &code) + 0x13;
+        // SAFETY: an all-zero record and context are valid.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        // SAFETY: as above.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = at as u64;
+        null_table(&mut context);
+        assert!(!skip_null_probe(&mut context, &record));
+        // Code outside every title image, the host's: the guard leaves it to
+        // be reported.
+        #[repr(align(4096))]
+        struct Outside([u8; 4096]);
+        let page = Box::leak(Box::new(Outside([0xcc; 4096])));
+        page.0[0x800..0x800 + code.len()].copy_from_slice(&code);
+        // SAFETY: as above.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = page.0.as_ptr() as u64 + 0x800 + 0x13;
+        null_table(&mut context);
+        assert!(!skip_null_probe(&mut context, &access_violation(0x8, 0)));
+    }
+
+    #[test]
+    fn a_probe_site_answered_too_often_is_reported_instead() {
+        // A site of its own: the probe shares the other three's table and
+        // breaker, keyed by the faulting instruction's address.
+        let code = probe_bytes();
+        for n in 1..=SKIP_LIMIT {
+            assert_eq!(
+                probe_skip(26, &code, 0x13, 0x8, 0, null_table).0,
+                Some(PROBE_RET_AT),
+                "answer {n}"
+            );
+        }
+        assert_eq!(
+            probe_skip(26, &code, 0x13, 0x8, 0, null_table).0,
+            None,
+            "past the limit, inside the window"
+        );
+    }
+
+    #[test]
+    fn the_survival_guards_keep_their_own_switch() {
         // mov (%rdi),%r15; call *0x8(%r15) at one site, the chain's load at
-        // another, a store through a small pointer at a third, with the
-        // registers null (or small) as at the title's own sites.
+        // another, a store through a small pointer at a third, the null-table
+        // probe at a fourth, with the registers null (or small) as at the
+        // title's own sites.
         let call = title_code(21, &[0x4c, 0x8b, 0x3f, 0x41, 0xff, 0x57, 0x08]) + 3;
         let load = title_code(22, &[0x4c, 0x8b, 0x42, 0x18]);
         let store = title_code(50, &[0x88, 0x42, 0x08]);
-        let attempt = |at: usize, fault: usize, kind: usize, base: u64, on: [bool; 3]| {
+        let code = probe_bytes();
+        let probe = title_code(24, &code) + 0x13;
+        fn attempt(
+            at: usize,
+            fault: usize,
+            kind: usize,
+            state: &dyn Fn(&mut CONTEXT),
+            on: [bool; 4],
+        ) -> bool {
             // SAFETY: an all-zero context is valid.
             let mut context: CONTEXT = unsafe { std::mem::zeroed() };
             context.Rip = at as u64;
-            context.Rdx = base;
-            skip_null_faults(&mut context, &access_violation(fault, kind), on[0], on[1], on[2])
-        };
+            state(&mut context);
+            skip_null_faults(
+                &mut context,
+                &access_violation(fault, kind),
+                on[0],
+                on[1],
+                on[2],
+                on[3],
+            )
+        }
         // Each guard skips its own shape with its own switch on, whatever the
         // others say, and none with its switch off.
-        assert!(attempt(call, 0x8, 0, 0, [true, true, true]));
-        assert!(attempt(call, 0x8, 0, 0, [true, false, false]));
-        assert!(!attempt(call, 0x8, 0, 0, [false, true, true]));
-        assert!(attempt(load, 0x18, 0, 0, [true, true, true]));
-        assert!(attempt(load, 0x18, 0, 0, [false, true, false]));
-        assert!(!attempt(load, 0x18, 0, 0, [true, false, true]));
-        assert!(attempt(store, 0xf8, 1, 0xf0, [true, true, true]));
-        assert!(attempt(store, 0xf8, 1, 0xf0, [false, false, true]));
-        assert!(!attempt(store, 0xf8, 1, 0xf0, [true, true, false]));
+        let null_base = |c: &mut CONTEXT| c.Rdx = 0;
+        let small = |c: &mut CONTEXT| c.Rdx = 0xf0;
+        assert!(attempt(call, 0x8, 0, &null_base, [true, true, true, true]));
+        assert!(attempt(call, 0x8, 0, &null_base, [true, false, false, false]));
+        assert!(!attempt(call, 0x8, 0, &null_base, [false, true, true, true]));
+        assert!(attempt(load, 0x18, 0, &null_base, [true, true, true, true]));
+        assert!(attempt(load, 0x18, 0, &null_base, [false, true, false, false]));
+        assert!(!attempt(load, 0x18, 0, &null_base, [true, false, true, true]));
+        assert!(attempt(store, 0xf8, 1, &small, [true, true, true, true]));
+        assert!(attempt(store, 0xf8, 1, &small, [false, false, true, false]));
+        assert!(!attempt(store, 0xf8, 1, &small, [true, true, false, true]));
+        assert!(attempt(probe, 0x8, 0, &null_table, [true, true, true, true]));
+        assert!(attempt(probe, 0x8, 0, &null_table, [false, false, false, true]));
+        assert!(!attempt(probe, 0x8, 0, &null_table, [true, true, true, false]));
     }
 }
