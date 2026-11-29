@@ -4917,6 +4917,15 @@ fn regions_writable(block: usize) -> bool {
     regions_of(block, false)
 }
 
+/// Whether a committed region is title view memory the guards may touch.
+/// MEM_MAPPED alone is not ownership: another section's view is left exactly
+/// as it is. The runtime's census is the authority, and pages at home stay
+/// writable for the host heap unless that home was explicitly given up.
+fn title_view_region(at: usize, end: usize) -> bool {
+    let len = end.saturating_sub(at);
+    len != 0 && crate::inplace::shown_bytes(at, len) == Some(len as u64) && !crate::inplace::at_home(at, len)
+}
+
 /// [`writable_regions`] (`give`: the regions made writable) and
 /// [`regions_writable`] (whether they are): the committed view regions of the
 /// block, one at a time.
@@ -4940,33 +4949,39 @@ fn regions_of(block: usize, give: bool) -> bool {
         if region_end <= at {
             return false;
         }
-        if info.State == MEM_COMMIT && is_view(at, region_end) {
-            any = true;
-            if give {
-                match info.Protect {
-                    // (Given back already: nothing to do.)
-                    PAGE_READWRITE => {}
-                    PAGE_READONLY => {
-                        let mut old = 0;
-                        // SAFETY: a region of a view of the title's, read-only
-                        // by our hand; only its protection changes.
-                        let done = unsafe { VirtualProtect(at as *const _, region_end - at, PAGE_READWRITE, &mut old) } != 0;
-                        if !done || !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
-                            if done {
-                                // (Not ours: put back as it was.)
-                                let mut was = old;
-                                // SAFETY: as above; what it was, put back.
-                                unsafe { VirtualProtect(at as *const _, region_end - at, old, &mut was) };
-                            }
-                            all = false;
-                        }
-                    }
-                    // (A protection of the title's own, or a guard: not for us
-                    // to change.)
-                    _ => all = false,
-                }
-            } else if info.Protect != PAGE_READWRITE {
+        if info.State == MEM_COMMIT {
+            if !title_view_region(at, region_end) {
+                // (Another owner's section, private memory, or pages at home:
+                // nothing of ours to give back, and no whole-block success.)
                 all = false;
+            } else {
+                any = true;
+                if give {
+                    match info.Protect {
+                        // (Given back already: nothing to do.)
+                        PAGE_READWRITE => {}
+                        PAGE_READONLY => {
+                            let mut old = 0;
+                            // SAFETY: a region of a view of the title's, read-only
+                            // by our hand; only its protection changes.
+                            let done = unsafe { VirtualProtect(at as *const _, region_end - at, PAGE_READWRITE, &mut old) } != 0;
+                            if !done || !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                                if done {
+                                    // (Not ours: put back as it was.)
+                                    let mut was = old;
+                                    // SAFETY: as above; what it was, put back.
+                                    unsafe { VirtualProtect(at as *const _, region_end - at, old, &mut was) };
+                                }
+                                all = false;
+                            }
+                        }
+                        // (A protection of the title's own, or a guard: not for us
+                        // to change.)
+                        _ => all = false,
+                    }
+                } else if info.Protect != PAGE_READWRITE {
+                    all = false;
+                }
             }
         }
         at = region_end;
@@ -5155,7 +5170,12 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                 // did come back is taken again: the copy paths go on with it.)
                 refused_any = true;
                 for &block in &group {
-                    if !regions_writable(block) {
+                    if regions_writable(block) {
+                        // (A record an in-flight protection call made before
+                        // this open is spent where the block actually came
+                        // back; it is not a refusal record any more.)
+                        g.desynced.remove(&block);
+                    } else {
                         g.desynced.insert(block);
                     }
                 }
@@ -6224,6 +6244,16 @@ pub(crate) fn install() {
             // (The store needs the page writable: a give-back Windows refused
             // would make it fault here again, on the same page, for ever.)
             if opened != 0 && !writable(at) {
+                // (A refresh may have taken the block back between its
+                // give-back and this look. It is ours again then, and the next
+                // pass opens it; declining here would strand an owned block.)
+                let guarded_again = {
+                    let g = guards_at(at);
+                    g.protected.contains(block) || PROTECTED.any(block, block + 1)
+                };
+                if guarded_again {
+                    continue;
+                }
                 break;
             }
             if opened != 0 {
@@ -6549,7 +6579,7 @@ fn read_only_block(block: usize, at: usize) -> bool {
             // nothing of the block's to validate.)
             MEM_FREE | MEM_RESERVE => {}
             MEM_COMMIT => {
-                if info.Protect != PAGE_READONLY || info.Type == MEM_IMAGE || !is_view(walk, region_end) {
+                if info.Protect != PAGE_READONLY || info.Type == MEM_IMAGE || !title_view_region(walk, region_end) {
                     return false;
                 }
                 if (walk..region_end).contains(&at) {
@@ -9439,6 +9469,34 @@ mod tests {
         assert_eq!(protection_of(two + KERNEL_PAGE), PAGE_READONLY, "nor was the later page opened silently");
     }
 
+    /// Region-wise give-back is for views the title's census owns, never for
+    /// an unrelated section that merely happens to be MEM_MAPPED.
+    #[test]
+    fn a_region_give_back_refuses_a_foreign_section_view() {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, VirtualProtect};
+        let _seams = seams::armed();
+        let (section, view) = unsafe {
+            // SAFETY: a fresh section and view of this test, deliberately not
+            // registered as title memory in the census.
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            assert_ne!(view, 0);
+            (section as usize, view)
+        };
+        forget_test_range(view, BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let mut old = 0;
+        // SAFETY: the foreign view; only its protection changes.
+        assert_ne!(unsafe { VirtualProtect(view as *const _, BLOCK, PAGE_READONLY, &mut old) }, 0);
+        assert!(
+            !writable_regions(view / BLOCK),
+            "a foreign MEM_MAPPED section was taken for title view space and made writable"
+        );
+        assert_eq!(protection_of(view), PAGE_READONLY, "the foreign section's protection must not change");
+    }
+
     /// A partial cut whose give-back is refused keeps its recovery record after
     /// the mapping change has finished. The change clears guard state for the
     /// cut range, but must not erase the only provenance for the surviving
@@ -9692,6 +9750,7 @@ mod tests {
                     VirtualFree(self.hole as *mut _, 0, MEM_RELEASE);
                     windows_sys::Win32::Foundation::CloseHandle(self.section as *mut _);
                 }
+                crate::inplace::views_gone(self.parts[0].0, BLOCK);
                 forget_guard_state(self.parts[0].0 / BLOCK, (self.parts[0].0 + BLOCK).div_ceil(BLOCK));
             }
         }
@@ -9701,6 +9760,10 @@ mod tests {
             hole: block_view + 2 * CUT,
         };
         assert_eq!((apart.parts[0].0, apart.parts[1].0), (block_view, block_view + 4 * CUT), "the two parts");
+        // The census knows the surviving title views and their section
+        // offsets; the reserved hole between them is not title memory.
+        crate::inplace::title_memory_view(block_view, 2 * CUT, section as usize, 0);
+        crate::inplace::title_memory_view(block_view + 4 * CUT, BLOCK - 4 * CUT, section as usize, (4 * CUT) as u64);
         let block = block_view / BLOCK;
         // (Read-only by our hand, region at a time: one call over the block
         // would be refused, the hole between the views.)
