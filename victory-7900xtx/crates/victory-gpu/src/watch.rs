@@ -4949,6 +4949,15 @@ fn owned_region(at: usize, end: usize, allocation: usize, owner: Option<usize>) 
         || crate::inplace::shown_bytes(at, end.saturating_sub(at)) == Some(end.saturating_sub(at) as u64)
 }
 
+/// The first region's allocation if it is a view the guards may own. This is
+/// the proof that distinguishes the base from a foreign tail; merely being
+/// the block's first AllocationBase is not itself ownership.
+fn base_owner(start: usize, end: usize) -> Option<usize> {
+    let (allocation, region_end) = allocation_at(start)?;
+    let region_end = region_end.min(end);
+    (is_view(start, region_end) && !crate::inplace::home_stays_writable(start, region_end - start)).then_some(allocation)
+}
+
 /// [`writable_regions`] (`give`: the regions made writable) and
 /// [`regions_writable`] (whether they are): the committed view regions of the
 /// block, one at a time.
@@ -4957,7 +4966,7 @@ fn regions_of(block: usize, give: bool) -> bool {
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
     let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
-    let owner = allocation_at(start).map(|(allocation, _)| allocation);
+    let owner = base_owner(start, end);
     let mut at = start;
     let mut all = true;
     let mut any = false;
@@ -4974,11 +4983,7 @@ fn regions_of(block: usize, give: bool) -> bool {
             return false;
         }
         if info.State == MEM_COMMIT {
-            if !owned_region(at, region_end, info.AllocationBase as usize, owner) {
-                // (Another owner's section, private memory, or pages at home:
-                // nothing of ours to give back, and no whole-block success.)
-                all = false;
-            } else {
+            if owned_region(at, region_end, info.AllocationBase as usize, owner) {
                 any = true;
                 if give {
                     match info.Protect {
@@ -5693,6 +5698,24 @@ fn came_back(at: usize, write: bool) -> bool {
     false
 }
 
+/// [`came_back`] for a fault whose give-back left a `desynced` record. The
+/// ordinary open used there only looks at `protected`; this recovery uses the
+/// all-view fallback that knows the record, immediately and again after the
+/// mapping change. It is never used for an ordinary title fault with no
+/// refused give-back, so the negative desynced controls stay exact.
+fn came_back_with_record(at: usize, block: usize) -> bool {
+    if CHANGING.try_with(|c| c.get().0).unwrap_or(true) {
+        return false;
+    }
+    let there = || open_every_view(block) || writable(at);
+    let before = changes();
+    if there() || again_after_change(before, there) {
+        MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 /// Whether `at` is in a committed page of a view that can be read.
 fn readable_view(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
@@ -5851,6 +5874,12 @@ fn title_memory_unmapping_with_census(at: usize, len: usize, forget_views: bool)
     for (shard, from, to) in segments(first, last) {
         if CHANGING.get().0 {
             note_changing(shard, from, to, true);
+        }
+        // (A bit can exist without a shard entry while an off-lock
+        // protection call is in flight. It goes with the unmapped range too,
+        // whether the block was in `whole`, `partial`, or only this bitmap.)
+        for block in from..to {
+            PROTECTED.clear(block);
         }
         let mut g = Guards::lock(shard);
         for &block in whole.iter().filter(|block| (from..to).contains(*block)) {
@@ -6270,6 +6299,7 @@ pub(crate) fn install() {
             // (Let go again before the next look: the runtime wants the
             // guards to end a change. [`open`] holds a shard's lock only for
             // its lookups, and asks Windows with none held.)
+            let mapping_before = changes();
             let (opened, noted, _, refused) = open_fault(at, at + 1, Some(block), false);
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
@@ -6287,6 +6317,14 @@ pub(crate) fn install() {
             // onto half a page.)
             if refused {
                 if !open_every_view(block) {
+                    // (A page away for a mapping change is not a genuine
+                    // protection refusal: wait for the change and open it as
+                    // before. With no mapping change, a genuine refusal still
+                    // declines rather than being retried through came_back.)
+                    let moved = mapping_before != changes() || !changes().is_multiple_of(2);
+                    if moved && came_back_with_record(at, block) {
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
                     return EXCEPTION_CONTINUE_SEARCH;
                 }
                 journal_write(at, journaled);
@@ -6610,7 +6648,7 @@ fn read_only_block(block: usize, at: usize) -> bool {
     if !(start..end).contains(&at) {
         return false;
     }
-    let owner = allocation_at(start).map(|(allocation, _)| allocation);
+    let owner = base_owner(start, end);
     let mut walk = start;
     let mut here = false;
     while walk < end {
@@ -6972,7 +7010,7 @@ mod seams {
         /// call's claim and the call (0: none).
         static WRITE_AT: Cell<usize> = const { Cell::new(0) };
         /// The block whose give-back is to fail (0: none).
-        static GIVE_BACK: Cell<usize> = const { Cell::new(0) };
+        static GIVE_BACK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         /// The block whose give-back is to fail *after* the others of its run
         /// came back (0: none): the run's call refused, then this block's
         /// ([`partial_give_back_run`], [`partial_give_back_one`]) — a group
@@ -7111,13 +7149,20 @@ mod seams {
 
     /// One give-back that Windows refuses: `block`'s, one-shot.
     pub(super) fn arm_failed_give_back(block: usize) {
-        GIVE_BACK.set(block);
+        GIVE_BACK.set((block, 1));
+    }
+
+    /// Two refused give-backs of the same block, then one that can come back:
+    /// the handler's open and its all-view repair both refuse, leaving its
+    /// mapping-change recovery to be exercised.
+    pub(super) fn arm_failed_give_back_twice(block: usize) {
+        GIVE_BACK.set((block, 2));
     }
 
     pub(super) fn give_back_fails(blocks: &[usize]) -> bool {
-        let block = GIVE_BACK.get();
+        let (block, left) = GIVE_BACK.get();
         if block != 0 && blocks.contains(&block) {
-            GIVE_BACK.set(0);
+            GIVE_BACK.set(if left > 1 { (block, left - 1) } else { (0, 0) });
             // (What a refused call leaves: `writable_one` takes the bit out of
             // `PROTECTED` whatever Windows answers, so the pages are read-only
             // and nothing of the guards' holds them — the state a fault after
@@ -7178,7 +7223,7 @@ mod seams {
     pub(super) fn disarm() {
         WIDENED.set(0);
         WRITE_AT.set(0);
-        GIVE_BACK.set(0);
+        GIVE_BACK.set((0, 0));
         PARTIAL.set(0);
         WATCHED.set(0);
         IN_WINDOW.with(|armed| *armed.borrow_mut() = None);
@@ -9239,6 +9284,41 @@ mod tests {
         drop(probe);
     }
 
+    /// A refusal while a mapping change is under way is not a permanent
+    /// protection failure: after the handler's open and its all-view repair
+    /// both refuse, the mapping-change path gets another try and the store is
+    /// resumed rather than declined (the run-71/74 recovery).
+    #[test]
+    fn a_give_back_refused_during_a_mapping_change_is_recovered() {
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert_eq!(guard(view, view + BLOCK), Some(vec![view / PAGE]));
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()));
+        assert!(guarded(block, |g| g.protected.contains(block)));
+        seams::arm_failed_give_back_twice(block);
+        // The mapping guard belongs to another thread, as in the title: this
+        // thread is a title writer, not the thread making the change.
+        let (ready, wait) = std::sync::mpsc::channel();
+        let changing = std::thread::spawn(move || {
+            let _changing = title_memory_remapping();
+            ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
+        wait.recv().unwrap();
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        let at = view + 16;
+        // SAFETY: the view, opened by the handler's mapping-change recovery or
+        // by the probe if that recovery regresses.
+        unsafe { (at as *mut u32).write(0x7174_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        changing.join().unwrap();
+        assert_eq!(declined, 0, "the mapping-change refusal was declined instead of recovered");
+        assert!(writable(at), "the recovered store's page is writable");
+    }
+
     /// A give-back the handler's own open is refused is recorded, and the
     /// store is retried on that record: `open_fault` leaves the block out of
     /// `protected` and `clean`, out of `PROTECTED`, and in `desynced` — not
@@ -9544,8 +9624,8 @@ mod tests {
 
     /// A title view and a different owner's section can share one 64 KiB
     /// block. A whole-block give-back must not make the foreign tail writable
-    /// on the title page's evidence; the region walk leaves it exactly as it
-    /// was, and the block as a whole is not reported open.
+    /// on the title page's evidence; the region walk opens only the owned
+    /// regions and leaves the foreign tail exactly as it was.
     #[test]
     fn a_region_give_back_refuses_a_foreign_section_view() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -9613,8 +9693,8 @@ mod tests {
         assert_ne!(unsafe { VirtualProtect(base as *const _, KERNEL_PAGE, PAGE_READONLY, &mut old) }, 0);
         assert_ne!(unsafe { VirtualProtect((base + KERNEL_PAGE) as *const _, BLOCK - KERNEL_PAGE, PAGE_READONLY, &mut old) }, 0);
         assert!(
-            !writable_one(base / BLOCK),
-            "the mixed-owner block was reported open as a whole"
+            writable_one(base / BLOCK),
+            "the title-owned region was not given back because a foreign region shares the block"
         );
         assert!(writable(base), "the title-owned first page was given back");
         assert_eq!(
