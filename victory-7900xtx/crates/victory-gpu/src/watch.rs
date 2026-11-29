@@ -6536,25 +6536,40 @@ mod tests {
     /// A view (or two) of a section, unmapped and forgotten when this goes —
     /// however the test ends. On the failure of a test that expects one, the
     /// view would otherwise stay mapped with its blocks' marks standing, and
-    /// the next test's mapping at that address would inherit them.
+    /// the next test's mapping at that address would inherit them. Each view
+    /// with its own length: the two views of a section need not cover the
+    /// same bytes.
     struct Views {
         section: usize,
-        views: Vec<usize>,
-        bytes: usize,
+        views: Vec<(usize, usize)>,
     }
 
     impl Views {
-        fn take(section: usize, views: &[usize], bytes: usize) -> Views {
-            Views { section, views: views.to_vec(), bytes }
+        fn take(section: usize, views: &[(usize, usize)]) -> Views {
+            Views { section, views: views.to_vec() }
         }
     }
 
     impl Drop for Views {
         fn drop(&mut self) {
-            drop_views(self.section, &self.views, self.bytes);
-            for &view in &self.views {
-                forget_guard_state(view / BLOCK, (view + self.bytes).div_ceil(BLOCK));
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            {
+                let _changing = title_memory_remapping();
+                for &(view, bytes) in &self.views {
+                    title_memory_remapped(view, bytes);
+                    // SAFETY: a view of the section, mapped by the test.
+                    unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+                }
+                // Unregister before CloseHandle so a recycled handle in another
+                // test cannot be unmapped here.
+                crate::title_memory_section_gone(self.section);
             }
+            for &(view, bytes) in &self.views {
+                forget_guard_state(view / BLOCK, (view + bytes).div_ceil(BLOCK));
+            }
+            // SAFETY: the section's last reference.
+            unsafe { CloseHandle(self.section as *mut std::ffi::c_void) };
         }
     }
 
@@ -8074,22 +8089,54 @@ mod tests {
             if shard_of(view / BLOCK) == shard_of(view / BLOCK + bytes / BLOCK - 1) {
                 return (section, view);
             }
-            let _ = Views::take(section, &[view], bytes);
+            let _ = Views::take(section, &[(view, bytes)]);
         }
         panic!("no {bytes}-byte view in one shard");
     }
 
-    /// [`two_views`], with the first view's blocks one shard's (see
-    /// [`one_view_one_shard`]).
-    fn two_views_one_shard(bytes: usize) -> (usize, usize, usize) {
+    /// A section of two blocks: `one`, a view of both, and `two`, a view of
+    /// the second block alone — the page of `one`'s block 1 shown at two
+    /// addresses, and `one`'s block 0 shown at one (the off-lock call's, and
+    /// the plan's when the aliased block is clean). `one`'s blocks are one
+    /// shard's, as in [`one_view_one_shard`].
+    ///
+    /// (`two_views` shows every page twice, and a page shown twice is
+    /// protected under the lock — `class 2` in `apply_runs` — so no off-lock
+    /// call ever spans one. A page shown once *beside* one shown twice is the
+    /// shape a coalesced span could reach over an aliased block.)
+    fn two_views_of_one_page() -> (usize, usize, usize) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
         for _ in 0..8 {
-            let (section, one, two) = two_views(bytes);
-            if shard_of(one / BLOCK) == shard_of(one / BLOCK + bytes / BLOCK - 1) {
+            // SAFETY: a fresh pagefile section of two blocks, mapped twice:
+            // both blocks, and the second alone; the views keep the section
+            // alive and the handle is closed when the views go.
+            let (section, one, two) = unsafe {
+                let section = CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    (2 * BLOCK) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize;
+                let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize;
+                (section as usize, one, two)
+            };
+            assert_ne!(one, 0);
+            assert_ne!(two, 0);
+            forget_test_range(one, 2 * BLOCK);
+            forget_test_range(two, BLOCK);
+            crate::inplace::title_memory_view(one, 2 * BLOCK, section, 0);
+            crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
+            if shard_of(one / BLOCK) == shard_of(one / BLOCK + 1) {
                 return (section, one, two);
             }
-            let _ = Views::take(section, &[one, two], bytes);
+            let _ = Views::take(section, &[(one, 2 * BLOCK), (two, BLOCK)]);
         }
-        panic!("no {bytes}-byte view in one shard");
+        panic!("no two-block view in one shard");
     }
 
     /// The range a [`DecliningProbe`] watches (0 to 0 when none), and how
@@ -8207,7 +8254,7 @@ mod tests {
     fn window_left_read_only() -> (Views, usize, usize) {
         const SIZE: usize = 2 * BLOCK;
         let (section, view) = one_view_one_shard(SIZE);
-        let views = Views::take(section, &[view], SIZE);
+        let views = Views::take(section, &[(view, SIZE)]);
         let gap = view / BLOCK + 1;
         // A copy takes both blocks: read-only, guarded, and clean.
         assert_eq!(guard(view, view + SIZE), Some((view / PAGE..(view + SIZE) / PAGE).collect()));
@@ -8343,7 +8390,7 @@ mod tests {
     #[test]
     fn a_page_the_title_made_read_only_after_an_old_open_is_still_declined() {
         let (section, view) = one_view(BLOCK);
-        let _views = Views::take(section, &[view], BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
         let block = view / BLOCK;
         assert!(guard(view, view + BLOCK).is_some(), "a view");
         // SAFETY: the view, opened by the guard's handler.
@@ -8365,55 +8412,69 @@ mod tests {
     }
 
     /// A page the title shows at two addresses, the window's state on one
-    /// view's block: the handler must open every protected view of that page
-    /// or decline. Opening one view and leaving the other looking guarded on a
-    /// page the title can write with no fault is the lost-write shape — the
-    /// other view's copy would be taken as current for a page that changed.
+    /// view's block: the handler must decline. The write that opened it opened
+    /// one view; the other is read-only by our hand still, and one copy taken
+    /// for current on a page that can be written is the lost-write shape.
+    ///
+    /// Driven through `apply_runs`: `one`'s block 0 is shown once and is the
+    /// plan's piece, `one`'s block 1 is the page `two` shows and is the call's
+    /// gap — the shape a coalesced span could reach over an aliased block
+    /// (the off-lock path itself protects a page shown twice under the lock,
+    /// `class 2`). The write inside the window is recorded, the call lands,
+    /// and the block is read-only with nothing of ours saying so.
     #[test]
-    fn a_desync_on_a_page_shown_twice_is_opened_at_every_view_or_declined() {
+    fn a_desync_on_a_page_shown_twice_is_declined() {
         const SIZE: usize = 2 * BLOCK;
         let _seams = seams::armed();
-        let (section, one, two) = two_views_one_shard(SIZE);
-        let _views = Views::take(section, &[one, two], SIZE);
+        let (section, one, two) = two_views_of_one_page();
+        let _views = Views::take(section, &[(one, SIZE), (two, BLOCK)]);
         let gap = one / BLOCK + 1;
-        let other = two / BLOCK + 1;
-        // Both views taken: read-only, guarded, and clean (the second view's
-        // asking covers the first's pages, and its own).
+        let other = two / BLOCK;
+        // Both views taken: read-only, guarded, and clean.
         assert!(guard(one, one + SIZE).is_some(), "a view");
-        assert!(guard(two, two + SIZE).is_some(), "the other view's copy");
+        assert!(guard(two, two + BLOCK).is_some(), "the pages shown at the other view");
         assert!(guarded(gap, |g| g.clean.contains(gap)), "clean");
         assert!(guarded(other, |g| g.clean.contains(other)), "clean at the other view");
-        // The first block written through this view: it opens; the gap block
-        // is clean, not in the plan, and its page is shown at both addresses.
+        // The block shown once written: it opens; the aliased block stays
+        // clean, so it is the gap of the call the plan's piece is made with.
         // SAFETY: the view, opened by the guard's handler.
         unsafe { ((one + 16) as *mut u32).write(0x1111_1111) };
         seams::arm_widened_call(gap);
         seams::arm_interleaved_write(gap * BLOCK + 16);
         assert!(guard(one, one + SIZE).is_some(), "a view");
+        // The window's state on the aliased block: read-only again, no bit of
+        // ours, not the guards', and the open that raced the call recorded —
+        // the second write below is only the fallback's if all of that is so.
         assert_eq!(protection_of(gap * BLOCK), PAGE_READONLY, "read-only again");
         assert!(!PROTECTED.all(gap, gap + 1), "no bit of ours");
-        // The other view of that page: read-only and the guards' still, as an
-        // open of one view leaves it (`VICTORY_OPEN_ONE_VIEW`), and not clean
-        // (the open in the window told it written).
+        let (protected, clean, recorded) = {
+            let g = Guards::lock(shard_of(gap));
+            (g.protected.contains(gap), g.clean.contains(gap), g.desynced.contains(&gap))
+        };
+        assert!(!protected && !clean, "not the guards'");
+        assert!(recorded, "the open that raced the call was recorded");
+        // The page's other view: read-only and the guards' still, as an open of
+        // one view leaves it (`VICTORY_OPEN_ONE_VIEW`), and not clean (the open
+        // told it written).
         assert!(guarded(other, |g| g.protected.contains(other)), "still read-only");
         assert!(!guarded(other, |g| g.clean.contains(other)), "told written by the open");
-        // The write: every protected view of the page opened, or a decline.
+        // The write: declined — one view opened and the other looking guarded
+        // is the lost-write shape, so nothing is taken here.
         let probe = DecliningProbe::arm(one, one + SIZE);
-        // SAFETY: the view, opened by the handler or by the probe.
+        // SAFETY: the view, opened by the probe once the guards decline.
         unsafe { ((gap * BLOCK + 16) as *mut u32).write(0x2222_2222) };
-        let opened_all = !guarded(other, |g| g.protected.contains(other)) && !PROTECTED.all(other, other + 1);
-        assert!(
-            probe.declined() == 1 || opened_all,
-            "the write at {:#x} was taken, and the page's other view ({other:#x}) still looks guarded",
-            gap * BLOCK
-        );
-        // (A write through that other view is not missed either way: it
-        // faults into the handler if the view was left read-only, and the block
-        // is not clean if it was opened, so the asking after it is told.)
+        assert_eq!(probe.declined(), 1, "the write at {:#x} was taken on a page shown twice", gap * BLOCK);
+        // (No other view may be clean while the page can be written.)
+        assert!(!guarded(other, |g| g.clean.contains(other)), "no copy may trust the other view");
+        // A later write through the other view is not missed: it faults (that
+        // view is read-only still) and is opened, and each view's asking is
+        // told of the page.
         // SAFETY: the other view.
-        unsafe { ((two + BLOCK + 16) as *mut u32).write(0x4444_4444) };
-        let told = guard(two, two + SIZE).expect("a view");
-        assert!(told.contains(&((two + BLOCK) / PAGE)), "the page, told written at its other view: {told:?}");
+        unsafe { (two as *mut u32).write(0x4444_4444) };
+        let told = guard(two, two + BLOCK).expect("a view");
+        assert!(told.contains(&other), "told written at the other view: {told:?}");
+        let told = guard(one, one + SIZE).expect("a view");
+        assert!(told.contains(&gap), "and at this one: {told:?}");
         drop(probe);
         // (Both views and the seams go with the scope, the assertion or not.)
     }
@@ -8515,7 +8576,7 @@ mod tests {
     #[test]
     fn a_write_to_a_view_page_read_only_with_no_open_before_it_is_still_declined() {
         let (section, view) = one_view(BLOCK);
-        let _views = Views::take(section, &[view], BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
         let block = view / BLOCK;
         assert!(is_view(view, view + BLOCK), "a tracked view");
         assert!(set_read_only(block, block + 1), "made read-only");
