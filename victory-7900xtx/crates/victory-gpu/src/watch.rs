@@ -9540,20 +9540,28 @@ mod tests {
         // (The page is freed and forgotten with `page`, assertions or not.)
     }
 
-    /// The same refusal for a page the OS gives out again where a view was:
-    /// a block whose only note was the record of an open that raced a call
-    /// (`desynced`) — the window's real state, no state put by hand — is freed
-    /// ([`title_memory_freed`]), and the page the title puts there itself, made
-    /// read-only exactly, is not opened on the record of the page that was
-    /// there.
+    /// A page the OS gives out again where a view was, after the block's only
+    /// note is dropped with the page: a block whose one mark was the record of
+    /// an open that raced a call (`desynced`) — the window's real state, nothing
+    /// put by hand — is freed ([`title_memory_freed`]) and must keep nothing.
     ///
     /// (`title_memory_freed` decides what it has to clear from `protected`,
     /// `absent`, `foreign` and `aliased` alone: a block whose only mark is
     /// `desynced` returns before `forget_opened` is reached, and the record
-    /// outlives the page it was made for.)
+    /// outlives the page it was made for — after which the block is the
+    /// handler's to open for a page that is no view's, which is the ownership
+    /// the record decides.)
+    ///
+    /// The reclaimed page is the test's tail, not its discriminator: under Wine
+    /// the memory the OS hands out again is private (`MEM_PRIVATE`), and
+    /// [`is_view`] does not answer for that as it does for a mapping, so whether
+    /// [`read_only_block`] takes it is not something this test can lean on. What
+    /// the record's assertion above settles is the ownership; the write after it
+    /// is only what such a page's next fault would be.
     #[test]
     fn a_freed_block_keeps_no_record_for_the_page_the_title_puts_there() {
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        const SIZE: usize = 2 * BLOCK;
         let _seams = seams::armed();
         let (mut views, view, gap) = window_left_read_only();
         let (protected, clean) = {
@@ -9563,19 +9571,26 @@ mod tests {
         assert!(!protected && !clean, "the fixture's state: no entry of ours");
         assert!(!PROTECTED.all(gap, gap + 1), "and no bit of ours");
         assert!(guarded(gap, |g| g.desynced.contains(&gap)), "and the record");
-        // (The title takes the view away — the mapping is gone before it tells
-        // the guards the memory is freed — and the `Views` it came from keeps
-        // only the section, which has no view left to unmap.)
+        // (The view goes, and the census is told with it: a view of a section
+        // this test has closed behind it is nobody's. A run tells the guards of
+        // a free before the title's `VirtualFree`; here the mapping is taken
+        // first so that the address is free for the title's own page, which is
+        // what the record must not reach.)
         views.views.clear();
         // SAFETY: the fixture's view.
         unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        crate::inplace::views_gone(view, SIZE);
+        // (The block beside it — the plan's piece — keeps nothing of the asking
+        // that opened it: its heat and its `opened` are no part of this, and a
+        // stale one would be a note of ours at a recycled address. The record's
+        // own block, `gap`, is past the range.)
+        forget_guard_state(view / BLOCK, gap);
         title_memory_freed(gap * BLOCK, BLOCK);
         assert!(
             !guarded(gap, |g| g.desynced.contains(&gap)),
             "a freed block keeps the record of the page that was there"
         );
-        // (The address is the title's again: private memory of its own, made
-        // read-only — no view, nothing of ours to open.)
+        // (The address is the title's again: its own page, made read-only.)
         let page = PrivatePage::reclaim(gap * BLOCK);
         let mut old = 0;
         // SAFETY: the page is ours; only its protection changes.
@@ -9587,7 +9602,7 @@ mod tests {
         let declined = probe.declined();
         drop(probe);
         drop(page);
-        assert_eq!(declined, 1, "a page the title made read-only was opened on a freed block's record");
+        assert_eq!(declined, 1, "the write at the title's own page was taken, not declined");
     }
 
     /// A page the title made inaccessible: read-only for a reason that is not
