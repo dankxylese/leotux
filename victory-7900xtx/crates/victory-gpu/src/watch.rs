@@ -7632,6 +7632,199 @@ mod tests {
             }
         }
     }
+
+    /// One pagefile section mapped once: the title's kind of view, and
+    /// tracked ([`crate::inplace::title_memory_view`]); the section handle
+    /// and the view.
+    ///
+    /// ([`two_views`] is for the pages a copy sees at more than one address.
+    /// A page the title shows once is the kind an off-lock protection is
+    /// asked for with the shard's lock given back, so the window that leaves
+    /// one read-only with no bit of ours is a window of a one-view page.)
+    fn one_view(bytes: usize) -> (usize, usize) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        // SAFETY: a fresh pagefile section, mapped once; the view keeps the
+        // section alive and the handle is closed by the caller.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, bytes as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
+            assert_ne!(view, 0);
+            forget_test_range(view, bytes);
+            crate::inplace::title_memory_view(view, bytes, section as usize, 0);
+            (section as usize, view)
+        }
+    }
+
+    /// The protection Windows reports for the page `at` lies in.
+    fn protection_of(at: usize) -> u32 {
+        use std::mem::size_of_val;
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        assert_ne!(n, 0, "a view");
+        info.Protect
+    }
+
+    /// The range a [`DecliningProbe`] watches (0 to 0 when none), and how
+    /// many write faults of it got past the guards.
+    static PROBE_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static PROBE_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static PROBE_DECLINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The last handler in the chain (the guards' is first): a write fault
+    /// the guards declined is recorded, and the page is opened here, so that
+    /// the test that armed this can say the write was declined instead of
+    /// the process dying on it. (What a declined write does in a run —
+    /// `EXCEPTION_CONTINUE_SEARCH` and an access violation nobody takes — is
+    /// the run70/75 crash; a test cannot let that happen and still report.)
+    unsafe extern "system" fn probe_declined(
+        info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+    ) -> i32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+        const CONTINUE_SEARCH: i32 = 0;
+        const CONTINUE_EXECUTION: i32 = -1;
+        const WRITE: usize = 1;
+        // SAFETY: the system passes the exception being dispatched.
+        let r = unsafe { &*(*info).ExceptionRecord };
+        if r.ExceptionCode != windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION as i32
+            || r.NumberParameters < 2
+            || r.ExceptionInformation[0] != WRITE
+        {
+            return CONTINUE_SEARCH;
+        }
+        let at = r.ExceptionInformation[1];
+        if at < PROBE_FIRST.load(Relaxed) || at >= PROBE_END.load(Relaxed) {
+            return CONTINUE_SEARCH;
+        }
+        PROBE_DECLINED.fetch_add(1, Relaxed);
+        let mut old = 0;
+        // SAFETY: the page the write faulted on, which the guards left
+        // read-only; only its protection changes.
+        unsafe { VirtualProtect((at & !0xfff) as *const _, 0x1000, PAGE_READWRITE, &mut old) };
+        CONTINUE_EXECUTION
+    }
+
+    /// [`probe_declined`], watching one range for the life of a test.
+    struct DecliningProbe(*mut std::ffi::c_void);
+
+    impl DecliningProbe {
+        fn arm(first: usize, end: usize) -> DecliningProbe {
+            use std::sync::atomic::Ordering::Relaxed;
+            use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+            PROBE_FIRST.store(first, Relaxed);
+            PROBE_END.store(end, Relaxed);
+            PROBE_DECLINED.store(0, Relaxed);
+            // SAFETY: a handler that lives until the handle is removed.
+            let handle = unsafe { AddVectoredExceptionHandler(0, Some(probe_declined)) };
+            assert!(!handle.is_null(), "the last handler in the chain");
+            DecliningProbe(handle)
+        }
+
+        /// The write faults of the range that got past the guards.
+        fn declined(&self) -> usize {
+            PROBE_DECLINED.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for DecliningProbe {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering::Relaxed;
+            use windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler;
+            // SAFETY: the handle `arm` was given.
+            unsafe { RemoveVectoredExceptionHandler(self.0) };
+            PROBE_FIRST.store(0, Relaxed);
+            PROBE_END.store(0, Relaxed);
+        }
+    }
+
+    /// A view's page left read-only with no `PROTECTED` bit and no
+    /// `protected` entry — what a protection call that arrives after a write
+    /// has opened the block leaves: the call makes the span read-only again,
+    /// and the note that would make the block the guards' again is never
+    /// made (`apply_runs`, `VICTORY_PROTECT_OFFLOCK`; the run70/75 crash,
+    /// where the second write to the block found the page and the handler
+    /// declined it).
+    ///
+    /// The handler must take that write: the page is a tracked view's, data,
+    /// committed, and read-only, and that is enough to know it was ours to
+    /// open — the bit is a claim that can be taken back by an open in the
+    /// window, not the only word that the page is the guards'.
+    ///
+    /// RED before the fallback: the second write is declined (`open_fault`
+    /// opens only what is in `g.protected`), which the probe records, so the
+    /// test fails on its assertion instead of taking the test process down.
+    #[test]
+    fn a_write_to_a_view_page_read_only_with_no_bit_of_ours_is_taken() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        const SIZE: usize = BLOCK;
+        let (section, view) = one_view(SIZE);
+        let block = view / BLOCK;
+        let (first, second) = (view + 16, view + 32);
+        let at = |of: usize| of as *mut u32;
+        // A copy takes the view: its block read-only, guarded, and clean.
+        assert_eq!(guard(view, view + SIZE), Some((view / PAGE..(view + SIZE) / PAGE).collect()));
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written yet");
+        // The title writes it once: the fault is taken, the block opens, and
+        // nothing of ours says it is the guards' any more.
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { at(first).write(0x1111_1111) };
+        // SAFETY: as above.
+        assert_eq!(unsafe { (first as *const u32).read() }, 0x1111_1111);
+        assert!(!PROTECTED.all(block, block + 1), "an open clears the bit");
+        {
+            let g = Guards::lock(shard_of(block));
+            assert!(!g.protected.contains(block) && !g.clean.contains(block), "opened");
+        }
+        // The protection call arriving after that open — the one `apply_runs`
+        // makes with the shard's lock given back, over a span this block was
+        // a gap in — and no note to follow it.
+        assert!(set_read_only(block, block + 1), "made read-only");
+        assert_eq!(protection_of(first), PAGE_READONLY, "read-only, and no bit of ours");
+        // The second write: opened on the tree this test is for, declined on
+        // the tree before it (the probe says so, and the test fails on it).
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: as above, once the handler has opened the page.
+        unsafe { at(second).write(0x2222_2222) };
+        assert_eq!(probe.declined(), 0, "the guards declined the write at {second:#x}: read-only, no bit of ours");
+        // SAFETY: as above.
+        assert_eq!(unsafe { (second as *const u32).read() }, 0x2222_2222);
+        assert!(writable(second), "the page is writable again");
+        assert!(!PROTECTED.all(block, block + 1), "and no bit left behind");
+        // Told written at the next asking: the block is not clean.
+        assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE]));
+        drop(probe);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// The probe sees a refusal when there is one: a read-only page that is
+    /// no view's is not the guards' to open, and its write stays declined
+    /// (`VICTORY_PROTECT_OFFLOCK` asks no protection of such a page, so the
+    /// fallback must not take one for the other). Green on both trees, and
+    /// what makes the assertion of the test above mean something: the probe
+    /// is reached, and records, when the guards do refuse.
+    #[test]
+    fn a_write_to_a_read_only_page_that_is_no_view_is_still_declined() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        // SAFETY: a page of our own, read-only by the call below, freed at
+        // the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        forget_test_range(at, PAGE);
+        assert!(set_read_only(at / BLOCK, at / BLOCK + 1), "made read-only");
+        assert_eq!(protection_of(at), PAGE_READONLY);
+        let probe = DecliningProbe::arm(at, at + PAGE);
+        // SAFETY: the page, opened by the probe once the guards refuse it.
+        unsafe { (at as *mut u32).write(1) };
+        assert_eq!(probe.declined(), 1, "a read-only page that is no view's is not the guards' to open");
+        drop(probe);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
 }
 
 #[cfg(test)]
