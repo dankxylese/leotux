@@ -5770,6 +5770,31 @@ pub(crate) fn install() {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
+        // (The same window with no bit of ours left at all, which is what a
+        // span read-only by a call that arrives *after* a write opened one of
+        // its blocks leaves: the call made it read-only again, and the open in
+        // between took the bit and the entry with it (run70, run75). A block a
+        // write has opened before, on a committed read-only data page of a
+        // tracked view — [`opened_before_and_ours`], [`read_only_view`] — is
+        // the guards' still: its write access is given back and it is told
+        // opened again, as the fault's own open would have. Nothing outside
+        // those conditions is taken: a page read-only for another reason,
+        // memory of someone else's, a hole, the kernel's, or a view block no
+        // write has opened, is declined as before
+        // (`VICTORY_PROTECT_FALLBACK=0` declines all of them).)
+        if protect_fallback() && ours.is_none() && !PROTECTED.any(block, block + 1) && read_only_view(at) {
+            let mut g = guards_at(at);
+            if opened_before_and_ours(&g, block) {
+                g.clean.remove(block);
+                alias_forgotten(&mut g, block);
+                PUBLISHED.clear(block);
+                make_writable(&[block]);
+                g.opened(block);
+                #[cfg(feature = "diagnostics")]
+                crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
         if writable(at) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -5796,6 +5821,57 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+/// Whether a write fault to a tracked view's page left read-only with no bit
+/// of ours is opened by the handler ([`opened_before_and_ours`],
+/// [`read_only_view`]); `=0`: declined, as it was before the fallback
+/// (`VICTORY_PROTECT_FALLBACK`).
+///
+/// The desync it is for is not one path's: any protection call that arrives
+/// after a write has opened a block of its span leaves the block read-only
+/// with the bit and the entry the open took, whether the call was the whole
+/// of one run or a span over blocks read-only already. So it is not tied to
+/// [`protect_off_lock`]; the window outlives the switches that widen it.
+fn protect_fallback() -> bool {
+    crate::toggled!("VICTORY_PROTECT_FALLBACK")
+}
+
+/// Whether `g` holds nothing that says `block` is not the guards' to open,
+/// and one thing that does: a write opened it before ([`Guards::opened`],
+/// noted by [`open_fault`] for the fault's block). That entry is the evidence
+/// of the run70/75 shape — the open in the window, then the second write —
+/// and a block read-only with no such history is not taken (a page the title
+/// protects itself, or one this runtime has not written).
+fn opened_before_and_ours(g: &Guards, block: usize) -> bool {
+    g.opened.contains_key(&block)
+        && !g.protected.contains(block)
+        && !g.clean.contains(block)
+        && !g.absent.contains(block)
+        && !g.foreign.contains(&block)
+        && !g.left_alone(block)
+        && !watched(block)
+}
+
+/// Whether the page `at` lies in is committed data of a view that is
+/// read-only *exactly*: `PAGE_READONLY`, with no `PAGE_GUARD`, no
+/// `PAGE_NOACCESS`, no execute and no write-copy — the protections that stay
+/// refused, as [`set_read_only`] and [`writable_one`] ask the same question of
+/// what Windows reports — and no image (code). [`is_view`] is the word on the
+/// view, as [`guard`] asks it.
+fn read_only_view(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
+    };
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    n != 0
+        && info.State == MEM_COMMIT
+        && info.Protect == PAGE_READONLY
+        && info.Type != MEM_IMAGE
+        && is_view(at, at + 1)
 }
 
 /// Serializes tests that exercise the single process-global standing asking
@@ -7750,10 +7826,11 @@ mod tests {
     /// where the second write to the block found the page and the handler
     /// declined it).
     ///
-    /// The handler must take that write: the page is a tracked view's, data,
-    /// committed, and read-only, and that is enough to know it was ours to
-    /// open — the bit is a claim that can be taken back by an open in the
-    /// window, not the only word that the page is the guards'.
+    /// The handler must take that write: a block a write has opened before,
+    /// on a committed read-only data page of a tracked view, is the guards'
+    /// still — the bit is a claim an open in the window can take back, not
+    /// the only word that the page is theirs, and the very open that took it
+    /// is the evidence (`g.opened`, [`opened_before_and_ours`]).
     ///
     /// RED before the fallback: the second write is declined (`open_fault`
     /// opens only what is in `g.protected`), which the probe records, so the
@@ -7824,6 +7901,32 @@ mod tests {
         drop(probe);
         // SAFETY: our allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A read-only page of a tracked view, data, with no write that has
+    /// opened it before: not the guards' to take either. The fallback's
+    /// evidence is the `opened` entry — the open in the off-lock window —
+    /// and a page read-only for a reason of its own (the title's protection,
+    /// a view this runtime never wrote) is still declined, as the run71
+    /// switch-off run was right to be.
+    #[test]
+    fn a_write_to_a_view_page_read_only_with_no_open_before_it_is_still_declined() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        let (section, view) = one_view(BLOCK);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        assert_eq!(protection_of(view), PAGE_READONLY);
+        {
+            let g = Guards::lock(shard_of(block));
+            assert!(!g.opened.contains_key(&block), "no write has opened it");
+        }
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards refuse it.
+        unsafe { (view as *mut u32).write(1) };
+        assert_eq!(probe.declined(), 1, "no open before it: not the guards' to take");
+        drop(probe);
+        drop_views(section, &[view], BLOCK);
     }
 }
 
