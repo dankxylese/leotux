@@ -6,11 +6,13 @@ the open world comes after.
 
 ## Current queue (2026-11-28, post-rollback; the closed paths are in closed-paths.md)
 
-IN FLIGHT (implementation, each with a verification agent after):
-- leotux-coalesce: protection-call coalescing (~6-8 ms of the 21 ms churn). Verifying.
-- leotux-planesame: skip unchanged movie-plane uploads (foxhound's 21%->2% submitting-thread item).
-- leotux-askings: page-scoped write-watch askings instead of hold_all (1-3 ms).
-- leotux-hashcut: reduce the CARD_COMPARE hash volume (2.56 GiB/frame; the whole-buffer root-view declarations lead).
+## Next session: the off-lock protection race's real fix
+
+THE HANDLER FALLBACK (the correct general fix, enables the coalescing + hardens the whole off-lock path):
+- [ ] In the VEH write-fault handler (watch.rs:5709 on_write + open_fault): a title write to a read-only DATA page in a tracked view opens it even without the PROTECTED bit (currently open_fault only opens blocks in g.protected, so a read-only page with no bit = declined = the run70/75 crashes). The off-lock model produces these desyncs by design (the give-back isn't atomic with the call); the handler must be robust to them. Then re-enable the coalescing (the ~6-8 ms win) safely. The risk (the title's own intentionally read-only pages get made writable) is bounded: those are rare, and they currently crash anyway. Test: a gap block opened between an off-lock call and its give-back, then a second write — must be opened, not declined.
+- [ ] After that: re-land the coalescing (the reverts are f523f413 + c1db54ad) on top of the fallback.
+
+MERGED SINCE THE LAST LOG (run74 = the best run, 73.2 ms / 13.7 fps / stdev 8.7): planesame (verified + follow-ups), askings (verified), hashcut (the declaration narrowing, ~0 for this workload but correct), wcskip (the predicate fix), pageask (the assessment), GUARD_SPIN, the translator guard-at-join fix. Coalescing + coalesce-fix REVERTED (two crashes).
 
 SCOUTING: El1xr (the aggregation; the CPU-prepare 25-26 ms vs my 70; the batch 4+5 items: CARD_BLOCK_REUSE, HEAP_WARM, TABLE_NULL_ONCE, BAKE_INPUTS).
 
