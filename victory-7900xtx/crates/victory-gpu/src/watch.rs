@@ -4827,16 +4827,20 @@ fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize)) -> bool {
         }
     } else {
         for (from, to) in runs_of(blocks) {
-            let taken = writable_run(from, to);
-            all &= taken;
-            if taken {
+            if writable_run(from, to) {
                 for block in from..to {
                     back(block);
                 }
             } else {
                 // Not ours to give back as one (a block of the run is other
-                // memory's now, and the run was put back as it was): asked
-                // for a block at a time, as it was before.
+                // memory's now, and the run was put back as it was — or the run
+                // is no one region: a view the host has unmapped in part leaves
+                // a hole in its block, and a call over the whole of the block
+                // is refused). Asked for a block at a time, as it was before,
+                // and the answer is those blocks' own: the run's refused call
+                // says nothing of the blocks that did come back — a consumer
+                // that keeps a record of one that did not must not be told
+                // "none of them" when every one of them did.
                 for block in from..to {
                     if writable_one(block) {
                         back(block);
