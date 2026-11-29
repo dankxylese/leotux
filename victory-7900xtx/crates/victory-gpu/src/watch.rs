@@ -9332,8 +9332,15 @@ mod tests {
         let two = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize };
         assert_ne!(two, 0, "a second view");
         forget_test_range(two, BLOCK);
-        crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
         views.lock().unwrap_or_else(|e| e.into_inner()).views.push((two, BLOCK));
+        // (Both views told to the census again: `forget_test_range` of the new
+        // address forgot whichever view overlapped it — this one's, when the
+        // address the OS chose lies below it — and the handler's step for a page
+        // shown twice is the census' to find: without it the page looks shown
+        // once, the single-view open is the one made, and it comes back.)
+        crate::inplace::views_gone(view, SIZE);
+        crate::inplace::title_memory_view(view, SIZE, section, 0);
+        crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
         let other = two / BLOCK;
         assert!(protect_alias(other), "the other view, read-only by our hand");
         // (Its give-back refused: the page cannot be opened at every view.)
