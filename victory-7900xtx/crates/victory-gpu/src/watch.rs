@@ -4887,8 +4887,9 @@ fn writable_run(from: usize, to: usize) -> bool {
 }
 
 /// Gives write access back to the guarded blocks of `[at, end)` and notes
-/// them written; how many of them it gave it back to (a block Windows
-/// refuses is recorded, and not counted — [`open_fault`]). The same physical
+/// them written; how many of them it gave it back to — all of them or none: a
+/// group Windows refuses leaves the whole range read-only and every block of it
+/// recorded ([`open_fault`]). The same physical
 /// pages at every other view of them are written by that too (the write that
 /// faulted, or is ours, `crate::host::copy_mapped`, goes through one view):
 /// they are clean no longer, whether they are opened as well
@@ -4902,9 +4903,19 @@ fn open(at: usize, end: usize) -> usize {
 /// runtime is about to have the kernel write the range ([`kernel_writing`]),
 /// so the census' guards come off and the range is noted as the kernel's here
 /// too. Returns how many of the range's blocks it gave write access back to
-/// (a block Windows refuses is left read-only, recorded in
-/// [`Guards::desynced`] and not counted), whether the faulting block's open
-/// was noted, and the parts noted as the kernel's.
+/// (all of them or none: see `put_back` below), whether the faulting block's
+/// open was noted, the parts noted as the kernel's, and whether every block
+/// whose write access came back is read-only again — `false` only where
+/// Windows refused even that, and the caller must not let the write go on.
+///
+/// An open is every block of the range or none of them. A group Windows
+/// refuses is left read-only and recorded in [`Guards::desynced`], as before;
+/// what makes it all of them is the put-back: the groups that did come back
+/// are made read-only again and recorded too, so that a page one view of
+/// which is writable and another read-only still — a store resumed onto it is
+/// the run70/75 crash at a second address — is never left behind, and the
+/// next fault is the handler's to take ([`desynced_block`],
+/// [`open_every_view`]) rather than one resumed onto half a page.
 ///
 /// Two steps for each part of the range, one shard's lock at a time: every
 /// view of the pages opened there is told its bytes change (its `clean` taken
@@ -4918,17 +4929,22 @@ fn open(at: usize, end: usize) -> usize {
 /// opened and not yet told does not rest, so the next asking guards it again
 /// and the title faults on it once more (run25's guard faults, +95 % on a
 /// +40 % workload).
-fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usize, bool, Vec<(usize, usize, usize)>) {
+fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usize, bool, Vec<(usize, usize, usize)>, bool) {
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
-        return (0, false, Vec::new());
+        return (0, false, Vec::new(), true);
     }
     let one = open_one_view();
     // (Only a range with a block guarded together with the other views of its
     // page needs the step: it is the one whose other views are another shard's
     // state.)
     let _views = views_step_over(first, last);
-    let mut here = 0;
+    let mut mine_total = 0;
+    // (The blocks whose write access came back, and whether every group of the
+    // range's got it: nothing of the range is reported opened — and nothing of
+    // what did come back is left writable — unless all of them did.)
+    let mut given: Vec<usize> = Vec::new();
+    let mut given_all = true;
     let mut faulted = false;
     let mut kernel_noted: Vec<(usize, usize, usize)> = Vec::new();
     for (shard, from, to) in segments(first, last) {
@@ -4976,11 +4992,12 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
         }
         #[cfg(feature = "diagnostics")]
         ALIASES[1].fetch_add(open.len().saturating_sub(mine_len) as u64, std::sync::atomic::Ordering::Relaxed);
-        // (Whether every block of them got its write access back: a call
-        // Windows refuses leaves its pages read-only, and none of them is one
-        // this open made writable — [`here`] is what the caller and the
-        // handler take as the blocks opened.)
-        let mut given_all = true;
+        // (Whether every block of them got its write access back — the whole
+        // range's, not this part's: an open is every block of it or none. A
+        // call Windows refuses leaves its pages read-only, and none of them is
+        // one this open made writable: [`mine_total`] is what the caller and
+        // the handler take as the blocks opened, and it is taken only if every
+        // group of the range came back.)
         for (shard_of_block, group) in by_shard(open) {
             let mut g = Guards::lock(shard_of_block);
             for &block in &group {
@@ -5000,15 +5017,8 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                     g.desynced.remove(&block);
                 }
             }
-            let given = make_writable(&group);
-            given_all &= given;
-            if given {
-                if let Some(block) = fault.filter(|block| group.binary_search(block).is_ok()) {
-                    // (Opened, and reported so now that the write access is
-                    // back: a page still read-only is no open of ours.)
-                    g.opened(block);
-                    faulted = true;
-                }
+            if make_writable(&group) {
+                given.extend_from_slice(&group);
             } else {
                 // (Nothing of the group came back: every block of it is
                 // read-only still and no longer one of ours to call guarded.
@@ -5017,14 +5027,13 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                 // says the page there is ours to open ([`desynced_block`]),
                 // as a refused give-back of the plan's is recorded
                 // ([`apply_runs`]). Marked opened, it is not.)
+                given_all = false;
                 for &block in &group {
                     g.desynced.insert(block);
                 }
             }
         }
-        if given_all {
-            here += mine_len;
-        }
+        mine_total += mine_len;
         // (The runtime's own kernel write, in this same step and after the
         // write access is back: Windows takes a `PAGE_GUARD` off with
         // `PAGE_READWRITE`, so a page still read-only by our hand would be
@@ -5046,7 +5055,43 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             kernel_noted.push((shard, from, to));
         }
     }
-    (here, faulted, kernel_noted)
+    // (Every group of the range came back: the fault's block is reported open
+    // now — a page still read-only anywhere in the range is no open of ours.)
+    // Where one did not, what did come back is taken again: read-only, and
+    // recorded as the refused groups are. A page the open made writable at one
+    // view and left read-only at another is one a copy takes bytes from while
+    // it can be written and a store resumed onto it is the run70/75 crash at a
+    // second address; put back, both views are recorded, and the next fault is
+    // the handler's to take at every view ([`desynced_block`],
+    // [`open_every_view`]) — or to decline, which is the one outcome left.
+    let mut put_back = true;
+    if given_all {
+        given.sort_unstable();
+        if let Some(block) = fault.filter(|block| given.binary_search(block).is_ok()) {
+            let mut g = Guards::lock(shard_of(block));
+            g.opened(block);
+            faulted = true;
+        }
+    } else {
+        for (shard, group) in by_shard(given) {
+            let mut g = Guards::lock(shard);
+            for (from, to) in runs_of(&group) {
+                // (Windows may refuse this too — memory the title has given
+                // another use since, a call the host would not make. Then the
+                // block stays writable with the open failed, and [`put_back`]
+                // says so: the caller declines the write rather than resume it
+                // onto half a page.)
+                put_back &= set_read_only(from, to);
+            }
+            for &block in &group {
+                g.desynced.insert(block);
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+            }
+        }
+    }
+    let here = if given_all { mine_total } else { 0 };
+    (here, faulted, kernel_noted, put_back)
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -5083,7 +5128,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // ([`open_fault`] gives the range's write access back, takes the census'
     // guards off and notes the parts as the kernel's, one part at a time and
     // each in one step under its shard's lock.)
-    let (_, _, noted) = open_fault(at, at.saturating_add(len), None, len != 0);
+    let (_, _, noted, _) = open_fault(at, at.saturating_add(len), None, len != 0);
     crate::descriptor::host::remapped(at, len);
     KernelWrite(noted)
 }
@@ -6023,7 +6068,7 @@ pub(crate) fn install() {
             // (Let go again before the next look: the runtime wants the
             // guards to end a change. [`open`] holds a shard's lock only for
             // its lookups, and asks Windows with none held.)
-            let (opened, noted, _) = open_fault(at, at + 1, Some(block), false);
+            let (opened, noted, _, put_back) = open_fault(at, at + 1, Some(block), false);
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
             // (After the write access is back, and after the fault's own time
@@ -6031,6 +6076,21 @@ pub(crate) fn install() {
             // cost and must not pad it.)
             if opened != 0 {
                 journal_write(at, journaled);
+            }
+            // (A group of that open was refused and what did come back could
+            // not be taken again: a page left writable with the open failed
+            // and its other views read-only still. The store must not go on
+            // onto it — and the look the loop makes next would find it
+            // writable and resume it — so every view of the page is opened at
+            // once here ([`open_every_view`], the step the fallback below is
+            // for), or the store is declined: nothing is resumed onto half a
+            // page.)
+            if !put_back {
+                if !open_every_view(block) {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                journal_write(at, journaled);
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
             // (The store needs the page writable: a give-back Windows refused
             // would make it fault here again, on the same page, for ever.)
@@ -6237,8 +6297,9 @@ fn desynced_alias_block(g: &Guards, block: usize) -> bool {
 
 /// Opens every view of `block`'s page in one [`ViewsStep`] — the view the
 /// title's write faulted in, out of `protected` and recorded in `desynced`,
-/// and every other view the guards hold read-only — and says whether the page
-/// can be written at every one of them.
+/// and every other view of the page the guards hold read-only, by an entry,
+/// the bit, or the record of an open whose give-back was refused — and says
+/// whether the page can be written at every one of them.
 ///
 /// A page shown at more than one address is the case [`desynced_block`] does
 /// not take one view of: one view opened and its others left reading a page
@@ -6271,18 +6332,24 @@ fn open_every_view(block: usize) -> bool {
     }
     // (Every one the guards hold read-only — the fault's own block included,
     // whose record the give-back is what repairs — given its write access
-    // back, one shard's lock at a time.)
+    // back, one shard's lock at a time. Held is an entry of theirs, the bit, or
+    // the record of an open whose give-back was refused: a view left read-only
+    // with nothing else to know it by, which is [`desynced_block`]'s case and
+    // what [`open_fault`]'s put-back leaves. Skipping it would open the page's
+    // other views and resume the write onto one left read-only — the crash
+    // this is for, at the view nobody tried.)
     let mut every = true;
     for &each in &views {
+        let mut g = Guards::lock(shard_of(each));
         let held = each == block
-            || Guards::lock(shard_of(each)).protected.contains(each)
-            || PROTECTED.all(each, each + 1);
+            || g.protected.contains(each)
+            || PROTECTED.all(each, each + 1)
+            || g.desynced.contains(&each);
         if !held {
             // (A view the title has mapped writable already: nothing to open,
             // and nothing of the page's left clean above.)
             continue;
         }
-        let mut g = Guards::lock(shard_of(each));
         g.protected.remove(each);
         if make_writable(&[each]) {
             g.desynced.remove(&each);
