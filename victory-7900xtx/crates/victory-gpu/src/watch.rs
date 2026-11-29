@@ -6722,6 +6722,14 @@ mod seams {
         let block = GIVE_BACK.get();
         if block != 0 && blocks.contains(&block) {
             GIVE_BACK.set(0);
+            // (What a refused call leaves: `writable_one` takes the bit out of
+            // `PROTECTED` whatever Windows answers, so the pages are read-only
+            // and nothing of the guards' holds them — the state a fault after
+            // it meets. A seam that skipped that would hand a test a state no
+            // run makes.)
+            for &each in blocks {
+                super::PROTECTED.clear(each);
+            }
             return true;
         }
         false
@@ -8700,6 +8708,185 @@ mod tests {
         assert_eq!(unsafe { (at as *const u32).read() }, 0x3333_3333);
         assert!(writable(at), "and the probe made the page writable, once");
         drop(probe);
+    }
+
+    /// A give-back the handler's own open is refused leaves the block
+    /// read-only, out of `protected` and `clean`, and out of `PROTECTED` — and
+    /// today it is recorded on nothing: `open_fault` drops `desynced` for a
+    /// fault that did not race a call, and does not take it back when
+    /// `make_writable` answers "no", while it still marks the block opened and
+    /// counts it among those opened. `on_write` then has no branch that
+    /// matches it — the off-lock one wants the bit, `desynced_block` wants the
+    /// record — and the store is declined: run76's `write 0x8a1fffe8:
+    /// read-only`, whose page was left exactly so.
+    ///
+    /// **RED at the `recorded` assertion.** The refusal is
+    /// [`seams::arm_failed_give_back`], one call's; the state around it is the
+    /// one `writable_one` makes of a refused give-back (the bit cleared with
+    /// the call, the page read-only still — [`seams::give_back_fails`] clears
+    /// it as the call's own failure does).
+    #[test]
+    fn a_give_back_the_handler_was_refused_leaves_the_block_recorded() {
+        const SIZE: usize = BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let block = view / BLOCK;
+        // A copy takes the block: read-only by our hand, guarded and clean.
+        assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE]), "the block's page, written");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        assert_eq!(protection_of(view), PAGE_READONLY, "read-only by our hand");
+        assert!(guarded(block, |g| g.protected.contains(block) && g.clean.contains(block)));
+        assert!(PROTECTED.all(block, block + 1), "a bit of ours over it");
+        // The title's write: the handler opens the block to let the store
+        // through, and the give-back that open needs is refused (a page the
+        // host will not give write access back to).
+        seams::arm_failed_give_back(block);
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        let at = view + 16;
+        // SAFETY: the view, opened by the probe once the guards decline it.
+        unsafe { (at as *mut u32).write(0x1234_5678) };
+        assert_eq!(
+            probe.declined(),
+            1,
+            "a store resumed onto a page the give-back left read-only would fault again at {at:#x}"
+        );
+        // (The state the handler left, read out of the lock before anything
+        // asserts on it: a failing assertion must not poison a shard's lock
+        // for the suite.)
+        let (protected, clean, bit, opened, recorded) = {
+            let g = Guards::lock(shard_of(block));
+            (
+                g.protected.contains(block),
+                g.clean.contains(block),
+                PROTECTED.all(block, block + 1),
+                g.opened.contains_key(&block),
+                g.desynced.contains(&block),
+            )
+        };
+        assert!(!protected, "the block is out of the guards' set");
+        assert!(!clean, "and not noted clean");
+        assert!(!bit, "and no bit of ours is left over it: the give-back takes it with the call");
+        assert!(opened, "the open is reported as made although nothing was given back");
+        assert!(
+            recorded,
+            "a give-back the handler's own open was refused must record the block it left read-only \
+             (protected={protected}, clean={clean}, bit={bit}): without it `desynced_block` refuses \
+             the page and the next write there is declined — run76's crash, block {block:#x}"
+        );
+        drop(probe);
+    }
+
+    /// The same refusal, but over a run of two blocks and through `open` — our
+    /// own copy's path, whose open is asked for a whole run in one
+    /// `make_writable` (`fault` is `None`, so nothing is recorded for it
+    /// either). `make_writable`'s contract is what this pins: one call for the
+    /// run ([`open_runs`]), and a refusal that takes every block's bit with it
+    /// ([`writable_one`] clears it whatever Windows answers) — so the two
+    /// blocks are left read-only, out of the sets, and on no record at all.
+    /// The title's write to either of them is then declined for good.
+    ///
+    /// **RED at the `recorded` assertion.**
+    #[test]
+    fn a_give_back_refused_over_a_run_leaves_every_block_unrecorded() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let (first, second) = (view / BLOCK, view / BLOCK + 1);
+        let pages = vec![first * BLOCK / PAGE, second * BLOCK / PAGE];
+        assert_eq!(guard(view, view + SIZE), Some(pages), "both blocks' pages, written");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        assert!(PROTECTED.all(first, second + 1), "both read-only by our hand");
+        // One give-back over the pair, refused: the run `make_writable` asks
+        // for is the whole of what the open took.
+        seams::arm_failed_give_back(second);
+        assert_eq!(open(view, view + SIZE), 2, "both blocks were the guards' to open");
+        let (bits, held) = {
+            let g = Guards::lock(shard_of(first));
+            let held = g.protected.range(first..second + 1).next().is_some();
+            (PROTECTED.any(first, second + 1), held)
+        };
+        assert!(!bits, "no bit survives the refused give-back, over the run");
+        assert!(!held, "and neither block is in the guards' set");
+        let at = second * BLOCK + 16;
+        assert_eq!(protection_of(at), PAGE_READONLY, "the pages it refused are read-only still");
+        // The title's write to the second block: nothing to open it by.
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the probe once the guards decline it.
+        unsafe { (at as *mut u32).write(0x2345_6789) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(declined, 1, "a write onto a page a refused give-back left read-only went on");
+        let recorded = guarded(second, |g| g.desynced.contains(&second));
+        assert!(
+            recorded,
+            "a give-back refused over a run must record every block it left read-only: the write at \
+             {at:#x} was declined with no entry, no bit and no record to take it by"
+        );
+    }
+
+    /// A block is only partly what the runtime takes away: `title_memory_cut`
+    /// for a 4 KiB range inside a guarded 64 KiB block (`xmem::unmap`'s cut, a
+    /// view the title unmaps in part, `xmem.rs` `unmap`). The notification is
+    /// block-granular — `title_memory_unmapping` clears *whole* blocks
+    /// overlapping the range and gives no write access back, its protection
+    /// being the host's unmapping to take — so where the range does not cover
+    /// the block, the part that stays is left `PAGE_READONLY`, out of the sets
+    /// and out of `PROTECTED`: read-only with no ownership, the one state
+    /// `on_write` declines. (xmem's own `PAGE` is [`BLOCK`], so this is the
+    /// range a cut of a view unmapped *in part* makes: the view's ends are
+    /// block-aligned, the range the title gave up need not be.)
+    ///
+    /// **RED at the invariant below**: the part that stays must be writable, or
+    /// the block must keep exact provenance for the handler — never read-only
+    /// with nothing to know it by.
+    #[test]
+    fn a_cut_inside_a_guarded_block_leaves_no_read_only_half_unowned() {
+        const SIZE: usize = BLOCK;
+        const CUT: usize = 0x1000;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let block = view / BLOCK;
+        let cut = view + 2 * CUT;
+        assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE]), "the block's page, written");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written since");
+        // The discriminating precondition: the block is the guards', clean and
+        // read-only, and the cut is page-aligned *inside* it — not at either
+        // end, where a block-granular clear would be the whole of it.
+        assert!(guarded(block, |g| g.protected.contains(block) && g.clean.contains(block)));
+        assert!(PROTECTED.all(block, block + 1), "a bit of ours over it");
+        assert_eq!((cut - view) % CUT, 0, "the cut begins on a 4 KiB page");
+        assert_ne!((cut - view) % BLOCK, 0, "and inside the block, not at its edge");
+        assert!(cut + CUT <= view + SIZE, "the cut ends inside the block too");
+        // The runtime's own notification, inside the change it makes it in.
+        {
+            let _changing = title_memory_remapping();
+            title_memory_cut(view, SIZE, section, 0, cut, CUT);
+        }
+        // What the notification left: the whole block out of the guards' hands
+        // and nothing recorded of it — and the pages as we made them (the
+        // unmapping and remapping of the parts is the host's to make).
+        let (protected, clean, bit, recorded) = {
+            let g = Guards::lock(shard_of(block));
+            (
+                g.protected.contains(block),
+                g.clean.contains(block),
+                PROTECTED.all(block, block + 1),
+                g.desynced.contains(&block),
+            )
+        };
+        assert!(!protected && !clean, "the notification took the block out of the guards' hands");
+        assert!(!bit, "and its bit with it");
+        let surviving = view + SIZE - CUT;
+        let protection = protection_of(surviving);
+        assert!(
+            protection != PAGE_READONLY || recorded,
+            "a cut inside block {block:#x} left the page that stays ({surviving:#x}) read-only \
+             ({protection:#x}) with no guard entry, no bit and no record (protected={protected}, \
+             clean={clean}, bit={bit}): a title write there is declined, as run76's was at 0x8a1fffe8"
+        );
     }
 
     /// Whether any of `calls`' spans covers a block of `[first, last)`.
