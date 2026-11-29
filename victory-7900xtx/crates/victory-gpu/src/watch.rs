@@ -4902,6 +4902,21 @@ fn writable_one(block: usize) -> bool {
 /// touched. Whether every committed view region of it came back, and there was
 /// one at all.
 fn writable_regions(block: usize) -> bool {
+    regions_of(block, true)
+}
+
+/// Whether every committed view region of `block` is writable now — what
+/// [`writable_one`] answers "back" with, region at a time, asked without
+/// changing anything: a block that is two views and a hole is no block whose
+/// base alone says whether it came back.
+fn regions_writable(block: usize) -> bool {
+    regions_of(block, false)
+}
+
+/// [`writable_regions`] (`give`: the regions made writable) and
+/// [`regions_writable`] (whether they are): the committed view regions of the
+/// block, one at a time.
+fn regions_of(block: usize, give: bool) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -4923,27 +4938,31 @@ fn writable_regions(block: usize) -> bool {
         }
         if info.State == MEM_COMMIT && is_view(at, region_end) {
             any = true;
-            match info.Protect {
-                // (Given back already: nothing to do.)
-                PAGE_READWRITE => {}
-                PAGE_READONLY => {
-                    let mut old = 0;
-                    // SAFETY: a region of a view of the title's, read-only by
-                    // our hand; only its protection changes.
-                    let done = unsafe { VirtualProtect(at as *const _, region_end - at, PAGE_READWRITE, &mut old) } != 0;
-                    if !done || !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
-                        if done {
-                            // (Not ours: put back as it was.)
-                            let mut was = old;
-                            // SAFETY: as above; what it was, put back.
-                            unsafe { VirtualProtect(at as *const _, region_end - at, old, &mut was) };
+            if give {
+                match info.Protect {
+                    // (Given back already: nothing to do.)
+                    PAGE_READWRITE => {}
+                    PAGE_READONLY => {
+                        let mut old = 0;
+                        // SAFETY: a region of a view of the title's, read-only
+                        // by our hand; only its protection changes.
+                        let done = unsafe { VirtualProtect(at as *const _, region_end - at, PAGE_READWRITE, &mut old) } != 0;
+                        if !done || !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                            if done {
+                                // (Not ours: put back as it was.)
+                                let mut was = old;
+                                // SAFETY: as above; what it was, put back.
+                                unsafe { VirtualProtect(at as *const _, region_end - at, old, &mut was) };
+                            }
+                            all = false;
                         }
-                        all = false;
                     }
+                    // (A protection of the title's own, or a guard: not for us
+                    // to change.)
+                    _ => all = false,
                 }
-                // (A protection of the title's own, or a guard: not for us to
-                // change.)
-                _ => all = false,
+            } else if info.Protect != PAGE_READWRITE {
+                all = false;
             }
         }
         at = region_end;
@@ -5132,7 +5151,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                 // did come back is taken again: the copy paths go on with it.)
                 refused_any = true;
                 for &block in &group {
-                    if !writable(block * BLOCK) {
+                    if !regions_writable(block) {
                         g.desynced.insert(block);
                     }
                 }
@@ -5168,7 +5187,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
     if fault_back {
         if let Some(block) = fault {
             let mut g = Guards::lock(shard_of(block));
-            if !g.protected.contains(block) && !PROTECTED.any(block, block + 1) && writable(block * BLOCK) {
+            if !g.protected.contains(block) && !PROTECTED.any(block, block + 1) && regions_writable(block) {
                 g.opened(block);
                 faulted = true;
             }
