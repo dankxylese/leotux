@@ -4204,6 +4204,13 @@ fn passed_over(g: &Guards, block: usize) -> bool {
 /// between two heaps.
 const MERGE_GAP_MAX: usize = 64;
 
+/// The most blocks a whole merged call may cover, pieces included. The gap cap
+/// alone let a chain of small pieces turn into one view-sized VirtualProtect:
+/// run77 paid for 25 covered blocks per actual write in the R* intro, and for
+/// hundreds in sparser frames. Eight blocks (512 KiB) keeps the small-call win
+/// without making every clean block between distant writes part of the call.
+const MERGE_SPAN_MAX: usize = 8;
+
 /// Whether every block of `[from, to)` is read-only by our hand already and
 /// may be passed over ([`passed_over`]): what a call of the plan's may span
 /// between two of its pieces, and no further than [`MERGE_GAP_MAX`] blocks.
@@ -4346,7 +4353,13 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
         if coalesce {
             for (from, to) in pieces {
                 match spans.last_mut() {
-                    Some((_, end)) if *end <= from && passed_over_range(&g, *end, from) => *end = to,
+                    Some((start, end))
+                        if *end <= from
+                            && to - *start <= MERGE_SPAN_MAX
+                            && passed_over_range(&g, *end, from) =>
+                    {
+                        *end = to;
+                    }
                     _ => spans.push((from, to)),
                 }
             }
@@ -4826,13 +4839,18 @@ fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize), recorded: b
     // (Every one of them: a caller that goes on with the write access of a
     // block that did not get it faults on the same page again.)
     let mut all = true;
+    let mut counted = |block| {
+        #[cfg(feature = "diagnostics")]
+        more(4, 1);
+        back(block);
+    };
     let give_back = |block| {
         if recorded { writable_one_recorded(block) } else { writable_one(block) }
     };
     if !open_runs() || recorded {
         for &block in blocks {
             if give_back(block) {
-                back(block);
+                counted(block);
             } else {
                 all = false;
             }
@@ -4841,7 +4859,7 @@ fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize), recorded: b
         for (from, to) in runs_of(blocks) {
             if writable_run(from, to) {
                 for block in from..to {
-                    back(block);
+                    counted(block);
                 }
             } else {
                 // Not ours to give back as one (a block of the run is other
@@ -4854,8 +4872,8 @@ fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize), recorded: b
                 // that keeps a record of one that did not must not be told
                 // "none of them" when every one of them did.
                 for block in from..to {
-                    if writable_one(block) {
-                        back(block);
+                    if give_back(block) {
+                        counted(block);
                     } else {
                         all = false;
                     }
@@ -4901,7 +4919,11 @@ fn writable_one(block: usize) -> bool {
     // SAFETY: blocks we made read-only; only their protection changes.
     let mut back = false;
     let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
-    let one_region = allocation_at(start).is_some_and(|(_, region_end)| region_end >= end);
+    // (The bit is proof this whole block was guarded by us. A cut clears it;
+    // only a record-only or externally changed block needs Wine's region
+    // walk. This keeps the server round trip off the ordinary fault path.)
+    let one_region = PROTECTED.all(block, block + 1)
+        || allocation_at(start).is_some_and(|(_, region_end)| region_end >= end);
     unsafe {
         if !one_region {
             // (More than one region or allocation: the first page's old
@@ -4937,7 +4959,7 @@ fn writable_one(block: usize) -> bool {
 /// touched. Whether every committed view region of it came back, and there was
 /// one at all.
 fn writable_regions(block: usize) -> bool {
-    regions_of(block, true)
+    regions_of(block, true).writable()
 }
 
 /// Whether every committed view region of `block` is writable now — what
@@ -4945,12 +4967,20 @@ fn writable_regions(block: usize) -> bool {
 /// changing anything: a block that is two views and a hole is no block whose
 /// base alone says whether it came back.
 fn regions_writable(block: usize) -> bool {
-    regions_of(block, false)
+    regions_of(block, false).writable()
+}
+
+/// An alias with no committed title region is gone and imposes no give-back;
+/// an owned one must be writable before an all-view open resumes.
+fn regions_absent_or_writable(block: usize) -> bool {
+    regions_of(block, false).absent_or_writable()
 }
 
 /// The allocation owning `at` and the end of its current region, if any.
 fn allocation_at(at: usize) -> Option<(usize, usize)> {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    #[cfg(test)]
+    seams::note_query();
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -4981,10 +5011,29 @@ fn base_owner(start: usize, end: usize) -> Option<usize> {
     (is_view(start, region_end) && !crate::inplace::home_stays_writable(start, region_end - start)).then_some(allocation)
 }
 
+/// The two facts a region walk answers: every owned committed region has the
+/// requested state, and there was at least one such region. A block with no
+/// owned committed region is absent, not a refused give-back.
+#[derive(Clone, Copy)]
+struct Regions {
+    all: bool,
+    any: bool,
+}
+
+impl Regions {
+    fn writable(self) -> bool {
+        self.all && self.any
+    }
+
+    fn absent_or_writable(self) -> bool {
+        !self.any || self.all
+    }
+}
+
 /// [`writable_regions`] (`give`: the regions made writable) and
 /// [`regions_writable`] (whether they are): the committed view regions of the
 /// block, one at a time.
-fn regions_of(block: usize, give: bool) -> bool {
+fn regions_of(block: usize, give: bool) -> Regions {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -4999,11 +5048,11 @@ fn regions_of(block: usize, give: bool) -> bool {
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
-            return false;
+            return Regions { all: false, any };
         }
         let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
         if region_end <= at {
-            return false;
+            return Regions { all: false, any };
         }
         if info.State == MEM_COMMIT {
             if owned_region(at, region_end, info.AllocationBase as usize, owner) {
@@ -5038,7 +5087,7 @@ fn regions_of(block: usize, give: bool) -> bool {
         }
         at = region_end;
     }
-    all && any
+    Regions { all, any }
 }
 
 /// Blocks `[from, to)` writable in one call: whether Windows took them as
@@ -5066,7 +5115,9 @@ fn writable_run(from: usize, to: usize) -> bool {
         return writable_one(from);
     }
     let bytes = (to - from) * BLOCK;
-    if !allocation_at(from * BLOCK).is_some_and(|(_, region_end)| region_end >= to * BLOCK) {
+    if !PROTECTED.all(from, to)
+        && !allocation_at(from * BLOCK).is_some_and(|(_, region_end)| region_end >= to * BLOCK)
+    {
         // (A run may cross regions or owners. The per-block path checks them;
         // one call over the run does not get to assume the first page speaks
         // for all of them.)
@@ -6629,11 +6680,10 @@ fn open_every_view(block: usize) -> bool {
             || PROTECTED.all(each, each + 1)
             || g.desynced.contains(&each);
         if !held {
-            // (A view the title has mapped writable already — or one that is
-            // not writable at all: read-only for a reason of its own (memory of
-            // another owner's, a hole). Nothing to open, and the page is not
-            // writable at every view of it unless it is.)
-            every &= regions_writable(each);
+            // (A view with no committed title region is gone, not a refused
+            // give-back. An owned one that is present must be writable; one
+            // read-only for its own reason still declines.)
+            every &= regions_absent_or_writable(each);
             continue;
         }
         g.protected.remove(each);
@@ -7049,6 +7099,9 @@ mod seams {
         /// that comes back in part, which no bool of [`make_writable`]'s says
         /// ([`arm_partial_give_back`]).
         static PARTIAL: Cell<usize> = const { Cell::new(0) };
+        /// Region queries made through `allocation_at`, for the no-query
+        /// ordinary give-back regression.
+        static QUERIES: Cell<usize> = const { Cell::new(0) };
         /// The block `watched` is to say is the journal's (0: none).
         static WATCHED: Cell<usize> = const { Cell::new(0) };
         /// The calls `set_read_only` made on this thread, in order, by span in
@@ -7179,6 +7232,14 @@ mod seams {
         CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
     }
 
+    pub(super) fn note_query() {
+        QUERIES.set(QUERIES.get() + 1);
+    }
+
+    pub(super) fn take_queries() -> usize {
+        QUERIES.replace(0)
+    }
+
     /// One give-back that Windows refuses: `block`'s, one-shot.
     pub(super) fn arm_failed_give_back(block: usize) {
         GIVE_BACK.set((block, 1));
@@ -7269,6 +7330,7 @@ mod seams {
         REFUSED.set(0);
         ONE_VIEW.set(None);
         CALLS.with(|calls| calls.borrow_mut().clear());
+        QUERIES.set(0);
     }
 
     /// Held by a test that arms: nothing armed when it starts, and nothing
@@ -9672,6 +9734,29 @@ mod tests {
         );
     }
 
+    /// A non-held alias with no committed title region is gone, not a refused
+    /// give-back. This is the teardown case: the census still names the alias,
+    /// but the host has already unmapped it.
+    #[test]
+    fn an_all_view_open_skips_an_alias_with_no_committed_title_region() {
+        let _seams = seams::armed();
+        let (section, view, other) = two_views_of_one_page();
+        let _views = Views::take(section, &[(view, BLOCK), (other, BLOCK)]);
+        assert!(guard(view, view + BLOCK).is_some());
+        // SAFETY: the other view is this test's mapping. Its census entry is
+        // deliberately retained until Views::drop, reproducing teardown.
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::System::Memory::UnmapViewOfFile(
+                    windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: other as *mut _ },
+                )
+            },
+            0
+        );
+        assert!(open_every_view(view / BLOCK), "a gone alias blocked the owned view's give-back");
+        assert!(writable(view));
+    }
+
     /// A view the all-view open does not hold read-only may be writable at its
     /// base and read-only later in the same block. The base's protection is not
     /// an answer for the whole view: the open must refuse to resume until every
@@ -9781,6 +9866,24 @@ mod tests {
             "the foreign section's tail was made writable by the title page's give-back"
         );
         drop(mixed);
+    }
+
+    /// The ordinary protected-block give-back needs no VirtualQuery: its
+    /// PROTECTED bit is the ownership and whole-block proof. The region walk
+    /// remains for record-only, cut and externally changed blocks.
+    #[test]
+    fn an_ordinary_protected_give_back_asks_no_region_query() {
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(guard(view, view + BLOCK).is_some());
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()));
+        assert!(PROTECTED.all(block, block + 1));
+        let _ = seams::take_queries();
+        assert!(writable_one(block), "the protected view was not given back");
+        assert_eq!(seams::take_queries(), 0, "the PROTECTED-bit fast path queried Wine");
+        assert!(writable(view));
     }
 
     /// A partial cut whose give-back is refused keeps its recovery record after
@@ -10258,9 +10361,11 @@ mod tests {
     /// (`VICTORY_PROTECT_COALESCE`).
     ///
     /// Measured on a view of 64 blocks with every eighth block written and
-    /// the last: 9 calls over 9 blocks without the coalescing, 1 call over
-    /// the view's 64 with it. (The record of the calls is the thread's; the
-    /// suite runs one test at a time, `--test-threads=1`.)
+    /// the last: 9 calls over 9 blocks without the coalescing. With it, the
+    /// last two pieces join into one 8-block span (the total-span cap), while
+    /// the earlier equally spaced pieces stay separate. (The record of the
+    /// calls is the thread's; the suite runs one test at a time,
+    /// `--test-threads=1`.)
     ///
     /// `VICTORY_PROTECT_COALESCE=0` asks Windows piece by piece, as before:
     /// one call a run, and the runs are one block each here.
@@ -10287,11 +10392,13 @@ mod tests {
         let calls = seams::take_calls();
         assert_eq!(again.len(), written.len(), "the blocks written, page for page");
         if protect_coalesce() {
-            assert_eq!(
-                calls,
-                vec![(first, first + BLOCKS)],
-                "one call for the view, the read-only blocks between passed over"
-            );
+            let expected: Vec<(usize, usize)> = written
+                .iter()
+                .take(written.len() - 2)
+                .map(|&k| (first + k, first + k + 1))
+                .chain([(first + BLOCKS - 8, first + BLOCKS)])
+                .collect();
+            assert_eq!(calls, expected, "only the last pair fits the 8-block total-span cap");
         } else {
             assert_eq!(
                 calls.len(),
