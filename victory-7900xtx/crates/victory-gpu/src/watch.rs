@@ -8569,19 +8569,103 @@ mod tests {
         panic!("no two-block view in one shard");
     }
 
-    /// [`two_views_of_one_page`] with the page's second view in another
-    /// shard than the faulting view's block: `open_fault` gives each shard's
-    /// blocks their write access back in their own call, so those two
-    /// give-backs are two calls, and one of them may fail alone.
-    fn two_views_of_one_page_in_shards() -> (usize, usize, usize) {
-        for _ in 0..16 {
-            let (section, one, two) = two_views_of_one_page();
-            if shard_of(one / BLOCK + 1) != shard_of(two / BLOCK) {
-                return (section, one, two);
-            }
-            drop(Views::take(section, &[(one, 2 * BLOCK), (two, BLOCK)]));
+    /// Two views of one page of a pagefile section, in **different shards**:
+    /// one placeholder reservation of eight shard regions, cut down to two
+    /// 64 KiB placeholders — the second as many whole regions on as its
+    /// `shard_of` differs from the first's by, read from the hash, so it is
+    /// chosen and not hoped for. The two views of that page are then given
+    /// their write access back in two calls, one a shard's: what a fixture of
+    /// the handler's all-view rule needs, and what two views the OS happened to
+    /// place side by side (one region, one shard) can never be.
+    ///
+    /// `None` where the guards are one shard's: no two addresses differ then.
+    fn two_views_in_different_shards() -> Option<(usize, usize, usize)> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER,
+            MapViewOfFile3, VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if shard_count() == 1 {
+            return None;
         }
-        panic!("no two-block view whose other view is in another shard");
+        let region = SHARD_REGION_BLOCKS * BLOCK;
+        // (Eight regions: a region's shard is a hash of it, spread over the
+        // eight with no order between neighbours, so one of the seven after
+        // the first is another shard's — and a reservation whose regions do
+        // not spread is given back and another asked for.)
+        const REGIONS: usize = 8;
+        // SAFETY (the whole function): a fresh placeholder reservation of
+        // ours, cut down to the two pages kept; the two placeholders the cut
+        // leaves are released here, and the kept ones' go with the views
+        // ([`Views`] unmaps them).
+        unsafe {
+            for _ in 0..4 {
+                let hole = VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    REGIONS * region,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                ) as usize;
+                assert_ne!(hole, 0, "a placeholder of {REGIONS} shard regions");
+                let second = (1..REGIONS)
+                    .map(|i| hole + i * region)
+                    .find(|&at| shard_of(at / BLOCK) != shard_of(hole / BLOCK));
+                let Some(second) = second else {
+                    // (These regions one shard's: give it back and ask again.)
+                    assert_ne!(VirtualFree(hole as *mut _, 0, MEM_RELEASE), 0, "the placeholder, given back");
+                    continue;
+                };
+                let end = hole + REGIONS * region;
+                if second > hole + BLOCK {
+                    assert_ne!(
+                        VirtualFree((hole + BLOCK) as *mut _, second - (hole + BLOCK), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                        0,
+                        "the range between the two pages kept"
+                    );
+                }
+                if end > second + BLOCK {
+                    assert_ne!(
+                        VirtualFree((second + BLOCK) as *mut _, end - (second + BLOCK), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                        0,
+                        "the range after them"
+                    );
+                }
+                let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+                assert!(!section.is_null());
+                let map = |at: usize| {
+                    MapViewOfFile3(
+                        section,
+                        GetCurrentProcess(),
+                        at as *const _,
+                        0,
+                        BLOCK,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                    .Value as usize
+                };
+                let one = map(hole);
+                let two = map(second);
+                // (What is left of the reservation, as two placeholders of its
+                // own: released now. The kept two are the views'.)
+                VirtualFree((hole + BLOCK) as *mut _, 0, MEM_RELEASE);
+                VirtualFree((second + BLOCK) as *mut _, 0, MEM_RELEASE);
+                assert!(one == hole && two == second, "the views where their placeholders were cut");
+                assert_ne!(shard_of(one / BLOCK), shard_of(two / BLOCK), "the two views of the page, two shards");
+                forget_test_range(one, BLOCK);
+                forget_test_range(two, BLOCK);
+                crate::inplace::title_memory_view(one, BLOCK, section as usize, 0);
+                crate::inplace::title_memory_view(two, BLOCK, section as usize, 0);
+                return Some((section as usize, one, two));
+            }
+            panic!("no placeholder whose regions are two shards");
+        }
     }
 
     /// The range a [`DecliningProbe`] watches (0 to 0 when none), and how
@@ -8925,20 +9009,23 @@ mod tests {
     /// left read-only keeps the record its next fault is taken by.
     #[test]
     fn a_two_view_open_is_not_resumed_while_a_views_give_back_is_refused() {
-        const SIZE: usize = 2 * BLOCK;
+        const SIZE: usize = BLOCK;
         let _seams = seams::armed();
         // (The switch is read once for the process: the fixture arms it, and
         // `seams::Armed` puts it back however the test ends.)
         seams::arm_open_one_view(false);
-        let (section, one, two) = two_views_of_one_page_in_shards();
-        let _views = Views::take(section, &[(one, SIZE), (two, BLOCK)]);
-        let view = one / BLOCK + 1;
-        let other = two / BLOCK;
-        // A copy takes both blocks of `one`, and the second block's page is
-        // also shown at `two`, which the census has from the start: the guards
-        // hold both views, read-only by their hand.
+        let Some((section, one, two)) = two_views_in_different_shards() else {
+            // (One shard of guards: no page can be at two shards' addresses,
+            // so the rule this test is of cannot be shown.)
+            eprintln!("guards are one shard's: the page's two views cannot be two calls");
+            return;
+        };
+        let _views = Views::take(section, &[(one, SIZE), (two, SIZE)]);
+        let (view, other) = (one / BLOCK, two / BLOCK);
+        // A copy takes the page at both of its addresses: read-only by our
+        // hand, guarded, at either view.
         assert!(guard(one, one + SIZE).is_some(), "a view");
-        assert!(guard(two, two + BLOCK).is_some(), "the page at its other view");
+        assert!(guard(two, two + SIZE).is_some(), "the page at its other view");
         assert!(guarded(view, |g| g.protected.contains(view)), "the view the write goes through");
         assert!(guarded(other, |g| g.protected.contains(other)), "and the page's other view");
         assert!(PROTECTED.all(view, view + 1), "read-only by our hand, the one written");
