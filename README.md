@@ -132,8 +132,8 @@ crash reports and stack dumps in that log, the 1.0.2.1 int3 assert stepped over 
 write-watched pages that Wine refuses to write, the early pipeline list kept without a host pipeline library, and
 [KLBF Lab](https://github.com/PastiiJay/klbf-lab)'s half-wave port for 64-lane AMD hosts (`VICTORY_PS_HALVES`);
 plus, from LeoTux: the direct-Wine launcher (`run-victory-direct.sh`) with the `warm-up.sh` progress window,
-the rbtree-server engagement, the `VICTORY_SKIP_NULL_VTABLE`/`VICTORY_SKIP_NULL_CHAIN`/`VICTORY_SKIP_SMALL_WRITE`
-survival guards with the `VICTORY_WATCH_RANGE` write journal, the
+the rbtree-server engagement, the `VICTORY_SKIP_NULL_VTABLE`/`VICTORY_SKIP_NULL_CHAIN`/
+`VICTORY_SKIP_SMALL_WRITE`/`VICTORY_SKIP_NULL_PROBE` survival guards with the `VICTORY_WATCH_RANGE` write journal, the
 port-1 home decoupled from the mmap mode (`VICTORY_PORT_HOME=1` under `VICTORY_WINE_MAP=0`), the refresh
 region/piece/block epochs with their verifier and the disjoint refresh runs (`VICTORY_REFRESH_EPOCH`,
 `VICTORY_REFRESH_RUNS`), and guards-v2 (protection coalescing, queries outside the lock).

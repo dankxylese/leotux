@@ -521,11 +521,11 @@ static NULL_CHAIN_SKIPS: AtomicU64 = AtomicU64::new(0);
 /// `VICTORY_SKIP_SMALL_WRITE` (on unless it is `0`): a store through a small
 /// non-null pointer — a size or a count where a pointer belongs — is skipped
 /// instead of ending the process (see [`skip_small_write`]). Its own switch
-/// as the other two have theirs. Read once by [`report_crashes`].
+/// as the other survival guards have theirs. Read once by [`report_crashes`].
 static SKIP_SMALL_WRITE: AtomicBool = AtomicBool::new(true);
 
 /// The stores [`skip_small_write`] skipped: `WRITE_SKIPS` at exit and in
-/// every crash report, beside the other two.
+/// every crash report, beside the other guards' counters.
 static WRITE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_SKIP_NULL_PROBE` (on unless it is `0`): the title's linear probe
@@ -1379,8 +1379,8 @@ const PROBE_NOT_FOUND: u64 = 0xffff;
 /// Fail-closed, all of: a read (not a write, not an execute); an address
 /// below [`NULL_LIMIT`]; `rip` inside a title image the loader mapped; every
 /// byte of [`PROBE_FUNCTION`] between the function's first byte, which the
-/// fault's offset names, and its `ret` — the whole function, not an
-/// instruction of its shape, so that nothing but this function is answered;
+/// fault's offset names, and its not-found `ret` — the whole probe through
+/// that return, not an instruction of its shape, so nothing else is answered;
 /// and the state it has at the comparison — `rcx` exactly the null table's
 /// `8`, the fault exactly the address the comparison reads (its displacement
 /// is none), `r9` exactly 0 (the first record), `rdx` a count the prologue's
@@ -1519,7 +1519,7 @@ unsafe extern "C" {
 
 /// Process exit: how many calls and loads the guards skipped, so that a run
 /// which limped through them is not read as one that did not. One line with
-/// the three counters by name — the measure of how often the title's race
+/// the four counters by name — the measure of how often the title's race
 /// fires — and one line for each kind that did skip.
 extern "C" fn skips_at_exit() {
     let sites = SITES_SEEN
@@ -3380,7 +3380,7 @@ mod tests {
 
     #[test]
     fn a_write_site_skipped_too_often_is_reported_instead() {
-        // A site of its own: the write guard shares the other two's table and
+        // A site of its own: the write guard shares the other guards' table and
         // breaker.
         let code = [0x88, 0x42, 0x08];
         for n in 1..=SKIP_LIMIT {
@@ -3403,16 +3403,36 @@ mod tests {
             0x66, 0xb8, 0xff, 0xff, 0x66, 0x85, 0xd2, 0x7e, 0x1b, 0x0f, 0xb7, 0xd2, 0x48, 0x83,
             0xc1, 0x08, 0x45, 0x31, 0xc9,
         ];
-        // `44 39 01 74 0d 49 ff c1 48 83 c1 70 4c 39 ca 75` and the `ef` the
-        // log cut off at: the `jne` back to the comparison.
+        // `44 39 01 74 0d 49 ff c1 48 83 c1 70 4c 39 ca 75`; the log cut off
+        // before `ef c3`, both confirmed against the shipped title image:
+        // the `jne` back to the comparison and the not-found `ret` at 0x24.
         code.extend_from_slice(&[
             0x44, 0x39, 0x01, 0x74, 0x0d, 0x49, 0xff, 0xc1, 0x48, 0x83, 0xc1, 0x70, 0x4c, 0x39,
-            0xca, 0x75, 0xef,
+            0xca, 0x75, 0xef, 0xc3,
         ]);
-        // The not-found `ret` at 0x24.
-        code.push(0xc3);
         assert_eq!(code.as_slice(), &PROBE_FUNCTION[..], "the bytes as run81 reported them");
         code
+    }
+
+    #[test]
+    fn the_probe_offsets_are_its_actual_control_flow() {
+        let code = probe_bytes();
+        assert_eq!(&code[PROBE_FAULT_AT..PROBE_FAULT_AT + 3], &[0x44, 0x39, 0x01]);
+        assert_eq!(code[PROBE_RET_AT], 0xc3, "the resume lands on ret, not inside an instruction");
+        // jle at 0x07: its next instruction is 0x09, and +0x1b is the
+        // not-found ret. jne at 0x22: its next instruction is that same ret,
+        // and -0x11 returns to the comparison at 0x13.
+        assert_eq!(&code[0x07..0x09], &[0x7e, 0x1b]);
+        assert_eq!(0x09 + usize::from(code[0x08]), PROBE_RET_AT);
+        assert_eq!(&code[0x22..0x24], &[0x75, 0xef]);
+        assert_eq!(
+            (PROBE_RET_AT as isize) + (code[0x23] as i8) as isize,
+            PROBE_FAULT_AT as isize
+        );
+        // je at 0x16 goes to the found block at 0x25, just past the bytes the
+        // guard needs to compare; it never resumes there.
+        assert_eq!(&code[0x16..0x18], &[0x74, 0x0d]);
+        assert_eq!(0x18 + usize::from(code[0x17]), PROBE_FUNCTION.len());
     }
 
     /// The state run81's fault had at the comparison: a null table (`rcx` the
@@ -3456,12 +3476,26 @@ mod tests {
         // 0x13, reading 0x8 — the null table's first dword — with a count of
         // 2. Answered: the function's own `ret`, `ax` the -1 the prologue put
         // there, the stack and the other registers as they were.
-        let (answered, context) = probe_skip(25, &code, 0x13, 0x8, 0, null_table);
+        let (answered, context) = probe_skip(25, &code, 0x13, 0x8, 0, |c| {
+            null_table(c);
+            c.Rsp = 0x1a1_fa18;
+            c.Rbx = 0x1111_2222;
+            c.Rbp = 0x3333_4444;
+            c.Rsi = 0x5555_6666;
+            c.Rdi = 0x7777_8888;
+            c.R8 = 0xd9f8_c9bf;
+        });
         assert_eq!(answered, Some(PROBE_RET_AT));
         assert_eq!(context.Rax, 0x6368_0ffff, "ax is the -1 the prologue set");
-        assert_eq!(context.Rsp, 0, "the return address is the stack's to pop");
+        assert_eq!(context.Rsp, 0x1a1_fa18, "the return address is the stack's to pop");
         assert_eq!(context.Rcx, 8, "the table pointer is not touched");
         assert_eq!(context.R9, 0);
+        assert_eq!(context.Rdx, 2);
+        assert_eq!(context.R8, 0xd9f8_c9bf);
+        assert_eq!(context.Rbx, 0x1111_2222);
+        assert_eq!(context.Rbp, 0x3333_4444);
+        assert_eq!(context.Rsi, 0x5555_6666);
+        assert_eq!(context.Rdi, 0x7777_8888);
         assert_eq!(context.EFlags, 0x202 | CMP_FLAGS, "a call's flags are its caller's");
         assert!(NULL_PROBE_SKIPS.load(Relaxed) > before, "answered probes are counted");
         // A table of one record, and of every record a `dx` can count: the
