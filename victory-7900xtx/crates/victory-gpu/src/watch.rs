@@ -2715,11 +2715,12 @@ struct Guards {
     protecting: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// Blocks opened by a write fault, and when ([`rest`]).
     opened: std::collections::HashMap<usize, std::time::Instant, std::hash::BuildHasherDefault<PageHash>>,
-    /// Blocks whose state a title's write took while a protection call was
-    /// over them ([`IN_FLIGHT`]): made read-only again when that call landed,
-    /// with no bit or entry of ours to say so. Opened by the handler's
-    /// fallback (`desynced_block`), and dropped wherever the block is noted
-    /// guarded, opened, or forgotten.
+    /// Read-only blocks with no bit or entry of ours, but with exact recovery
+    /// provenance: a title's write took their state while a protection call
+    /// was over them ([`IN_FLIGHT`]), a give-back was refused, or a partial
+    /// cut left their surviving pages so. Opened by the handler's fallback
+    /// (`desynced_block`) only when the current protection and view ownership
+    /// agree, and dropped wherever the block is guarded, opened, or forgotten.
     desynced: BTreeSet<usize>,
     /// Blocks whose write faults follow one another ([`hot_frames`]).
     heat: std::collections::HashMap<usize, Heat, std::hash::BuildHasherDefault<PageHash>>,
@@ -9600,6 +9601,12 @@ mod tests {
             );
         }
         crate::inplace::title_memory_view(base, KERNEL_PAGE, mixed.title as usize, 0);
+        assert!(!set_read_only(base / BLOCK, base / BLOCK + 1), "the mixed-owner guard call must fail");
+        assert!(!protect_alias(base / BLOCK), "the mixed-owner alias guard call must fail");
+        assert!(
+            writable(base) && writable(base + KERNEL_PAGE),
+            "a refused mixed-owner guard changed one owner's protection"
+        );
         let mut old = 0;
         // SAFETY: the two views; only their protection changes. They are two
         // allocations, so each is protected in its own call.
