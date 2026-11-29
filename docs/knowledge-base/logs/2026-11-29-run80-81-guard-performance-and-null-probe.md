@@ -45,19 +45,22 @@ leaving the stack untouched. Negative controls and the shared per-site loop
 breaker are covered by tests. `9769520b` pins the resume offset to the decoded
 branch/ret bytes and checks preservation of the caller's registers.
 
-`df44d8a7` closes the remap review's bit-only recovery gap. An off-lock open can
-remove the shard entry before its give-back; a remap in that interval used to
-forget the remaining protection bit without making the page writable. Remap
-notifications now gather those blocks under their shard locks, clear the bit to
-force ownership revalidation, and open every view before dropping the old census.
-The regression failed at the stale-bit assertion before the production fix and
-passes with it. Ordinary copy opens do not gain a range scan.
+`df44d8a7` closes the remap review's bit-only recovery gap. A refused regroup can
+remove the shard entry before `unguard_blocks` runs; a remap in that interval used
+to forget the remaining protection bit without making the page writable. Remap
+notifications gather those blocks under their shard locks, clear the bit before
+opening to force ownership revalidation, and open every view before dropping the
+old census. `9fbd6a0c` preserves only newly created refusal records across that
+cleanup, and only for owned regions still read-only. The success regression failed
+at the stale-bit assertion; the refusal regression then failed at the erased-record
+assertion before its fix and now completes a real handler write. Ordinary copy
+opens do not gain a range scan.
 
 ## Gates and artifacts
 
-- `victory-gpu --lib`, serial: 514 passed, 0 failed, 41 ignored.
+- `victory-gpu --lib`, serial: 515 passed, 0 failed, 41 ignored.
 - `victory-loader --lib`, serial: 79 passed, 0 failed.
-- Diagnostics `victory` build: green after both fixes.
+- Diagnostics `victory` build: green after the guard and remap fixes.
 - Run80 artifacts: `run-dirs/leotux-run80/` in the parent project.
 - Run81 artifacts: `run-dirs/leotux-run81/` in the parent project.
 
