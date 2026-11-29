@@ -2877,6 +2877,10 @@ fn watched_range() -> Option<(usize, usize)> {
 
 /// Whether `block` is the watched one ([`watched_range`]).
 fn watched(block: usize) -> bool {
+    #[cfg(test)]
+    if seams::watched_in_test(block) {
+        return true;
+    }
     watched_range().is_some_and(|(from, _)| from / BLOCK == block)
 }
 
@@ -4105,6 +4109,21 @@ fn set_read_only(from: usize, to: usize) -> bool {
     done
 }
 
+/// The span of blocks Windows is asked for, for the plan's piece
+/// `[from, to)`: the piece itself, and for a test the merged call a coalesced
+/// span asked for — a block read-only already that follows the piece
+/// (`VICTORY_PROTECT_COALESCE`, reverted; [`seams::widen_call`]).
+fn call_span(from: usize, to: usize) -> (usize, usize) {
+    #[cfg(test)]
+    {
+        seams::widen_call(from, to)
+    }
+    #[cfg(not(test))]
+    {
+        (from, to)
+    }
+}
+
 /// Makes the runs of one shard read-only and notes them guarded and clean,
 /// leaving out any that fail and noting those not committed (unmapped)
 /// absent; and covers them ([`cover_here`]): the same physical pages at every
@@ -4249,7 +4268,16 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
             // write access back takes a block out of `PROTECTED` under this
             // lock, so one of them that has been opened since the claim is
             // not asked for — and is given back below rather than noted.)
-            applied.push(PROTECTED.all(from, to) && set_read_only(from, to));
+            let (from, to) = call_span(from, to);
+            let claimed = PROTECTED.all(from, to);
+            // (Tests only: a title write to a block of the span, made after
+            // the claim and before Windows is asked for it —
+            // [`seams::interleave_write`], the run70/75 window driven.)
+            #[cfg(test)]
+            if claimed {
+                seams::interleave_write(from, to);
+            }
+            applied.push(claimed && set_read_only(from, to));
         }
         let mut g = Guards::lock(shard);
         let mut back: Vec<usize> = Vec::new();
@@ -4577,6 +4605,13 @@ fn open_runs() -> bool {
 /// is; `blocks` in order, no repeats.
 fn make_writable(blocks: &[usize]) {
     if blocks.is_empty() {
+        return;
+    }
+    // (Tests only: a give-back Windows refuses, for one call — the page stays
+    // read-only and the caller must not go on as if it were writable.
+    // [`seams::give_back_fails`].)
+    #[cfg(test)]
+    if seams::give_back_fails(blocks) {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -6182,11 +6217,107 @@ pub(crate) fn port_guard_line(frames: f64) {}
 #[allow(unused_variables)]
 pub(crate) fn alone_line(frames: f64) {}
 
+/// Test-only seams into the protection path, for the tests of the handler's
+/// fallback ([`protect_fallback`]): the run70/75 window driven on purpose, a
+/// give-back Windows refuses, and the journal's block. Each is armed on the
+/// thread that asks (a test's own) and is inert until armed; the code they
+/// reach is the code a run takes, not a copy of it.
+#[cfg(test)]
+mod seams {
+    use super::BLOCK;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The block a protection call is to reach beyond its plan (0: none):
+        /// a block read-only already that follows the piece, as a coalesced
+        /// call's gap was ([`widen_call`]).
+        static WIDENED: Cell<usize> = const { Cell::new(0) };
+        /// The address a title write is made at, inside the moment between a
+        /// call's claim and the call (0: none).
+        static WRITE_AT: Cell<usize> = const { Cell::new(0) };
+        /// The block whose give-back is to fail (0: none).
+        static GIVE_BACK: Cell<usize> = const { Cell::new(0) };
+        /// The block `watched` is to say is the journal's (0: none).
+        static WATCHED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A protection call over the plan's piece and the block `gap` that
+    /// follows it, read-only already: the span a coalesced call asked
+    /// Windows for (`VICTORY_PROTECT_COALESCE`, reverted), armed for one
+    /// call.
+    pub(super) fn arm_widened_call(gap: usize) {
+        WIDENED.set(gap);
+    }
+
+    /// [`arm_widened_call`]: the span to ask Windows for — the piece, and the
+    /// armed block when it is the one that follows it (and the arm is spent).
+    pub(super) fn widen_call(from: usize, to: usize) -> (usize, usize) {
+        let gap = WIDENED.get();
+        if gap != 0 && gap == to {
+            WIDENED.set(0);
+            (from, to + 1)
+        } else {
+            (from, to)
+        }
+    }
+
+    /// A title write at `at`, made inside the next claim-checked call whose
+    /// span holds it: the write that opens a block of the span between the
+    /// claim and the call, one-shot.
+    pub(super) fn arm_interleaved_write(at: usize) {
+        WRITE_AT.set(at);
+    }
+
+    pub(super) fn interleave_write(from: usize, to: usize) {
+        let at = WRITE_AT.get();
+        if at != 0 && (from..to).contains(&(at / BLOCK)) {
+            WRITE_AT.set(0);
+            // SAFETY: memory of the test's own view; the store faults into
+            // the guards' handler, which opens the block it lands in.
+            unsafe { (at as *mut u32).write(0x5EED_0001) };
+        }
+    }
+
+    /// One give-back that Windows refuses: `block`'s, one-shot.
+    pub(super) fn arm_failed_give_back(block: usize) {
+        GIVE_BACK.set(block);
+    }
+
+    pub(super) fn give_back_fails(blocks: &[usize]) -> bool {
+        let block = GIVE_BACK.get();
+        if block != 0 && blocks.contains(&block) {
+            GIVE_BACK.set(0);
+            return true;
+        }
+        false
+    }
+
+    /// `block` as the journal's block, for one test (`0` to disarm).
+    pub(super) fn arm_watched(block: usize) {
+        WATCHED.set(block);
+    }
+
+    pub(super) fn watched_in_test(block: usize) -> bool {
+        let armed = WATCHED.get();
+        armed != 0 && armed == block
+    }
+
+    /// Nothing armed: a test that failed before its arm was spent leaves none
+    /// for the next test the harness runs on the thread.
+    pub(super) fn disarm() {
+        WIDENED.set(0);
+        WRITE_AT.set(0);
+        GIVE_BACK.set(0);
+        WATCHED.set(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        VirtualProtect,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
@@ -6996,6 +7127,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
         };
+        seams::disarm();
         // SAFETY: a fresh pagefile section, mapped twice; the views keep
         // the section alive and the handle is closed by the caller.
         unsafe {
@@ -7726,6 +7858,7 @@ mod tests {
     fn one_view(bytes: usize) -> (usize, usize) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        seams::disarm();
         // SAFETY: a fresh pagefile section, mapped once; the view keeps the
         // section alive and the handle is closed by the caller.
         unsafe {
@@ -7751,11 +7884,42 @@ mod tests {
         info.Protect
     }
 
+    /// [`one_view`], with its blocks one shard's: the window's plan and its gap
+    /// are one asking's, or the gap is a plan of its own and no call spans it.
+    /// (A two-block view straddles a shard's 64 MiB region once in five
+    /// hundred; a fresh one is taken then.)
+    fn one_view_one_shard(bytes: usize) -> (usize, usize) {
+        for _ in 0..8 {
+            let (section, view) = one_view(bytes);
+            if shard_of(view / BLOCK) == shard_of(view / BLOCK + bytes / BLOCK - 1) {
+                return (section, view);
+            }
+            drop_views(section, &[view], bytes);
+        }
+        panic!("no {bytes}-byte view in one shard");
+    }
+
+    /// [`two_views`], with the first view's blocks one shard's (see
+    /// [`one_view_one_shard`]).
+    fn two_views_one_shard(bytes: usize) -> (usize, usize, usize) {
+        for _ in 0..8 {
+            let (section, one, two) = two_views(bytes);
+            if shard_of(one / BLOCK) == shard_of(one / BLOCK + bytes / BLOCK - 1) {
+                return (section, one, two);
+            }
+            drop_views(section, &[one, two], bytes);
+        }
+        panic!("no {bytes}-byte view in one shard");
+    }
+
     /// The range a [`DecliningProbe`] watches (0 to 0 when none), and how
     /// many write faults of it got past the guards.
     static PROBE_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PROBE_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PROBE_DECLINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// One probe at a time: the statics above are the process's, and the suite
+    /// runs tests in parallel unless it is asked not to.
+    static PROBE_SERIAL: Mutex<()> = Mutex::new(());
 
     /// The last handler in the chain (the guards' is first): a write fault
     /// the guards declined is recorded, and the page is opened here, so that
@@ -7791,20 +7955,25 @@ mod tests {
         CONTINUE_EXECUTION
     }
 
-    /// [`probe_declined`], watching one range for the life of a test.
-    struct DecliningProbe(*mut std::ffi::c_void);
+    /// [`probe_declined`], watching one range for the life of a test — and
+    /// the only one armed at a time (the statics it reads are the process's).
+    struct DecliningProbe {
+        handle: *mut std::ffi::c_void,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
 
     impl DecliningProbe {
         fn arm(first: usize, end: usize) -> DecliningProbe {
             use std::sync::atomic::Ordering::Relaxed;
             use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+            let serial = PROBE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             PROBE_FIRST.store(first, Relaxed);
             PROBE_END.store(end, Relaxed);
             PROBE_DECLINED.store(0, Relaxed);
             // SAFETY: a handler that lives until the handle is removed.
             let handle = unsafe { AddVectoredExceptionHandler(0, Some(probe_declined)) };
             assert!(!handle.is_null(), "the last handler in the chain");
-            DecliningProbe(handle)
+            DecliningProbe { handle, _serial: serial }
         }
 
         /// The write faults of the range that got past the guards.
@@ -7818,106 +7987,343 @@ mod tests {
             use std::sync::atomic::Ordering::Relaxed;
             use windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler;
             // SAFETY: the handle `arm` was given.
-            unsafe { RemoveVectoredExceptionHandler(self.0) };
+            unsafe { RemoveVectoredExceptionHandler(self.handle) };
             PROBE_FIRST.store(0, Relaxed);
             PROBE_END.store(0, Relaxed);
         }
     }
 
-    /// A view's page left read-only with no `PROTECTED` bit and no
-    /// `protected` entry — what a protection call that arrives after a write
-    /// has opened the block leaves: the call makes the span read-only again,
-    /// and the note that would make the block the guards' again is never
-    /// made (`apply_runs`, `VICTORY_PROTECT_OFFLOCK`; the run70/75 crash,
-    /// where the second write to the block found the page and the handler
-    /// declined it).
+    /// `g.opened` for `block`, as a write's open leaves it.
+    fn seed_opened(block: usize) {
+        Guards::lock(shard_of(block)).opened(block);
+    }
+
+    /// A write at `at` that the guards must decline: the probe records it and
+    /// opens the page, so the store lands and the test goes on.
+    fn assert_declined(probe: &DecliningProbe, at: usize) {
+        // SAFETY: memory of the test's own view, opened by the probe once the
+        // guards refuse the store.
+        unsafe { (at as *mut u32).write(0xD00D_0001) };
+        assert_eq!(probe.declined(), 1, "the write at {at:#x} was taken: it must be declined");
+        // SAFETY: the store the probe's open let through.
+        assert_eq!(unsafe { (at as *const u32).read() }, 0xD00D_0001);
+    }
+
+    /// The run70/75 state of a view, driven through the protection path: a
+    /// call over a span that reached a block read-only already and not in the
+    /// plan (a coalesced call's gap), with a title write to that block landing
+    /// in the window between the claim and the call. The write opens the
+    /// block; the call makes it read-only again; nothing of the guards' notes
+    /// it, and only the open's `g.opened` is left.
     ///
-    /// The handler must take that write: a block a write has opened before,
-    /// on a committed read-only data page of a tracked view, is the guards'
-    /// still — the bit is a claim an open in the window can take back, not
-    /// the only word that the page is theirs, and the very open that took it
-    /// is the evidence (`g.opened`, [`opened_before_and_ours`]).
-    ///
-    /// RED before the fallback: the second write is declined (`open_fault`
-    /// opens only what is in `g.protected`), which the probe records, so the
-    /// test fails on its assertion instead of taking the test process down.
-    #[test]
-    fn a_write_to_a_view_page_read_only_with_no_bit_of_ours_is_taken() {
-        use windows_sys::Win32::System::Memory::PAGE_READONLY;
-        const SIZE: usize = BLOCK;
-        let (section, view) = one_view(SIZE);
-        let block = view / BLOCK;
-        let (first, second) = (view + 16, view + 32);
-        let at = |of: usize| of as *mut u32;
-        // A copy takes the view: its block read-only, guarded, and clean.
+    /// Returns the section, the view, and the block the window left.
+    fn window_left_read_only() -> (usize, usize, usize) {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, view) = one_view_one_shard(SIZE);
+        let gap = view / BLOCK + 1;
+        // A copy takes both blocks: read-only, guarded, and clean.
         assert_eq!(guard(view, view + SIZE), Some((view / PAGE..(view + SIZE) / PAGE).collect()));
         assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written yet");
-        // The title writes it once: the fault is taken, the block opens, and
-        // nothing of ours says it is the guards' any more.
+        // The first block written: it opens, and it is the plan's piece when
+        // the view is asked about again. The second stays clean, so it is not
+        // in the plan — the span's gap.
         // SAFETY: the view, opened by the guard's handler.
-        unsafe { at(first).write(0x1111_1111) };
-        // SAFETY: as above.
-        assert_eq!(unsafe { (first as *const u32).read() }, 0x1111_1111);
-        assert!(!PROTECTED.all(block, block + 1), "an open clears the bit");
+        unsafe { ((view + 16) as *mut u32).write(0x1111_1111) };
+        assert!(!Guards::lock(shard_of(gap - 1)).clean.contains(gap - 1), "opened");
+        assert!(Guards::lock(shard_of(gap)).clean.contains(gap), "clean, so not in the plan");
+        seams::arm_widened_call(gap);
+        seams::arm_interleaved_write(gap * BLOCK + 16);
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        // The window's state.
+        assert_eq!(protection_of(gap * BLOCK), PAGE_READONLY, "read-only again");
+        assert!(!PROTECTED.all(gap, gap + 1), "no bit of ours");
         {
-            let g = Guards::lock(shard_of(block));
-            assert!(!g.protected.contains(block) && !g.clean.contains(block), "opened");
+            let g = Guards::lock(shard_of(gap));
+            assert!(!g.protected.contains(gap) && !g.clean.contains(gap), "not the guards'");
+            assert!(g.opened.contains_key(&gap), "the write in the window opened it");
         }
-        // The protection call arriving after that open — the one `apply_runs`
-        // makes with the shard's lock given back, over a span this block was
-        // a gap in — and no note to follow it.
-        assert!(set_read_only(block, block + 1), "made read-only");
-        assert_eq!(protection_of(first), PAGE_READONLY, "read-only, and no bit of ours");
-        // The second write: opened on the tree this test is for, declined on
-        // the tree before it (the probe says so, and the test fails on it).
+        (section, view, gap)
+    }
+
+    /// The window's state (see [`window_left_read_only`]) is the guards' still:
+    /// the next write to the block a call left read-only is taken, not
+    /// declined. The run70/75 crash was this write, declined.
+    ///
+    /// Driven through `apply_runs` — the plan, the claim, the call — with the
+    /// span a coalesced call asked for and the title's write inside it, not
+    /// by putting the state there by hand: the state is what the production
+    /// path makes, and the `g.opened` entry the open in it leaves is all the
+    /// evidence the handler is given.
+    #[test]
+    fn a_write_to_a_view_page_the_window_left_read_only_is_taken() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, view, gap) = window_left_read_only();
+        let at = gap * BLOCK + 16;
         let probe = DecliningProbe::arm(view, view + SIZE);
-        // SAFETY: as above, once the handler has opened the page.
-        unsafe { at(second).write(0x2222_2222) };
-        assert_eq!(probe.declined(), 0, "the guards declined the write at {second:#x}: read-only, no bit of ours");
+        // SAFETY: the view, opened by the handler.
+        unsafe { (at as *mut u32).write(0x2222_2222) };
+        assert_eq!(probe.declined(), 0, "the guards declined the write at {at:#x}");
         // SAFETY: as above.
-        assert_eq!(unsafe { (second as *const u32).read() }, 0x2222_2222);
-        assert!(writable(second), "the page is writable again");
-        assert!(!PROTECTED.all(block, block + 1), "and no bit left behind");
+        assert_eq!(unsafe { (at as *const u32).read() }, 0x2222_2222);
+        assert!(writable(at), "the page is writable again");
+        assert!(!PROTECTED.all(gap, gap + 1), "and no bit left behind");
         // Told written at the next asking: the block is not clean.
-        assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE]));
+        assert_eq!(guard(view, view + SIZE), Some(vec![gap]));
         drop(probe);
         drop_views(section, &[view], SIZE);
     }
 
-    /// The probe sees a refusal when there is one: a read-only page that is
-    /// no view's is not the guards' to open, and its write stays declined
-    /// (`VICTORY_PROTECT_OFFLOCK` asks no protection of such a page, so the
-    /// fallback must not take one for the other). Green on both trees, and
-    /// what makes the assertion of the test above mean something: the probe
-    /// is reached, and records, when the guards do refuse.
+    /// A give-back Windows refuses leaves the page read-only. The handler must
+    /// decline the write then, not go on to the store: a store it lets through
+    /// onto a page the give-back could not open faults on the same page again,
+    /// and the fault is the handler's once more — a loop of the same store.
+    ///
+    /// (One give-back is made to fail, [`seams::arm_failed_give_back`]; the
+    /// next succeeds. On a handler that resumes regardless the write lands on
+    /// its second fault, quietly, and the assertion says so.)
+    #[test]
+    fn a_failed_give_back_declines_instead_of_faulting_again() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, view, gap) = window_left_read_only();
+        let at = gap * BLOCK + 48;
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        seams::arm_failed_give_back(gap);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x3333_3333) };
+        assert_eq!(
+            probe.declined(),
+            1,
+            "the store went on to a page the give-back could not open: a fault loop at {at:#x}"
+        );
+        // SAFETY: the store the probe's open let through.
+        assert_eq!(unsafe { (at as *const u32).read() }, 0x3333_3333);
+        assert!(writable(at), "and the probe made the page writable, once");
+        drop(probe);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// A read-only page that is no view's — and `g.opened` for it, as a write
+    /// that opened the block would leave — is still declined: the view is the
+    /// discriminant, and memory of the layer's or the title's own is not
+    /// taken for one. Green on both trees; the probe records the refusal.
     #[test]
     fn a_write_to_a_read_only_page_that_is_no_view_is_still_declined() {
-        use windows_sys::Win32::System::Memory::PAGE_READONLY;
-        // SAFETY: a page of our own, read-only by the call below, freed at
-        // the end.
+        // SAFETY: a page of our own, freed at the end.
         let at = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(at, 0);
         forget_test_range(at, PAGE);
-        assert!(set_read_only(at / BLOCK, at / BLOCK + 1), "made read-only");
+        seed_opened(at / BLOCK);
+        // The title's own protection, and no view: PAGE_READONLY exactly.
+        let mut old = 0;
+        // SAFETY: our page; only its protection changes.
+        assert_ne!(unsafe { VirtualProtect(at as *const _, PAGE, PAGE_READONLY, &mut old) }, 0);
         assert_eq!(protection_of(at), PAGE_READONLY);
+        assert!(!is_view(at, at + PAGE), "no view");
         let probe = DecliningProbe::arm(at, at + PAGE);
-        // SAFETY: the page, opened by the probe once the guards refuse it.
-        unsafe { (at as *mut u32).write(1) };
-        assert_eq!(probe.declined(), 1, "a read-only page that is no view's is not the guards' to open");
+        assert_declined(&probe, at + 8);
         drop(probe);
         // SAFETY: our allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
-    /// A read-only page of a tracked view, data, with no write that has
-    /// opened it before: not the guards' to take either. The fallback's
-    /// evidence is the `opened` entry — the open in the off-lock window —
-    /// and a page read-only for a reason of its own (the title's protection,
-    /// a view this runtime never wrote) is still declined, as the run71
-    /// switch-off run was right to be.
+    /// A page the title made inaccessible: read-only for a reason that is not
+    /// the guards' at all — the protection is not `PAGE_READONLY` — and it is
+    /// declined. (The fallback's word on the page is that exact protection;
+    /// `PAGE_GUARD`, executable and write-copy protections fall out the same
+    /// way.)
+    #[test]
+    fn a_write_to_a_page_the_title_made_inaccessible_is_still_declined() {
+        // SAFETY: a page of our own, freed at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        forget_test_range(at, PAGE);
+        seed_opened(at / BLOCK);
+        let mut old = 0;
+        // SAFETY: our page; only its protection changes.
+        assert_ne!(unsafe { VirtualProtect(at as *const _, PAGE, PAGE_NOACCESS, &mut old) }, 0);
+        assert_eq!(protection_of(at), PAGE_NOACCESS);
+        let probe = DecliningProbe::arm(at, at + PAGE);
+        assert_declined(&probe, at + 8);
+        drop(probe);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A view's page the title made read-only itself, after an old write of
+    /// its had opened the block: declined. The evidence of the window's state
+    /// is a protection call that was in flight when the open took the block —
+    /// not the age of an open, which a page made read-only for the title's own
+    /// reason also has.
+    #[test]
+    fn a_page_the_title_made_read_only_after_an_old_open_is_still_declined() {
+        let (section, view) = one_view(BLOCK);
+        let block = view / BLOCK;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { (view as *mut u32).write(0x1111_1111) };
+        assert!(writable(view), "opened");
+        assert!(Guards::lock(shard_of(block)).opened.contains_key(&block), "a write opened it");
+        // The title protects the page itself: its own `VirtualProtect`, no
+        // note of ours anywhere.
+        let mut old = 0;
+        // SAFETY: the view's block; only its protection changes.
+        assert_ne!(unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) }, 0);
+        assert_eq!(protection_of(view), PAGE_READONLY);
+        assert!(!PROTECTED.all(block, block + 1), "no bit of ours");
+        assert!(!Guards::lock(shard_of(block)).protected.contains(block), "no entry of ours");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        assert_declined(&probe, view + 32);
+        drop(probe);
+        drop_views(section, &[view], BLOCK);
+    }
+
+    /// A page the title shows at two addresses, the window's state on one
+    /// view's block: the handler must open every protected view of that page
+    /// or decline. Opening one view and leaving the other looking guarded on a
+    /// page the title can write with no fault is the lost-write shape — the
+    /// other view's copy would be taken as current for a page that changed.
+    #[test]
+    fn a_desync_on_a_page_shown_twice_is_opened_at_every_view_or_declined() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views_one_shard(SIZE);
+        let gap = one / BLOCK + 1;
+        let other = two / BLOCK + 1;
+        // Both views taken: read-only, guarded, and clean (the second view's
+        // asking covers the first's pages, and its own).
+        assert!(guard(one, one + SIZE).is_some(), "a view");
+        assert!(guard(two, two + SIZE).is_some(), "the other view's copy");
+        assert!(Guards::lock(shard_of(gap)).clean.contains(gap), "clean");
+        assert!(Guards::lock(shard_of(other)).clean.contains(other), "clean at the other view");
+        // The first block written through this view: it opens; the gap block
+        // is clean, not in the plan, and its page is shown at both addresses.
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { ((one + 16) as *mut u32).write(0x1111_1111) };
+        seams::arm_widened_call(gap);
+        seams::arm_interleaved_write(gap * BLOCK + 16);
+        assert!(guard(one, one + SIZE).is_some(), "a view");
+        assert_eq!(protection_of(gap * BLOCK), PAGE_READONLY, "read-only again");
+        assert!(!PROTECTED.all(gap, gap + 1), "no bit of ours");
+        // The other view of that page: read-only and the guards' still, as an
+        // open of one view leaves it (`VICTORY_OPEN_ONE_VIEW`), and not clean
+        // (the open in the window told it written).
+        assert!(Guards::lock(shard_of(other)).protected.contains(other), "still read-only");
+        assert!(!Guards::lock(shard_of(other)).clean.contains(other), "told written by the open");
+        // The write: every protected view of the page opened, or a decline.
+        let probe = DecliningProbe::arm(one, one + SIZE);
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { ((gap * BLOCK + 16) as *mut u32).write(0x2222_2222) };
+        let opened_all = !Guards::lock(shard_of(other)).protected.contains(other) && !PROTECTED.all(other, other + 1);
+        assert!(
+            probe.declined() == 1 || opened_all,
+            "the write at {:#x} was taken, and the page's other view ({other:#x}) still looks guarded",
+            gap * BLOCK
+        );
+        // (A write through that other view is not missed either way: it
+        // faults into the handler if the view was left read-only, and the block
+        // is not clean if it was opened, so the asking after it is told.)
+        // SAFETY: the other view.
+        unsafe { ((two + BLOCK + 16) as *mut u32).write(0x4444_4444) };
+        let told = guard(two, two + SIZE).expect("a view");
+        assert!(told.contains(&((two + BLOCK) / PAGE)), "the page, told written at its other view: {told:?}");
+        drop(probe);
+        drop_views(section, &[one, two], SIZE);
+    }
+
+    /// The window's block, which the guards had found to hold memory of
+    /// someone else's: not taken.
+    #[test]
+    fn a_foreign_block_is_not_taken_even_after_the_window_opened_it() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, view, gap) = window_left_read_only();
+        Guards::lock(shard_of(gap)).foreign.insert(gap);
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        assert_declined(&probe, gap * BLOCK + 16);
+        drop(probe);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// The window's block, which the kernel is writing now (a file read, or a
+    /// mapping change): not taken.
+    #[test]
+    fn the_kernels_block_is_not_taken_even_after_the_window_opened_it() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, view, gap) = window_left_read_only();
+        Guards::lock(shard_of(gap)).kernel.push((gap, gap + 1));
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        assert_declined(&probe, gap * BLOCK + 16);
+        drop(probe);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// The window's block as the journal's block (`VICTORY_WATCH_RANGE`): not
+    /// taken — the journal's note is the fault's, and an open here would skip
+    /// it.
+    #[test]
+    fn the_watched_block_is_not_taken_even_after_the_window_opened_it() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, view, gap) = window_left_read_only();
+        seams::arm_watched(gap);
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        assert_declined(&probe, gap * BLOCK + 16);
+        seams::arm_watched(0);
+        drop(probe);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// The window's block with a protection for it in flight (the claim, the
+    /// bit and the entry a plan makes before its call): the *guarded* path
+    /// opens it — `apply_runs` notes a block `protected` before its call for
+    /// exactly this — and the handler must not have stopped taking those.
+    #[test]
+    fn a_block_a_protection_is_asking_for_is_opened() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, view, gap) = window_left_read_only();
+        {
+            let mut g = Guards::lock(shard_of(gap));
+            PROTECTED.set(gap);
+            g.protecting.insert(gap, 7);
+            g.protected.insert(gap);
+            g.clean.insert(gap);
+        }
+        let at = gap * BLOCK + 16;
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view; the guarded path opens the block.
+        unsafe { (at as *mut u32).write(0x6666_6666) };
+        assert_eq!(probe.declined(), 0, "a block a plan has noted is opened, as any guarded one");
+        // SAFETY: as above.
+        assert_eq!(unsafe { (at as *const u32).read() }, 0x6666_6666);
+        assert!(writable(at), "opened");
+        assert!(!PROTECTED.all(gap, gap + 1), "and the bit with it");
+        assert!(!Guards::lock(shard_of(gap)).protected.contains(gap), "and the entry");
+        drop(probe);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// A fault of a thread that holds one of the guards' locks: the handler
+    /// opens nothing there (it may not wait for the lock its own thread
+    /// holds), so the window's state or not, the write is declined.
+    #[test]
+    fn a_write_is_declined_on_a_thread_that_holds_the_guards() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, view, gap) = window_left_read_only();
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        {
+            let _held = Guards::lock(shard_of(gap));
+            // SAFETY: the view, read-only still; the handler opens nothing on
+            // this thread, so the probe does.
+            unsafe { ((gap * BLOCK + 16) as *mut u32).write(0x5555_5555) };
+            assert_eq!(probe.declined(), 1, "a page opened with the shard's lock held");
+        }
+        drop(probe);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// A read-only page of a tracked view, data, with no write that has opened
+    /// it and no call of ours ever in flight over it: nothing says it is the
+    /// guards' to open — a page read-only for a reason of its own — and it is
+    /// still declined, as the run71 switch-off run was right to be.
     #[test]
     fn a_write_to_a_view_page_read_only_with_no_open_before_it_is_still_declined() {
-        use windows_sys::Win32::System::Memory::PAGE_READONLY;
         let (section, view) = one_view(BLOCK);
         let block = view / BLOCK;
         assert!(is_view(view, view + BLOCK), "a tracked view");
