@@ -4792,6 +4792,16 @@ fn open_runs() -> bool {
 /// Called with the shard's lock held, as the protection of a block we guard
 /// is; `blocks` in order, no repeats.
 fn make_writable(blocks: &[usize]) -> bool {
+    make_writable_with(blocks, |_| {})
+}
+
+/// [`make_writable`], telling `back` each block whose write access came back —
+/// which, of a group a run was refused over, is not all of them: the answer is
+/// one bool for the group, and half of a group can be openable (a run Windows
+/// refuses is asked for a block at a time, and one of those can refuse too).
+/// `open_fault`'s count and its records are per block, so they are taken here
+/// rather than from the bool.
+fn make_writable_with(blocks: &[usize], mut back: impl FnMut(usize)) -> bool {
     if blocks.is_empty() {
         return true;
     }
@@ -4809,18 +4819,30 @@ fn make_writable(blocks: &[usize]) -> bool {
     let mut all = true;
     if !open_runs() {
         for &block in blocks {
-            all &= writable_one(block);
+            if writable_one(block) {
+                back(block);
+            } else {
+                all = false;
+            }
         }
     } else {
         for (from, to) in runs_of(blocks) {
             let taken = writable_run(from, to);
             all &= taken;
-            if !taken {
+            if taken {
+                for block in from..to {
+                    back(block);
+                }
+            } else {
                 // Not ours to give back as one (a block of the run is other
                 // memory's now, and the run was put back as it was): asked
                 // for a block at a time, as it was before.
                 for block in from..to {
-                    all &= writable_one(block);
+                    if writable_one(block) {
+                        back(block);
+                    } else {
+                        all = false;
+                    }
                 }
             }
         }
@@ -4833,6 +4855,12 @@ fn make_writable(blocks: &[usize]) -> bool {
 /// One block writable again: one `VirtualProtect`, as it was before the runs
 /// ([`make_writable`]); whether it came back (the call succeeded and what it
 /// replaced was ours or already writable).
+///
+/// A block is not always one region: a title unmaps a view in part, and what
+/// stays of the block is views of it and a hole between them — and a
+/// `VirtualProtect` over the whole of it is refused. Then it is given back a
+/// committed region at a time ([`writable_regions`]): the holes skipped,
+/// memory that is not a view of the title's left as it is.
 fn writable_one(block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     // (Tests only: one block's give-back refused after the others of its run
@@ -4853,6 +4881,10 @@ fn writable_one(block: usize) -> bool {
                 // (code's, say), which keeps its protection.
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
             }
+        } else {
+            // (The block is not one region — the host has unmapped a view in
+            // part — or is gone. Given back by its regions.)
+            back = writable_regions(block);
         }
     }
     // (As it was before: the bit goes with the give-back, back or not — a
@@ -4860,6 +4892,63 @@ fn writable_one(block: usize) -> bool {
     // guarded, and the next asking plans it again.)
     PROTECTED.clear(block);
     back
+}
+
+/// [`writable_one`] for a block that is not one region: each committed view
+/// region of it given back, one call a region — the holes skipped (a view the
+/// host has unmapped in part leaves a placeholder, and there is nothing there
+/// to make writable), memory that is not a view of the title's left as it is,
+/// and a protection of the title's own (guarded, executable, inaccessible) not
+/// touched. Whether every committed view region of it came back, and there was
+/// one at all.
+fn writable_regions(block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
+    let mut at = start;
+    let mut all = true;
+    let mut any = false;
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 {
+            return false;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if region_end <= at {
+            return false;
+        }
+        if info.State == MEM_COMMIT && is_view(at, region_end) {
+            any = true;
+            match info.Protect {
+                // (Given back already: nothing to do.)
+                PAGE_READWRITE => {}
+                PAGE_READONLY => {
+                    let mut old = 0;
+                    // SAFETY: a region of a view of the title's, read-only by
+                    // our hand; only its protection changes.
+                    let done = unsafe { VirtualProtect(at as *const _, region_end - at, PAGE_READWRITE, &mut old) } != 0;
+                    if !done || !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                        if done {
+                            // (Not ours: put back as it was.)
+                            let mut was = old;
+                            // SAFETY: as above; what it was, put back.
+                            unsafe { VirtualProtect(at as *const _, region_end - at, old, &mut was) };
+                        }
+                        all = false;
+                    }
+                }
+                // (A protection of the title's own, or a guard: not for us to
+                // change.)
+                _ => all = false,
+            }
+        }
+        at = region_end;
+    }
+    all && any
 }
 
 /// Blocks `[from, to)` writable in one call: whether Windows took them as
@@ -4914,8 +5003,19 @@ fn open(at: usize, end: usize) -> usize {
 /// opened ([`Guards::opened`]) in the same step as the open; `kernel`: the
 /// runtime is about to have the kernel write the range ([`kernel_writing`]),
 /// so the census' guards come off and the range is noted as the kernel's here
-/// too. Returns how many blocks of the range were guarded, whether the
-/// faulting block was noted, and the parts noted as the kernel's.
+/// too. Returns how many blocks of the range actually got their write access
+/// back (a block Windows did not give back is not counted: of a group a run
+/// was refused over, some can come back and some not), whether the faulting
+/// block was noted, the parts noted as the kernel's, and whether any block of
+/// the range was refused — the handler's to act on ([`on_write`]: a page
+/// writable at one view and read-only at another is not one a store may go on
+/// onto).
+///
+/// A block the give-back did not reach is left read-only and recorded in
+/// [`Guards::desynced`] — the record is what the handler's fallback takes it
+/// by ([`desynced_block`], [`open_every_view`]) — and nothing that did come
+/// back is taken again: the copy paths go on with the part of a range that is
+/// open (`read_sparse`, `read_pieces`).
 ///
 /// Two steps for each part of the range, one shard's lock at a time: every
 /// view of the pages opened there is told its bytes change (its `clean` taken
@@ -4929,10 +5029,10 @@ fn open(at: usize, end: usize) -> usize {
 /// opened and not yet told does not rest, so the next asking guards it again
 /// and the title faults on it once more (run25's guard faults, +95 % on a
 /// +40 % workload).
-fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usize, bool, Vec<(usize, usize, usize)>) {
+fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usize, bool, Vec<(usize, usize, usize)>, bool) {
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
-        return (0, false, Vec::new());
+        return (0, false, Vec::new(), false);
     }
     let one = open_one_view();
     // (Only a range with a block guarded together with the other views of its
@@ -4941,6 +5041,8 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
     let _views = views_step_over(first, last);
     let mut here = 0;
     let mut faulted = false;
+    let mut fault_back = false;
+    let mut refused_any = false;
     let mut kernel_noted: Vec<(usize, usize, usize)> = Vec::new();
     for (shard, from, to) in segments(first, last) {
         // What this part of the range has guarded, and every view of the pages
@@ -4959,8 +5061,8 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
         };
         told.sort_unstable();
         told.dedup();
+        #[cfg(feature = "diagnostics")]
         let mine_len = mine.len();
-        here += mine_len;
         // (Their bytes change, and before the first of them can be written:
         // each in its own shard's state, one lock at a time. What was guarded
         // together with them is not from now on — a cover says so again, and
@@ -5007,10 +5109,33 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                     g.desynced.remove(&block);
                 }
             }
-            make_writable(&group);
-            if let Some(block) = fault.filter(|block| group.binary_search(block).is_ok()) {
-                g.opened(block);
-                faulted = true;
+            // (Which of them got it: the group's answer is one bool, and of a
+            // run Windows refused some can come back and some not — the count
+            // and the record are per block, not for the group.)
+            let mut back_count = 0usize;
+            let mut fault_came_back = false;
+            let all = {
+                let mut note = |block: usize| {
+                    back_count += 1;
+                    fault_came_back |= fault == Some(block);
+                };
+                make_writable_with(&group, &mut note)
+            };
+            here += back_count;
+            fault_back |= fault_came_back;
+            if !all {
+                // (What the call did not reach, asked rather than derived: a
+                // block of the group that is not writable now is one it left
+                // read-only. Read-only with no entry, no bit and the open on
+                // record is what the handler's fallback takes it by
+                // ([`desynced_block`], [`open_every_view`]) — and nothing that
+                // did come back is taken again: the copy paths go on with it.)
+                refused_any = true;
+                for &block in &group {
+                    if !writable(block * BLOCK) {
+                        g.desynced.insert(block);
+                    }
+                }
             }
         }
         // (The runtime's own kernel write, in this same step and after the
@@ -5034,7 +5159,22 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             kernel_noted.push((shard, from, to));
         }
     }
-    (here, faulted, kernel_noted)
+    // (The faulting block reported opened now that its write access is back —
+    // and only while nothing has taken it back since: an asking that re-guarded
+    // it between the give-back and this note has it read-only and clean again,
+    // and it is no open of ours. Nothing of the range that did come back is
+    // taken again ([`refused_any`] is the handler's, not ours: the copy paths
+    // go on with the part of a range that is open).)
+    if fault_back {
+        if let Some(block) = fault {
+            let mut g = Guards::lock(shard_of(block));
+            if !g.protected.contains(block) && !PROTECTED.any(block, block + 1) && writable(block * BLOCK) {
+                g.opened(block);
+                faulted = true;
+            }
+        }
+    }
+    (here, faulted, kernel_noted, refused_any)
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -5071,7 +5211,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // ([`open_fault`] gives the range's write access back, takes the census'
     // guards off and notes the parts as the kernel's, one part at a time and
     // each in one step under its shard's lock.)
-    let (_, _, noted) = open_fault(at, at.saturating_add(len), None, len != 0);
+    let (_, _, noted, _) = open_fault(at, at.saturating_add(len), None, len != 0);
     crate::descriptor::host::remapped(at, len);
     KernelWrite(noted)
 }
@@ -5569,21 +5709,58 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     views_changed(at, len);
     crate::texback::remapped(at, len);
-    title_memory_changed(at, len);
     if len == 0 {
+        title_memory_changed(at, len);
         return;
     }
-    for (shard, from, to) in segments(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK)) {
+    let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    // (What of ours the range reaches — the guards' entries *and* the records
+    // an open left read-only ([`Guards::desynced`]) — gathered before
+    // [`title_memory_changed`] drops what says which views of their pages there
+    // are. What it takes whole goes with the unmapping; what it takes in part
+    // stays mapped, and cannot stay read-only with nothing saying it is ours.)
+    let (mut whole, mut partial) = (Vec::new(), Vec::new());
+    for (shard, from, to) in segments(first, last) {
+        let g = Guards::lock(shard);
+        let mut ours: Vec<usize> = g.protected.range(from..to).collect();
+        ours.extend(g.desynced.range(from..to).copied());
+        for block in ours {
+            if block * BLOCK >= at && (block + 1) * BLOCK <= end {
+                whole.push(block);
+            } else {
+                partial.push(block);
+            }
+        }
+    }
+    whole.sort_unstable();
+    whole.dedup();
+    partial.sort_unstable();
+    partial.dedup();
+    // (The blocks the range takes in part: every view of their pages is told
+    // written and given back where the guards hold it read-only — or, where
+    // Windows refuses, recorded — in one step, by the machinery a write into
+    // them is opened by ([`open_every_view`]). Nothing of such a page is left
+    // taken for current while any view of it is writable, and what stays
+    // read-only keeps the record its next fault is taken by. Run before the
+    // change drops the views, or the census has none of them to answer with.)
+    for block in partial {
+        open_every_view(block);
+    }
+    title_memory_changed(at, len);
+    // (What the range takes whole is the host's from now: nothing of ours
+    // stands over it — entry, bit, copy or record.)
+    for (shard, from, to) in segments(first, last) {
         if CHANGING.get().0 {
             note_changing(shard, from, to, true);
         }
         let mut g = Guards::lock(shard);
-        let blocks: Vec<usize> = g.protected.range(from..to).collect();
-        for block in blocks {
+        for &block in whole.iter().filter(|block| (from..to).contains(*block)) {
             g.protected.remove(block);
             g.clean.remove(block);
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
+            g.desynced.remove(&block);
         }
     }
 }
@@ -5984,7 +6161,7 @@ pub(crate) fn install() {
             // (Let go again before the next look: the runtime wants the
             // guards to end a change. [`open`] holds a shard's lock only for
             // its lookups, and asks Windows with none held.)
-            let (opened, noted, _) = open_fault(at, at + 1, Some(block), false);
+            let (opened, noted, _, refused) = open_fault(at, at + 1, Some(block), false);
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
             // (After the write access is back, and after the fault's own time
@@ -5993,6 +6170,19 @@ pub(crate) fn install() {
             if opened != 0 {
                 journal_write(at, journaled);
             }
+            // (A block of that open was refused: the page is writable at one
+            // view and read-only at another, and the look the loop makes next
+            // would find it writable and let the store go on onto it. Every
+            // view of the page is opened at once here — resumed only if all of
+            // them are writable — or the store is declined: nothing goes on
+            // onto half a page.)
+            if refused {
+                if !open_every_view(block) {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                journal_write(at, journaled);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             // (The store needs the page writable: a give-back Windows refused
             // would make it fault here again, on the same page, for ever.)
             if opened != 0 && !writable(at) {
@@ -6000,8 +6190,13 @@ pub(crate) fn install() {
             }
             if opened != 0 {
                 if !noted {
-                    // (Its state is another shard's: noted there.)
-                    guards_at(at).opened(block);
+                    // (Its state is another shard's: noted there — and only
+                    // while nothing has re-guarded it since, which a cover
+                    // between the give-back and this note does.)
+                    let mut g = guards_at(at);
+                    if !g.protected.contains(block) && !PROTECTED.any(block, block + 1) && writable(at) {
+                        g.opened(block);
+                    }
                 }
                 // Every address of the page: the refreshes ask at another
                 // than the title writes at ([`views_hot`]).
@@ -6235,15 +6430,23 @@ fn open_every_view(block: usize) -> bool {
     // back, one shard's lock at a time.)
     let mut every = true;
     for &each in &views {
+        let mut g = Guards::lock(shard_of(each));
+        // (Held read-only by the guards: an entry of theirs, the bit, or the
+        // record of an open whose give-back was refused — a view left read-only
+        // with nothing else to know it by, which is [`desynced_block`]'s case
+        // and what [`open_fault`] leaves of a block it could not give back.)
         let held = each == block
-            || Guards::lock(shard_of(each)).protected.contains(each)
-            || PROTECTED.all(each, each + 1);
+            || g.protected.contains(each)
+            || PROTECTED.all(each, each + 1)
+            || g.desynced.contains(&each);
         if !held {
-            // (A view the title has mapped writable already: nothing to open,
-            // and nothing of the page's left clean above.)
+            // (A view the title has mapped writable already — or one that is
+            // not writable at all: read-only for a reason of its own (memory of
+            // another owner's, a hole). Nothing to open, and the page is not
+            // writable at every view of it unless it is.)
+            every &= writable(each * BLOCK);
             continue;
         }
-        let mut g = Guards::lock(shard_of(each));
         g.protected.remove(each);
         if make_writable(&[each]) {
             g.desynced.remove(&each);
@@ -6265,33 +6468,61 @@ fn open_every_view(block: usize) -> bool {
     every
 }
 
-/// Whether the whole 64 KiB block `block` is committed data of a view that is
-/// read-only *exactly*: one region covering the block, `PAGE_READONLY` with no
-/// `PAGE_GUARD`, no `PAGE_NOACCESS`, no execute and no write-copy (the
-/// protections that stay refused, as [`set_read_only`] and [`writable_one`] ask
-/// of what Windows reports), no image (code), and a view over the whole block
-/// ([`is_view`], as [`guard`] asks it).
+/// Whether the whole 64 KiB block `block` is committed data of views of the
+/// title's that is read-only *exactly*: each committed region of it one
+/// protection — `PAGE_READONLY` with no `PAGE_GUARD`, no `PAGE_NOACCESS`, no
+/// execute and no write-copy (the protections that stay refused, as
+/// [`set_read_only`] and [`writable_one`] ask of what Windows reports), no
+/// image (code), and a view over the region ([`is_view`], as [`guard`] asks
+/// it) — and the page `at` in one of them.
+///
+/// A block is not always one region: a view the host has unmapped in part
+/// leaves views of the block and a hole between them, and what stays is
+/// read-only by our hand still. The hole is nothing to validate (it is not
+/// writable and never will be through the guards), and the regions after it
+/// are looked at in their turn: a record kept for such a block
+/// ([`Guards::desynced`]) is one the handler can act on, a region at a time
+/// ([`writable_regions`]).
 fn read_only_block(block: usize, at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
+        MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
     };
     let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
     if !(start..end).contains(&at) {
         return false;
     }
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(start as *const _, &mut info, size_of_val(&info)) };
-    // (The region a query at the block's base answers for is the block's whole
-    // only if it reaches its end: one protection over it, no hole and no other
-    // page's protection inside it.)
-    n != 0
-        && info.State == MEM_COMMIT
-        && info.Protect == PAGE_READONLY
-        && info.Type != MEM_IMAGE
-        && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= end
-        && is_view(start, end)
+    let mut walk = start;
+    let mut here = false;
+    while walk < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(walk as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 {
+            return false;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if region_end <= walk {
+            return false;
+        }
+        match info.State {
+            // (A hole — a placeholder a view was unmapped out of, or memory the
+            // host has given back: nothing of the title's to write there, and
+            // nothing of the block's to validate.)
+            MEM_FREE | MEM_RESERVE => {}
+            MEM_COMMIT => {
+                if info.Protect != PAGE_READONLY || info.Type == MEM_IMAGE || !is_view(walk, region_end) {
+                    return false;
+                }
+                if (walk..region_end).contains(&at) {
+                    here = true;
+                }
+            }
+            _ => return false,
+        }
+        walk = region_end;
+    }
+    here
 }
 
 /// Serializes tests that exercise the single process-global standing asking
