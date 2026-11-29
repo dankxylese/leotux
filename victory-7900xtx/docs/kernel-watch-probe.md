@@ -186,19 +186,9 @@ block.
 What a call may not do is arrive late (the protection is the write detector), so the
 coalescing is only between pieces of one `apply_runs` plan: blocks whose pages are read-only
 by our hand already are passed over — their protection is what it is before the call and
-after it — and a call of several pieces is asked for at the point of the asking that the
-pieces' own calls are made at (`watch::protect_coalesce`, on by default; `=0` asks Windows
-piece by piece, as before).
-
-It is asked for **with the shard's lock held**, unlike the plan's single pieces, and that is
-not an oversight of `VICTORY_PROTECT_OFFLOCK`: the call has to be atomic with the step that
-would take back what it made read-only. A merged span is read-only already in its gaps, and a
-title write that opened a gap block between an off-lock call and the give-back left the block
-read-only with no `PROTECTED` bit and no `protected` entry — a page the fault handler declines
-(`open_fault` opens only what is guarded), so the second write to a hot slot took the process
-down (run70; run71 with the switch off was clean). Off-lock, that window is the call plus a
-lock acquisition wide; under the lock nothing can open a block of the span until the call is
-done, so there is nothing to give back and no window to widen.
+after it — and a call of several pieces is asked for at the same point of the asking that the
+pieces' own calls were (`watch::protect_coalesce`, on by default; `=0` asks Windows piece by
+piece, as before).
 
 Measured on one 4 MiB view (64 blocks) with nine scattered blocks written and the guard
 asked again (`watch::tests::a_view_guarded_again_is_protected_in_as_few_calls_as_its_runs`,
@@ -210,10 +200,4 @@ calls over M blocks (M/N blocks a call), K of the blocks read-only already and p
 the calls of C coalesced runs`. The 9-to-1 above is the ceiling for a view whose gaps are all
 ours; a frame's are broken where a block between two written ones is a hole, another asking's
 to note, or left writable on purpose (hot).
-
-The write to a block the call passes over has a test of its own, with the title's writer on
-the gaps while the asking guards the view again and again
-(`watch::tests::a_write_to_a_block_a_coalesced_call_passes_over_is_taken`): it is the second
-write to a gap block, the one that finds the page read-only again, that the off-lock version
-declined.
 

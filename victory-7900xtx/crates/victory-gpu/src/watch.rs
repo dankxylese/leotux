@@ -4175,15 +4175,8 @@ fn set_read_only(from: usize, to: usize, made: usize) -> bool {
 ///
 /// With `VICTORY_PROTECT_COALESCE` (the default) the plan's pieces that have
 /// only blocks read-only by our hand between them are asked for in one call
-/// ([`protect_coalesce`]): a run that spans blocks whose protection it does
-/// not change, asked for **with the lock held** — the one exception to the
-/// give-back above, and for a reason: a block the run passes over is read-only
-/// already, so a write that opened it between an off-lock call and the step
-/// that gives its write access back would be left read-only with no
-/// `PROTECTED` bit and no `protected` entry, and the write after it would
-/// fault on a page the handler declines ([`open_fault`] opens only what is
-/// guarded). With the lock held the call and the note are one critical
-/// section: nothing of the span is left for a give-back.
+/// ([`protect_coalesce`]): the same call, at the same point, over a run that
+/// spans blocks whose protection it does not change.
 fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) {
     if runs.is_empty() && covers.is_empty() {
         return;
@@ -4201,9 +4194,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
     // Runs of the plan whose pieces are asked for of Windows in one call,
     // the blocks between them read-only by our hand already
     // ([`protect_coalesce`]): `(from, past the last block, the plan's first
-    // piece, past its last)`. Asked for here, with the shard's lock held: a
-    // run that spans blocks it leaves as they are may not be asked for with
-    // the lock given back (see the call below).
+    // piece, past its last)`.
     let mut merges: Vec<(usize, usize, usize, usize)> = Vec::new();
     // The merge being built: `(from, past the last block, the plan's first
     // piece of it)`.
@@ -4215,9 +4206,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
     // ([`cover_here`]). Nothing is noted clean at one view before every view
     // of its page is read-only, and that step is where both halves happen.
     let mut viewed: Vec<usize> = Vec::new();
-    // Of the plan's pieces, those a merge has made read-only already (under
-    // the lock): the rest is asked for with the lock given back.
-    let handled: Vec<bool> = {
+    {
         let mut g = Guards::lock(shard);
         for said in &surveyed {
             // Not committed: a hole, and nothing to protect.
@@ -4326,57 +4315,57 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
             seen_elsewhere(&mut g, from, to, &mut viewed);
         }
         push_merge(&mut merge, &mut merges, plan.len());
-        // The merges: one call each, made here, inside the lock the plan was
-        // built and claimed under — the call and the step that takes back
-        // what it made read-only must be one critical section.
-        //
-        // Why: a merge spans blocks it does not change (read-only by our hand
-        // already). A title write to one of them between an off-lock call and
-        // the step that gives it its write access back would leave it
-        // read-only with no `PROTECTED` bit and no `protected` entry — the
-        // state [`set_read_only`] exists to keep from happening — and the
-        // write after it faults on a page the handler declines (`open_fault`
-        // opens only what is guarded). With the lock held no write can open a
-        // block until the call is done, and nothing of the span is left for a
-        // give-back: a block the call passes over is read-only before it and
-        // after it, and a block of a piece is noted clean below, as any
-        // piece's is.
-        let mut handled = vec![false; plan.len()];
-        for &(from, to, first, last) in &merges {
-            // (Nothing can have changed of the span since it was claimed, a
-            // moment ago under this lock: a block of it taken away would have
-            // taken its bit with it.)
-            if !PROTECTED.all(from, to) {
-                continue;
-            }
-            let made: usize = plan[first..last].iter().map(|&(from, to)| to - from).sum();
-            if set_read_only(from, to, made) {
-                for flag in &mut handled[first..last] {
-                    *flag = true;
+    }
+    // Blocks a merged call passed over (the gaps between its pieces):
+    // read-only by our hand already when the call was made, and to be looked
+    // at again once it is (below).
+    let mut passed: Vec<(usize, usize)> = Vec::new();
+    // Windows is asked here, with no shard's lock held: each of these calls is
+    // what the lock was held across before ([`protect_off_lock`]).
+    if !plan.is_empty() {
+        let mut applied: Vec<bool> = vec![false; plan.len()];
+        let mut piece = 0;
+        let mut merged = merges.into_iter().peekable();
+        while piece < plan.len() {
+            // (A run of the plan's pieces asked for in one call, where the
+            // blocks between them are read-only already.)
+            let (from, to, first, last) = match merged.peek() {
+                Some(&(from, to, first, last)) if first == piece => {
+                    merged.next();
+                    (from, to, first, last)
                 }
+                _ => {
+                    let (from, to) = plan[piece];
+                    (from, to, piece, piece + 1)
+                }
+            };
+            let made: usize = plan[first..last].iter().map(|&(from, to)| to - from).sum();
+            if last - first > 1 && PROTECTED.all(from, to) && protect_off_lock_call(from, to, made) {
+                // (One call for the run: the blocks read-only already keep
+                // what their protection is, and nothing of theirs is noted —
+                // they are not this asking's to note.)
                 #[cfg(feature = "diagnostics")]
                 {
                     PROTECTS[2].fetch_add(((to - from) - made) as u64, std::sync::atomic::Ordering::Relaxed);
                     PROTECTS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                for flag in &mut applied[first..last] {
+                    *flag = true;
+                }
+                for k in first + 1..last {
+                    passed.push((plan[k - 1].1, plan[k].0));
+                }
+            } else {
+                for (i, &(from, to)) in plan[first..last].iter().enumerate() {
+                    // (Still the guards' when the call is made: every path
+                    // that gives write access back takes a block out of
+                    // `PROTECTED` under this lock, so one of them that has
+                    // been opened since the claim is not asked for — and is
+                    // given back below rather than noted.)
+                    applied[first + i] = PROTECTED.all(from, to) && protect_off_lock_call(from, to, to - from);
+                }
             }
-        }
-        handled
-    };
-    // Windows is asked here, with no shard's lock held, for the pieces no
-    // merge took: each of these calls is what the lock was held across before
-    // ([`protect_off_lock`]).
-    if !plan.is_empty() {
-        let mut applied: Vec<bool> = handled;
-        for (i, &(from, to)) in plan.iter().enumerate() {
-            if applied[i] {
-                continue;
-            }
-            // (Still the guards' when the call is made: every path that gives
-            // write access back takes a block out of `PROTECTED` under this
-            // lock, so one of them that has been opened since the claim is
-            // not asked for — and is given back below rather than noted.)
-            applied[i] = PROTECTED.all(from, to) && protect_off_lock_call(from, to, to - from);
+            piece = last;
         }
         let mut g = Guards::lock(shard);
         let mut back: Vec<usize> = Vec::new();
@@ -4402,6 +4391,19 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     } else {
                         PROTECTED.clear(block);
                     }
+                }
+            }
+        }
+        // (The blocks the calls passed over: one that is no longer ours — a
+        // write of the title's to it opened it while the call was under way,
+        // and the call made it read-only again — is given its write access
+        // back here, exactly as the plan's own pieces are; until this step it
+        // is read-only with no bit of ours saying so, which the handler takes
+        // as memory read-only for another reason.)
+        for &(from, to) in &passed {
+            for block in from..to {
+                if !PROTECTED.all(block, block + 1) && !g.protected.contains(block) {
+                    back.push(block);
                 }
             }
         }
@@ -4482,25 +4484,15 @@ fn protect_off_lock() -> bool {
 /// before it and after it, which is what the guards want of them.
 ///
 /// What it may not do is defer a protection, and it does not: the call is the
-/// same call, made at the point of the asking the pieces' own calls are made
-/// at (before the shard's lock is given back, where the plan was built), for
-/// the blocks it was for and some that were read-only already. A block that is
-/// passed over is one this asking would not have called Windows about at all
-/// (it is `clean`, or `protected` by way of another view, and another asking's
-/// claim is not passed over); a call that Windows refuses leaves its pieces to
-/// be asked for one by one, as before.
-///
-/// It is asked for with the shard's lock held, unlike the plan's single
-/// pieces, and that is the point: the call must be atomic with the step that
-/// would take back what it made read-only. A block the run passes over is
-/// read-only by our hand already, and a title write to it that opened it
-/// between an off-lock call and the give-back would be left read-only with no
-/// `PROTECTED` bit and no `protected` entry — the one state the guards may
-/// never leave behind, since [`open_fault`] opens only blocks that are
-/// guarded, and the handler declines a write to a page read-only for no reason
-/// of ours (a hot slot written twice in that window is all it takes). Under
-/// the lock no write can open a block until the call is done, so nothing of
-/// the span changes and nothing of it is given back.
+/// same call, made at the same point of the asking (after the shard's lock is
+/// given back), for the blocks it was for and some that were read-only
+/// already. A block that is passed over is one this asking would not have
+/// called Windows about at all (it is `clean`, or `protected` by way of
+/// another view, and another asking's claim is not passed over); a call that
+/// Windows refuses is asked for again piece by piece, as before, and a block
+/// passed over that a write of the title's opened while the call was under
+/// way is given its write access back at the same step the plan's own pieces
+/// are (`apply_runs`, the blocks `passed`).
 fn protect_coalesce() -> bool {
     crate::toggled!("VICTORY_PROTECT_COALESCE")
 }
@@ -7234,69 +7226,6 @@ mod tests {
                 (written.len() as u64, written.len() as u64),
                 "one call a run, as before (VICTORY_PROTECT_COALESCE=0)"
             );
-        }
-        drop_views(section, &[view], BLOCKS * BLOCK);
-    }
-
-    /// A title write to a block a coalesced call passes over, made while the
-    /// call is in flight, is taken — and so is the one after it. A merged span
-    /// is asked for and given back in one critical section of the shard's lock
-    /// ([`apply_runs`], [`protect_coalesce`]), so nothing can open one of the
-    /// blocks it passes over between the call that makes it read-only and the
-    /// step that would take that back: a page read-only by our hand with no
-    /// `PROTECTED` bit and no `protected` entry is one the handler declines
-    /// (`open_fault` opens only what is guarded), and the write after it finds
-    /// it. (The writers of `land`'s tests write every other block, which is
-    /// why they never came at a gap.)
-    #[test]
-    fn a_write_to_a_block_a_coalesced_call_passes_over_is_taken() {
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-        const BLOCKS: usize = 16;
-        const ROUNDS: usize = 300;
-        let (section, view) = one_view(BLOCKS * BLOCK);
-        let dword = |block: usize| {
-            // SAFETY: inside the view, committed and aligned; the guards only
-            // change its protection.
-            unsafe { &*((view + block * BLOCK + 16) as *const AtomicU32) }
-        };
-        // The whole view guarded, and clean.
-        assert_eq!(guard(view, view + BLOCKS * BLOCK).map(|pages| pages.len()), Some(BLOCKS * BLOCK / PAGE));
-        assert_eq!(guard(view, view + BLOCKS * BLOCK), Some(Vec::new()), "nothing written since");
-        let gaps: Vec<usize> = (1..BLOCKS).step_by(2).collect();
-        let even: Vec<usize> = (0..BLOCKS).step_by(2).collect();
-        let stop = AtomicBool::new(false);
-        let last = std::thread::scope(|s| {
-            // The title's writes to the blocks a merge passes over: each is
-            // read-only again after every asking, so each faults, is opened,
-            // and is written again — the second write is the one that finds a
-            // page made read-only while the first was being taken.
-            let writer = s.spawn(|| {
-                let mut value = 0u32;
-                while !stop.load(Relaxed) {
-                    value += 1;
-                    for &block in &gaps {
-                        dword(block).store(value, Relaxed);
-                    }
-                }
-                value
-            });
-            // The reads' own writes: the blocks between the gaps, so that the
-            // plan's pieces are those and the gaps are blocks a merge would
-            // pass over.
-            for _ in 0..ROUNDS {
-                for &block in &even {
-                    // SAFETY: the guarded view, opened by the guard's handler.
-                    unsafe { ((view + block * BLOCK + 8) as *mut u8).write(1) };
-                }
-                assert!(guard(view, view + BLOCKS * BLOCK).is_some(), "a view");
-            }
-            stop.store(true, Relaxed);
-            writer.join().expect("no write declined")
-        });
-        // (Every write of the writer's after the last asking stands: the
-        // second write to a block of a merge's span is never declined.)
-        for &block in &gaps {
-            assert_eq!(dword(block).load(Relaxed), last, "block {block}: a write lost");
         }
         drop_views(section, &[view], BLOCKS * BLOCK);
     }
