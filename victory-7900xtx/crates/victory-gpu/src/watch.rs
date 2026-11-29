@@ -6257,20 +6257,23 @@ fn title_memory_changed(at: usize, len: usize) {
             continue;
         }
         let g = Guards::lock(shard);
-        let found = bit_only.len();
         for block in from..to {
             if PROTECTED.all(block, block + 1) && !g.protected.contains(block) {
                 PROTECTED.clear(block);
                 bit_only.push(block);
             }
         }
-        if bit_only.len() != found {
-            records_before.extend(g.desynced.range(from..to).copied());
-        }
     }
     let mut refused = BTreeSet::new();
     if !bit_only.is_empty() {
+        // Uniformly distinguish old records from recovery records in EVERY
+        // segment, but pay this second lock pass only when a recovery exists.
+        for (shard, from, to) in segments(at / BLOCK, end.div_ceil(BLOCK)) {
+            records_before.extend(Guards::lock(shard).desynced.range(from..to).copied());
+        }
         for block in bit_only {
+            // The bool cannot identify which view of an alias failed. The
+            // exact per-view records left behind are the recovery result.
             open_every_view(block);
         }
         // Cleanup below forgets records in this range. Keep only records the
@@ -6286,13 +6289,12 @@ fn title_memory_changed(at: usize, len: usize) {
             );
         }
     }
+    // Decide while the old census still proves ownership: an owned region
+    // still read-only needs its handler record; gone or foreign needs none.
+    let refused: Vec<usize> = refused.into_iter().filter(|&block| !regions_absent_or_writable(block)).collect();
     title_memory_changed_with_census(at, len, true);
     for block in refused {
-        // An owned region still read-only needs its handler record. A region
-        // now gone or foreign needs none and must not carry one into reuse.
-        if !regions_absent_or_writable(block) {
-            Guards::lock(shard_of(block)).desynced.insert(block);
-        }
+        Guards::lock(shard_of(block)).desynced.insert(block);
     }
 }
 
