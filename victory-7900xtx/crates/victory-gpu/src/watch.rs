@@ -4128,19 +4128,76 @@ fn set_read_only(from: usize, to: usize) -> bool {
     done
 }
 
-/// The span of blocks Windows is asked for, for the plan's piece
-/// `[from, to)`: the piece itself, and for a test the merged call a coalesced
-/// span asked for — a block read-only already that follows the piece
-/// (`VICTORY_PROTECT_COALESCE`, reverted; [`seams::widen_call`]).
-fn call_span(from: usize, to: usize) -> (usize, usize) {
-    #[cfg(test)]
-    {
-        seams::widen_call(from, to)
-    }
-    #[cfg(not(test))]
-    {
-        (from, to)
-    }
+/// Whether the protections of one plan's pieces are coalesced across the
+/// blocks between them that are read-only by our hand already
+/// (`VICTORY_PROTECT_COALESCE`, on unless `0`).
+///
+/// The blocks a frame writes are isolated in the views they lie in — 436
+/// blocks in 345 calls a frame, 1.26 blocks a call — and a change of
+/// protection is cheap per call and ruinous per block: 4 MiB coalesced is
+/// 0.046 ms, 64 KiB blocks are 6.2 µs each. So a call may span the runs
+/// between two pieces of one plan whose pages are read-only already: it
+/// changes nothing of their protection, and the pieces' own calls were made
+/// at the same point anyway.
+///
+/// Two things a span may not do. It may not arrive late — the protection is
+/// the write detector, so the call is made where the pieces' calls were made,
+/// with no lock held (the give-back of a block opened while it is in flight is
+/// [`apply_runs`]'s, and the handler's fallback is what opens one whose
+/// give-back failed). And it may not span a block another asking holds, or one
+/// whose page the title shows at another address ([`passed_over`]): one view
+/// made read-only and its others' copies trusting it is a write lost, and the
+/// desync it can leave is one the handler declines.
+fn protect_coalesce() -> bool {
+    crate::toggled!("VICTORY_PROTECT_COALESCE")
+}
+
+/// Whether a call of the plan's may pass over `block`: read-only by our hand
+/// already and noted clean, with nothing of another asking's or of the
+/// handler's outstanding on it — no claim, no hole, no other's memory, not left
+/// alone or resting (hot), not the journal's, and not a page the title shows at
+/// another address (`Guards::aliased`, [`elsewhere`]).
+///
+/// The alias test is half the point: a span over a block shown twice is a page
+/// made read-only at one view without the step that covers the others
+/// ([`cover_here`], [`ViewsStep`]), and the desync that can leave is one
+/// [`open_fault`] declines. The census is read here, under the shard's lock,
+/// as [`seen_elsewhere`] reads it; a view mapped after this moment is the
+/// fallback's, [`open_every_view`].
+///
+/// Read from the state the plan was made against, under the lock, and before
+/// the span is claimed: a claimed block is no candidate for another asking's
+/// merge either.
+fn passed_over(g: &Guards, block: usize) -> bool {
+    g.clean.contains(block)
+        && g.protected.contains(block)
+        && !g.protecting.contains_key(&block)
+        && !g.aliased.contains(block)
+        && !g.absent.contains(block)
+        && !g.held.contains(block)
+        && !g.foreign.contains(&block)
+        && !g.left_alone(block)
+        && !g.rests(block, rest())
+        && !watched(block)
+        && elsewhere(block * BLOCK, BLOCK).is_empty()
+}
+
+/// The most blocks a merge may pass over between two of a plan's pieces: 4
+/// MiB. A call is cheap per call and dear per block (4 MiB coalesced both ways
+/// is 0.046 ms; 64 KiB blocks are 6.2 µs each), but a span over blocks that
+/// were never going to be protected is a `VirtualProtect` over memory no write
+/// of the frame touched — the plan's pieces are scattered through a view, and
+/// the blocks between two of them are what the merge is for, not the distance
+/// between two heaps.
+const MERGE_GAP_MAX: usize = 64;
+
+/// Whether every block of `[from, to)` is read-only by our hand already and
+/// may be passed over ([`passed_over`]): what a call of the plan's may span
+/// between two of its pieces, and no further than [`MERGE_GAP_MAX`] blocks.
+fn passed_over_range(g: &Guards, from: usize, to: usize) -> bool {
+    from <= to
+        && to - from <= MERGE_GAP_MAX
+        && (from..to).all(|block| passed_over(g, block))
 }
 
 /// Makes the runs of one shard read-only and notes them guarded and clean,
@@ -4165,6 +4222,14 @@ fn call_span(from: usize, to: usize) -> (usize, usize) {
 /// which one view is read-only and another still writable is the ViewsStep's
 /// to keep small — this is not the place to widen it. `=0` asks Windows under
 /// the lock for every run, as before.
+///
+/// A plan's entry is the **span** a call is asked over — the pieces it takes
+/// ([`protect_coalesce`]), and the blocks between them it passes over — and
+/// every block of it is claimed before the lock is given back: the whole of
+/// every call is one asking's, which is the argument the handler's fallback
+/// rests on (`IN_FLIGHT`'s record is exact while a call is in flight because
+/// no other asking can make a call over any block of it), and a block of the
+/// span a title's write opens meanwhile is noted (or given back) with the span.
 fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) {
     if runs.is_empty() && covers.is_empty() {
         return;
@@ -4176,8 +4241,10 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
     let surveyed: Vec<Surveyed> = runs.iter().map(|&(from, to)| survey(from, to)).collect();
     let off_lock = protect_off_lock();
     let claim = next_claim();
+    let coalesce = protect_coalesce();
     // Blocks whose protection is asked of Windows with the lock given back,
-    // and that are noted clean once it is back, run by run.
+    // and that are noted clean once it is back, call by call — a merged span
+    // as one.
     let mut plan: Vec<(usize, usize)> = Vec::new();
     // Blocks of this shard's that are read-only by our hand but not noted
     // clean here: their page is shown at other addresses, and its other views
@@ -4187,6 +4254,9 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
     let mut viewed: Vec<usize> = Vec::new();
     {
         let mut g = Guards::lock(shard);
+        // The plan's pieces, in address order: the runs of blocks this asking
+        // makes read-only with the lock given back.
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
         for said in &surveyed {
             // Not committed: a hole, and nothing to protect.
             for &(from, to) in &said.absent {
@@ -4219,7 +4289,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                 // claimed or noted clean since this plan was made (left to
                 // it, and told written by this one all the same).
                 let mut shown = elsewhere(from * BLOCK, (to - from) * BLOCK).into_iter().peekable();
-                let mut pieces: Vec<(usize, usize, u8)> = Vec::new();
+                let mut sub: Vec<(usize, usize, u8)> = Vec::new();
                 for block in from..to {
                     while shown.peek().is_some_and(|(page, _)| page / BLOCK < block) {
                         shown.next();
@@ -4236,34 +4306,60 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     } else {
                         1
                     };
-                    match pieces.last_mut() {
+                    match sub.last_mut() {
                         Some((_, last, same)) if *last == block && *same == class => *last = block + 1,
-                        _ => pieces.push((block, block + 1, class)),
+                        _ => sub.push((block, block + 1, class)),
                     }
                 }
-                for (from, to, class) in pieces {
+                for (from, to, class) in sub {
                     match class {
                         // (Its page is shown elsewhere: as it was.)
                         2 => protect_here(&mut g, from, to, &mut viewed),
-                        1 => {
-                            // The guards' from now on — noted in `protected`
-                            // before Windows is asked, so that a write that
-                            // comes at one of them while the lock is not held
-                            // is the fault handler's to open, as it was when
-                            // the lock was — and claimed, so that no other
-                            // asking protects them or notes them clean until
-                            // this one has (`seen_elsewhere`).
-                            for block in from..to {
-                                PROTECTED.set(block);
-                                g.protecting.insert(block, claim);
-                            }
-                            g.protected.insert_all(from..to);
-                            plan.push((from, to));
-                        }
+                        1 => pieces.push((from, to)),
+                        // (Left to another asking, or read-only by our hand
+                        // already: whether a call may span it is asked of the
+                        // pieces on either side of it.)
                         _ => {}
                     }
                 }
             }
+        }
+        // The calls' spans, selected here — before anything is claimed, so
+        // that the selection reads the state the plan was made against: the
+        // pieces, joined across the blocks between them that are read-only by
+        // our hand already and passed over ([`passed_over_range`]).
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        if coalesce {
+            for (from, to) in pieces {
+                match spans.last_mut() {
+                    Some((_, end)) if *end <= from && passed_over_range(&g, *end, from) => *end = to,
+                    _ => spans.push((from, to)),
+                }
+            }
+        } else {
+            spans = pieces;
+        }
+        // (A test's candidate gap — "a call that reaches the block after the
+        // span" — decided by the same selection as any other block a merge
+        // could take: [`seams::candidate_gap`], [`passed_over`].)
+        #[cfg(test)]
+        for span in &mut spans {
+            if coalesce && seams::candidate_gap(span.1) && passed_over(&g, span.1) {
+                span.1 += 1;
+            }
+        }
+        // Every block of every call claimed — the pieces and the gaps between
+        // them, one claim number — before the lock is given back. A block
+        // claimed is one no other asking protects, notes clean, or makes a call
+        // over until this one has (`seen_elsewhere`, [`passed_over`]), which is
+        // what makes `IN_FLIGHT`'s one-record-per-block exact for a merged span.
+        for (from, to) in spans {
+            for block in from..to {
+                PROTECTED.set(block);
+                g.protecting.insert(block, claim);
+            }
+            g.protected.insert_all(from..to);
+            plan.push((from, to));
         }
         // (Blocks of the plan read-only by our hand already and not clean:
         // guarded by way of another view of their page, or not clean because
@@ -4273,7 +4369,11 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
         }
     }
     // Windows is asked here, with no shard's lock held: each of these calls is
-    // what the lock was held across before ([`protect_off_lock`]).
+    // what the lock was held across before ([`protect_off_lock`]). A merged
+    // span is asked for here too — the whole of it is claimed, so no other
+    // asking makes a call over any block of it while this one is in flight, and
+    // a block of the span a title's write opens meanwhile is recorded by the
+    // handler's fallback (`IN_FLIGHT`) and given back below.
     if !plan.is_empty() {
         #[cfg(feature = "diagnostics")]
         {
@@ -4287,7 +4387,6 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
             // write access back takes a block out of `PROTECTED` under this
             // lock, so one of them that has been opened since the claim is
             // not asked for — and is given back below rather than noted.)
-            let (from, to) = call_span(from, to);
             // (The call's span, in flight: a title write that opens a block of
             // it now is recorded with the block's state — the call lands after
             // the open, and makes the span read-only again with nothing of
@@ -4333,14 +4432,19 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     // access this asking took is given back below. (The next
                     // asking guards it again: a block opened and not yet told
                     // does not rest.)
+                    //
+                    // (A block the call passed over — read-only by our hand
+                    // already — is given back here too: a call that did not
+                    // land leaves nothing of its span read-only with no bit of
+                    // ours and no entry, the one state the handler declines.
+                    // Owned one way or the other, never both: the give-back is
+                    // the plan's, and only a give-back Windows refuses leaves
+                    // the block to the handler's fallback, recorded in
+                    // `desynced`.)
                     g.protected.remove(block);
                     g.clean.remove(block);
-                    if applied[i] {
-                        back.push(block);
-                    } else {
-                        PROTECTED.clear(block);
-                        g.desynced.remove(&block);
-                    }
+                    PROTECTED.clear(block);
+                    back.push(block);
                 }
             }
         }
@@ -5916,10 +6020,17 @@ pub(crate) fn install() {
         // (`VICTORY_PROTECT_FALLBACK=0` declines all of them.))
         if protect_fallback() && ours.is_none() && !PROTECTED.any(block, block + 1) && read_only_block(block, at) {
             let mut g = guards_at(at);
-            if desynced_block(&g, block) {
+            let one_view = desynced_block(&g, block);
+            // (The same record, on a page the title shows at more than one
+            // address: one view opened and its others left is a copy of a page
+            // that can be written, so the single-view open is not for it —
+            // every view of the page is opened, in one step, or none
+            // ([`open_every_view`]).)
+            let every_view = !one_view && desynced_alias_block(&g, block);
+            if one_view || every_view {
                 // (The give-back first: the store goes on only onto a page that
                 // is writable, and nothing is noted as opened unless it is.)
-                if make_writable(&[block]) {
+                if one_view && make_writable(&[block]) {
                     g.clean.remove(block);
                     PUBLISHED.clear(block);
                     g.desynced.remove(&block);
@@ -5927,6 +6038,13 @@ pub(crate) fn install() {
                     #[cfg(feature = "diagnostics")]
                     crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                     return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                if every_view {
+                    // (No shard's lock held while the step takes its own.)
+                    drop(g);
+                    if open_every_view(block) {
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
                 }
             }
         }
@@ -5995,6 +6113,89 @@ fn desynced_block(g: &Guards, block: usize) -> bool {
         && !watched(block)
         && !g.aliased.contains(block)
         && elsewhere(block * BLOCK, BLOCK).is_empty()
+}
+
+/// Whether `g` holds a block opened by a title's write while a protection call
+/// was over it ([`Guards::desynced`]) on a page the title shows at more than
+/// one address: the one case [`desynced_block`] refuses, and
+/// [`open_every_view`] is for. Every entry that says the block is not the
+/// guards' to open is the same; the alias is what differs.
+fn desynced_alias_block(g: &Guards, block: usize) -> bool {
+    g.desynced.contains(&block)
+        && !g.protected.contains(block)
+        && !g.clean.contains(block)
+        && !g.absent.contains(block)
+        && !g.held.contains(block)
+        && !g.foreign.contains(&block)
+        && !g.protecting.contains_key(&block)
+        && !g.left_alone(block)
+        && !watched(block)
+        && (g.aliased.contains(block) || !elsewhere(block * BLOCK, BLOCK).is_empty())
+}
+
+/// Opens every view of `block`'s page in one [`ViewsStep`] — the view the
+/// title's write faulted in, out of `protected` and recorded in `desynced`,
+/// and every other view the guards hold read-only — and says whether the page
+/// can be written at every one of them.
+///
+/// A page shown at more than one address is the case [`desynced_block`] does
+/// not take one view of: one view opened and its others left reading a page
+/// that can be written is a copy taken for current of memory that changed, and
+/// one view opened and another declined is the run70/75 crash at a second
+/// address. The selection a merge's gaps are made with refuses such a block
+/// ([`passed_over`]), so this is for the view the title maps after the plan was
+/// made — inside the call's window or after it — which no selection can see.
+///
+/// Nothing is resumed unless every give-back came back, and no view of the
+/// page is left clean: what the step holds is the page's state at all its
+/// views, and the write goes on only onto a page that is writable at all of
+/// them. One that Windows refuses keeps its `desynced` record, and the write
+/// after it is this handler's again.
+fn open_every_view(block: usize) -> bool {
+    let _step = ViewsStep::take();
+    let mut views: Vec<usize> = vec![block];
+    for (_page, others) in elsewhere(block * BLOCK, BLOCK) {
+        views.extend(others.iter().map(|other| other / BLOCK));
+    }
+    views.sort_unstable();
+    views.dedup();
+    // (Told written at every view before any of them is opened: nothing of the
+    // page is taken for current, at any address, while it can be written.)
+    for &each in &views {
+        let mut g = Guards::lock(shard_of(each));
+        g.clean.remove(each);
+        PUBLISHED.clear(each);
+        alias_forgotten(&mut g, each);
+    }
+    // (Every one the guards hold read-only — the fault's own block included,
+    // whose record the give-back is what repairs — given its write access
+    // back, one shard's lock at a time.)
+    let mut every = true;
+    for &each in &views {
+        let held = each == block
+            || Guards::lock(shard_of(each)).protected.contains(each)
+            || PROTECTED.all(each, each + 1);
+        if !held {
+            // (A view the title has mapped writable already: nothing to open,
+            // and nothing of the page's left clean above.)
+            continue;
+        }
+        let mut g = Guards::lock(shard_of(each));
+        g.protected.remove(each);
+        if make_writable(&[each]) {
+            g.desynced.remove(&each);
+        } else {
+            every = false;
+        }
+    }
+    if every {
+        // (The fault's block opened, as the fault's own open would have.)
+        let mut g = Guards::lock(shard_of(block));
+        g.opened(block);
+        #[cfg(feature = "diagnostics")]
+        crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
+    }
+    every
 }
 
 /// Whether the whole 64 KiB block `block` is committed data of a view that is
@@ -6341,9 +6542,10 @@ mod seams {
     use std::cell::Cell;
 
     thread_local! {
-        /// The block a protection call is to reach beyond its plan (0: none):
-        /// a block read-only already that follows the piece, as a coalesced
-        /// call's gap was ([`widen_call`]).
+        /// The block a test asks the merge's selection to consider (0: none):
+        /// the block after a call's span, read-only already — a coalesced
+        /// call's gap, which [`passed_over`] decides like any other
+        /// ([`candidate_gap`]).
         static WIDENED: Cell<usize> = const { Cell::new(0) };
         /// The address a title write is made at, inside the moment between a
         /// call's claim and the call (0: none).
@@ -6361,24 +6563,26 @@ mod seams {
         static IN_WINDOW: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize)>>> = const { std::cell::RefCell::new(None) };
     }
 
-    /// A protection call over the plan's piece and the block `gap` that
-    /// follows it, read-only already: the span a coalesced call asked
-    /// Windows for (`VICTORY_PROTECT_COALESCE`, reverted), armed for one
-    /// call.
+    /// The block after a merge's span that a test asks the selection to
+    /// consider — "a coalesced call over the piece and the `gap` after it"
+    /// (`VICTORY_PROTECT_COALESCE`), armed for one call. It is a candidate
+    /// like any other block: [`apply_runs`]' selection decides it with
+    /// [`passed_over`], so a gap the merge may not take (a page shown at
+    /// another address, one another asking holds) is refused here too.
     pub(super) fn arm_widened_call(gap: usize) {
         WIDENED.set(gap);
     }
 
-    /// [`arm_widened_call`]: the span to ask Windows for — the piece, and the
-    /// armed block when it is the one that follows it (and the arm is spent).
-    pub(super) fn widen_call(from: usize, to: usize) -> (usize, usize) {
+    /// [`arm_widened_call`]: whether the armed gap is the block at `end` (the
+    /// span's end before the candidate), the arm spent either way — and spent
+    /// when the regular selection has already passed it.
+    pub(super) fn candidate_gap(end: usize) -> bool {
         let gap = WIDENED.get();
-        if gap != 0 && gap == to {
-            WIDENED.set(0);
-            (from, to + 1)
-        } else {
-            (from, to)
+        if gap == 0 || gap > end {
+            return false;
         }
+        WIDENED.set(0);
+        gap == end
     }
 
     /// A title write at `at`, made inside the next claim-checked call whose
