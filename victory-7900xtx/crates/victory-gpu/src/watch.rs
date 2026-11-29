@@ -4105,6 +4105,12 @@ fn set_read_only(from: usize, to: usize) -> bool {
     // [`seams::take_calls`].)
     #[cfg(test)]
     seams::note_call(from, to);
+    // (Tests only: a call Windows would refuse, for a span a test asks about —
+    // [`seams::call_refused`].)
+    #[cfg(test)]
+    if seams::call_refused(from, to) {
+        return false;
+    }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -4410,6 +4416,10 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
             for block in from..to {
                 IN_FLIGHT.clear(block);
             }
+            // (Tests only: the moment after the answer, with the claim still
+            // held and `IN_FLIGHT` clear — [`seams::after_call`].)
+            #[cfg(test)]
+            seams::after_call(from, to);
             applied.push(taken);
         }
         let mut g = Guards::lock(shard);
@@ -6561,6 +6571,14 @@ mod seams {
         /// The closure run inside the next claim-checked call's window, after
         /// the armed write and before Windows is asked ([`in_window`]).
         static IN_WINDOW: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+        /// The closure run once the next call has answered and its
+        /// `IN_FLIGHT` bits are cleared, before the note ([`after_call`]): the
+        /// claim is held for the whole of it.
+        static AFTER_CALL: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+        /// The block whose protection call Windows is to refuse (0: none):
+        /// the span's call answers "no", as a page it may not change does, and
+        /// what the asking took is left for the give-back ([`call_refused`]).
+        static REFUSED: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The block after a merge's span that a test asks the selection to
@@ -6617,6 +6635,35 @@ mod seams {
         }
     }
 
+    /// A closure run once the next call has answered, its `IN_FLIGHT` bits
+    /// cleared and the claim still held — the interval a title's write has to
+    /// be taken in, and the one the note comes after. One-shot.
+    pub(super) fn arm_after_call(f: impl FnMut(usize, usize) + 'static) {
+        AFTER_CALL.with(|armed| *armed.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn after_call(from: usize, to: usize) {
+        let armed = AFTER_CALL.with(|armed| armed.borrow_mut().take());
+        if let Some(mut f) = armed {
+            f(from, to);
+        }
+    }
+
+    /// A protection call Windows refuses, for the next span holding `block`:
+    /// one-shot ([`call_refused`]).
+    pub(super) fn arm_refused_call(block: usize) {
+        REFUSED.set(block);
+    }
+
+    pub(super) fn call_refused(from: usize, to: usize) -> bool {
+        let block = REFUSED.get();
+        if block != 0 && (from..to).contains(&block) {
+            REFUSED.set(0);
+            return true;
+        }
+        false
+    }
+
     /// A protection call made, `[from, to)` in blocks: what [`take_calls`]
     /// answers with.
     pub(super) fn note_call(from: usize, to: usize) {
@@ -6661,6 +6708,8 @@ mod seams {
         GIVE_BACK.set(0);
         WATCHED.set(0);
         IN_WINDOW.with(|armed| *armed.borrow_mut() = None);
+        AFTER_CALL.with(|armed| *armed.borrow_mut() = None);
+        REFUSED.set(0);
         CALLS.with(|calls| calls.borrow_mut().clear());
     }
 
@@ -9028,6 +9077,429 @@ mod tests {
         for &block in &gaps {
             assert_eq!(dword(block).load(Relaxed), last, "block {block:#x}: a write lost");
         }
+    }
+
+    /// A span whose call did not land: what the asking gave back is writable,
+    /// and none of it may stay `PUBLISHED` — a page the journal has an answer
+    /// for, and that can be written now, is a page the next `writes()` answers
+    /// from the journal: nothing new, where a write of the title's has landed.
+    #[test]
+    fn a_span_whose_call_did_not_land_leaves_nothing_published() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let (piece, gap) = (view / BLOCK, view / BLOCK + 1);
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written yet");
+        // (The gap written once, and the asking after it: noted clean, and the
+        // journal told what an asking that noted it clean tells it —
+        // [`publish`], the step `writes()` takes after its own asking. From
+        // then on the journal is where an asking about it is answered, which is
+        // right while the block is read-only.)
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { ((gap * BLOCK + 16) as *mut u32).write(0x1111_1111) };
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        assert!(guarded(gap, |g| g.clean.contains(gap)), "noted clean");
+        publish(&[gap]);
+        assert!(PUBLISHED.any(gap, gap + 1), "and told the journal");
+        // (The piece written, and the span over both asked for: Windows
+        // refusing the call, nothing of it is made read-only by it, and what
+        // the asking took is given back.)
+        // SAFETY: the view's piece, opened by the handler when it is written.
+        unsafe { ((view + 16) as *mut u32).write(0x2222_2222) };
+        seams::arm_widened_call(gap);
+        seams::arm_refused_call(piece);
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        assert!(writable(gap * BLOCK), "the block the span passed over is given back");
+        assert!(
+            !PUBLISHED.any(gap, gap + 1),
+            "the block the span gave back is still published: the journal answers for a page that can be written"
+        );
+        // (And the asking after the write cannot answer from the journal:
+        // `published` is the fast path's question — a page that can be written
+        // with no fault tells the journal nothing, so its bits are what find
+        // the write.)
+        // SAFETY: the block, writable.
+        unsafe { ((gap * BLOCK + 32) as *mut u32).write(0x3333_3333) };
+        assert!(
+            !published(gap * BLOCK, (gap + 1) * BLOCK),
+            "writes() would answer for {gap:#x} from the journal, with the bytes from before the write"
+        );
+        assert_eq!(
+            guard(gap * BLOCK, (gap + 1) * BLOCK),
+            Some(vec![gap]),
+            "the asking after the write does not find it"
+        );
+    }
+
+    /// A title's write between the call's answer and the note — `IN_FLIGHT`
+    /// clear, the claim still held, the give-back still to come — is taken: the
+    /// block is read-only with the open recorded, and the record is what the
+    /// handler reads. (The interval is every block of a span's bookkeeping with
+    /// the coalescing on, and the whole rest of the plan with it off.)
+    #[test]
+    fn a_write_between_the_call_and_the_note_is_taken() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let gap = view / BLOCK + 1;
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written yet");
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { ((view + 16) as *mut u32).write(0x1111_1111) };
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        seams::arm_widened_call(gap);
+        seams::arm_interleaved_write(gap * BLOCK + 16);
+        // (Two writes after the answer and before the note: the first finds the
+        // block read-only again once the call has landed — it was given back by
+        // the open in the window, and the call made it read-only — and the
+        // second finds it as the first left it. No give-back is refused here:
+        // the state is the one the handler must take, and the one the note is
+        // about to repair.)
+        seams::arm_after_call(move |_, _| {
+            // SAFETY: the view, opened by the handler.
+            unsafe {
+                ((gap * BLOCK + 32) as *mut u32).write(0x2222_2222);
+                ((gap * BLOCK + 48) as *mut u32).write(0x3333_3333);
+            }
+        });
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        assert_eq!(
+            probe.declined(),
+            0,
+            "a write in the claim-held interval was declined: the block is recorded, and the claim is not a call in flight"
+        );
+        drop(probe);
+    }
+
+    /// A give-back Windows refuses for a block no title write opened in the
+    /// window (the runtime's own open took it): read-only again, nothing of the
+    /// guards', and no record — so the record must be made here, or the write
+    /// after it is declined with nothing to know it by.
+    #[test]
+    fn a_refused_give_back_records_the_block_it_left_read_only() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let _views = Views::take(section, &[(view, SIZE)]);
+        let gap = view / BLOCK + 1;
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written yet");
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { ((view + 16) as *mut u32).write(0x1111_1111) };
+        seams::arm_widened_call(gap);
+        seams::arm_in_window(move |_, _| {
+            // (The runtime's own open, not a fault's: nothing is recorded for
+            // it, and the block is writable again.)
+            assert_ne!(open(gap * BLOCK, (gap + 1) * BLOCK), 0, "the block, opened");
+            // (And the give-back of the call that follows refused.)
+            seams::arm_failed_give_back(gap);
+        });
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        // Read-only again, and nothing of the guards' says why.
+        assert_eq!(protection_of(gap * BLOCK), PAGE_READONLY, "read-only again");
+        let (protected, clean, recorded) = {
+            let g = Guards::lock(shard_of(gap));
+            (g.protected.contains(gap), g.clean.contains(gap), g.desynced.contains(&gap))
+        };
+        assert!(!protected && !clean, "not the guards'");
+        assert!(recorded, "a refused give-back must record the block it left read-only");
+        // The write after it: taken, by the record that must be there.
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler.
+        unsafe { ((gap * BLOCK + 32) as *mut u32).write(0x2222_2222) };
+        assert_eq!(probe.declined(), 0, "the write after the refused give-back was declined");
+        drop(probe);
+    }
+
+    /// A page shown twice, one view's give-back refused: the write must not go
+    /// on — nothing is resumed on a page that is not writable at every view of
+    /// it — and the view whose give-back failed keeps a record, so its own next
+    /// fault is taken.
+    #[test]
+    fn a_page_shown_twice_is_not_resumed_until_every_view_is_open() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let gap = view / BLOCK + 1;
+        let views = std::sync::Arc::new(std::sync::Mutex::new(Views::take(section, &[(view, SIZE)])));
+        assert_eq!(
+            guard(view, view + SIZE).map(|pages| pages.len()),
+            Some(SIZE / PAGE),
+            "a copy of the whole view"
+        );
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written yet");
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { ((view + 16) as *mut u32).write(0x1111_1111) };
+        seams::arm_widened_call(gap);
+        seams::arm_interleaved_write(gap * BLOCK + 16);
+        seams::arm_in_window(move |_, _| seams::arm_failed_give_back(gap));
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        // Read-only and recorded, as the one-view case leaves it.
+        let recorded = {
+            let g = Guards::lock(shard_of(gap));
+            g.desynced.contains(&gap)
+        };
+        assert!(recorded, "the open that raced the call was recorded");
+        // A view of the page mapped after the plan, read-only by the step for a
+        // page shown elsewhere.
+        // SAFETY: another view of the section, of its second block; the `Views`
+        // of this test unmaps it.
+        let two = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize };
+        assert_ne!(two, 0, "a second view");
+        forget_test_range(two, BLOCK);
+        crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
+        views.lock().unwrap_or_else(|e| e.into_inner()).views.push((two, BLOCK));
+        let other = two / BLOCK;
+        assert!(protect_alias(other), "the other view, read-only by our hand");
+        // (Its give-back refused: the page cannot be opened at every view.)
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        seams::arm_failed_give_back(other);
+        let at = gap * BLOCK + 32;
+        // SAFETY: the view, opened by the handler or by the probe.
+        unsafe { (at as *mut u32).write(0x2222_2222) };
+        let declined = probe.declined();
+        drop(probe);
+        assert!(declined != 0, "the write at {at:#x} went on to a page one view of which is not open");
+        let (recorded, writable) = {
+            let g = Guards::lock(shard_of(other));
+            (g.desynced.contains(&other), writable(other * BLOCK))
+        };
+        assert!(
+            recorded || writable,
+            "the view whose give-back failed is left with nothing to know its next fault by"
+        );
+    }
+
+    /// A span's give-back makes one view of a page writable: no other view of
+    /// that page may be clean or published while it can be written — a write
+    /// through one of those lands with no fault, and a copy keeps the bytes
+    /// from before it. (What keeps it so is the claim: a cover of a claimed
+    /// block is refused, so the other view is never noted clean.)
+    #[test]
+    fn a_give_back_leaves_no_view_clean_on_a_page_it_made_writable() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let gap = view / BLOCK + 1;
+        let views = std::sync::Arc::new(std::sync::Mutex::new(Views::take(section, &[(view, SIZE)])));
+        assert_eq!(
+            guard(view, view + SIZE).map(|pages| pages.len()),
+            Some(SIZE / PAGE),
+            "a copy of the whole view"
+        );
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written yet");
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { ((view + 16) as *mut u32).write(0x1111_1111) };
+        let other = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (views_in, other_in) = (views.clone(), other.clone());
+        seams::arm_widened_call(gap);
+        seams::arm_interleaved_write(gap * BLOCK + 16);
+        // (A view of the page the span passes over, mapped inside the window
+        // and taken read-only by the guards' step for a page shown elsewhere —
+        // never noted clean, because the block it shares is claimed.)
+        seams::arm_in_window(move |_from, _to| {
+            use std::sync::atomic::Ordering::Relaxed;
+            // SAFETY: another view of the section, of its second block; the
+            // `Views` of this test unmaps it.
+            let two = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize };
+            assert_ne!(two, 0, "a second view");
+            forget_test_range(two, BLOCK);
+            crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
+            views_in.lock().unwrap_or_else(|e| e.into_inner()).views.push((two, BLOCK));
+            let block = two / BLOCK;
+            assert!(protect_alias(block), "the other view, read-only by our hand");
+            other_in.store(block, Relaxed);
+        });
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        let other = other.load(std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(other, 0, "the view was mapped inside the window");
+        // The invariant, at every view of the page: a view that can be written
+        // is not clean, and not published.
+        for block in [gap, other] {
+            let (clean, published) = (guarded(block, |g| g.clean.contains(block)), PUBLISHED.any(block, block + 1));
+            assert!(
+                !(writable(block * BLOCK) && clean),
+                "block {block:#x} is writable and clean: a write through it would never be seen"
+            );
+            assert!(
+                !(writable(block * BLOCK) && published),
+                "block {block:#x} is writable and published: the journal would answer for it"
+            );
+        }
+        // A write through the other view is taken (read-only, and the guards').
+        let probe = DecliningProbe::arm(other * BLOCK, (other + 1) * BLOCK);
+        // SAFETY: the other view, opened by the handler.
+        unsafe { ((other * BLOCK + 16) as *mut u32).write(0x4444_4444) };
+        assert_eq!(probe.declined(), 0, "the write through the other view was declined");
+        drop(probe);
+    }
+
+    /// A block another asking has claimed is not called over, even when the
+    /// title's census now shows its page at a second address: a second call over
+    /// a block a call is in flight over is what the claim is for, so the claim
+    /// has to be asked before the alias class.
+    #[test]
+    fn a_claimed_block_is_not_called_over_when_its_page_is_shown_elsewhere() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        const SIZE: usize = 2 * BLOCK;
+        #[derive(Default)]
+        struct Seen {
+            claimed: bool,
+            second: Vec<(usize, usize)>,
+            asked: bool,
+        }
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(SIZE);
+        let gap = view / BLOCK + 1;
+        let views = std::sync::Arc::new(std::sync::Mutex::new(Views::take(section, &[(view, SIZE)])));
+        assert_eq!(
+            guard(view, view + SIZE).map(|pages| pages.len()),
+            Some(SIZE / PAGE),
+            "a copy of the whole view"
+        );
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()), "nothing written yet");
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { ((view + 16) as *mut u32).write(0x1111_1111) };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen::default()));
+        let (seen_in, views_in) = (seen.clone(), views.clone());
+        seams::arm_widened_call(gap);
+        seams::arm_in_window(move |_from, _to| {
+            // (The census gains a second view of the page the span passes over:
+            // `views_mapped` opens what the guards hold of it, and the claim is
+            // the asking's still.)
+            // SAFETY: another view of the section, of its second block; the
+            // `Views` of this test unmaps it.
+            let two = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize };
+            assert_ne!(two, 0, "a second view");
+            forget_test_range(two, BLOCK);
+            crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
+            views_in.lock().unwrap_or_else(|e| e.into_inner()).views.push((two, BLOCK));
+            let claimed = Guards::lock(shard_of(gap)).protecting.contains_key(&gap);
+            let _ = seams::take_calls();
+            // A second asking over the same view, inside the window.
+            let asked = guard(view, view + SIZE).is_some();
+            let second = seams::take_calls();
+            let mut seen = seen_in.lock().unwrap_or_else(|e| e.into_inner());
+            seen.claimed = claimed;
+            seen.second = second;
+            seen.asked = asked;
+        });
+        assert!(guard(view, view + SIZE).is_some(), "a view");
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(seen.asked, "the second asking inside the window ran");
+        assert!(seen.claimed, "the gap is the asking's while its call is in flight");
+        assert!(
+            !calls_over(&seen.second, gap, gap + 1),
+            "a second asking made a call over the claimed block {gap:#x}: {:#x?}",
+            seen.second
+        );
+    }
+
+    /// A block the guards recorded (`desynced`) that became a hole again: the
+    /// asking that finds it absent records nothing of it, so the block placed
+    /// there next is taken afresh — not opened on the record of a page that is
+    /// gone.
+    #[test]
+    fn a_block_that_became_a_hole_is_no_longer_recorded() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
+            MapViewOfFile3, UnmapViewOfFile2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        /// The two placeholders of this test, its views unmapped and the
+        /// placeholders freed however it ends.
+        struct Placeholders {
+            p: usize,
+            views: Vec<usize>,
+        }
+        impl Placeholders {
+            /// A one-block section view in the placeholder block at `at`; the
+            /// handle goes at once, the view holds it.
+            fn map(&mut self, at: usize) -> usize {
+                // SAFETY: our placeholder block, a fresh section for it.
+                let view = unsafe {
+                    let section =
+                        CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+                    assert!(!section.is_null());
+                    let view = MapViewOfFile3(
+                        section,
+                        GetCurrentProcess(),
+                        at as *const _,
+                        0,
+                        BLOCK,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    CloseHandle(section);
+                    assert_ne!(view.Value as usize, 0, "a view at {at:#x}");
+                    assert_eq!(view.Value as usize, at);
+                    view.Value as usize
+                };
+                forget_test_range(view, BLOCK);
+                self.views.push(view);
+                view
+            }
+        }
+        impl Drop for Placeholders {
+            fn drop(&mut self) {
+                for &view in &self.views {
+                    // SAFETY: our views, into their placeholders.
+                    unsafe {
+                        UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }, 0)
+                    };
+                }
+                for block in 0..2 {
+                    // SAFETY: our placeholder blocks.
+                    unsafe { VirtualFree((self.p + block * BLOCK) as *mut _, 0, MEM_RELEASE) };
+                }
+            }
+        }
+        let _seams = seams::armed();
+        let mut placeholders = Placeholders { p: placeholder(2), views: Vec::new() };
+        let p = placeholders.p;
+        let block = p / BLOCK;
+        let one = placeholders.map(p);
+        // (A view in the second block too: the range stays one a view's asking
+        // is made over once the first is a hole again.)
+        let _two = placeholders.map(p + BLOCK);
+        assert!(guard(p, p + 2 * BLOCK).is_some(), "a view");
+        assert_eq!(guard(p, p + 2 * BLOCK), Some(Vec::new()), "nothing written yet");
+        // The block worth a record: a title's write opens it, a call over it
+        // lands, and its give-back is refused.
+        // SAFETY: the view, opened by the guard's handler.
+        unsafe { ((p + 16) as *mut u32).write(0x1111_1111) };
+        seams::arm_interleaved_write(p + 16);
+        seams::arm_in_window(move |_, _| seams::arm_failed_give_back(block));
+        assert!(guard(p, p + BLOCK).is_some(), "a view");
+        assert!(guarded(block, |g| g.desynced.contains(&block)), "the open that raced the call was recorded");
+        // The view goes, back to its placeholder — the guards not told, as a
+        // change that is not theirs leaves it.
+        // SAFETY: our view.
+        unsafe {
+            assert_ne!(
+                UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: one as *mut _ }, MEM_PRESERVE_PLACEHOLDER),
+                0,
+                "the view, back to its placeholder"
+            )
+        };
+        placeholders.views.retain(|&view| view != one);
+        assert!(guard(p, p + 2 * BLOCK).is_some(), "the range is still a view's");
+        assert!(
+            !guarded(block, |g| g.desynced.contains(&block)),
+            "a hole keeps the record of the page that was there"
+        );
+        // (And the block placed there next is taken afresh.)
+        let _again = placeholders.map(p);
+        assert!(guard(p, p + BLOCK).is_some(), "a view");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "no record from the hole");
     }
 
     /// A read-only page that is no view's — and `g.opened` for it, as a write
