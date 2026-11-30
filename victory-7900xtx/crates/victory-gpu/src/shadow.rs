@@ -5398,6 +5398,28 @@ mod sparse_walk_tests {
     /// A title address low enough for the journal's summaries: 16 MiB.
     const TITLE: usize = 0x0100_0000;
 
+    /// [`copy_at`] of `blocks` blocks: a copy whose span is `blocks` 64 KiB
+    /// blocks of "title memory" at `start`, and the room its CPU side is in.
+    fn copy_span(start: usize, blocks: usize) -> (Arc<Shadow>, Vec<u8>) {
+        let mut room = vec![0u8; blocks * PAGE + PAGE];
+        let at = (room.as_mut_ptr() as usize).next_multiple_of(PAGE);
+        let copy = Shadow::unbacked(start as u64, at as *mut u8, (blocks * PAGE) as u64, false);
+        (copy, room)
+    }
+
+    /// The journal's summary unit between a 64 MiB region and a 64 KiB block, in
+    /// blocks: a 4 MiB piece is 64 of them (`watch.rs`'s `PIECE`).
+    const PIECE_BLOCKS: usize = (4 * 1024 * 1024) / PAGE;
+
+    /// The copy of [`a_refresh_through_the_journal_does_not_look_at_a_clean_pieces_entries`]:
+    /// four pieces, 256 blocks.
+    const PIECES_SPAN: usize = 4 * PIECE_BLOCKS;
+
+    /// A title address of four whole pieces — 4 MiB aligned, so the copy's
+    /// blocks fall in four of the journal's pieces — and low enough for the
+    /// summaries: 64 MiB, in the second 64 MiB region.
+    const TITLE_PIECES: usize = 0x0400_0000;
+
     /// [`Shadow::walk_stale`] of the copy's blocks `[from, to]`, the journal
     /// naming `written` as (block, the asking that last found it written),
     /// `sparse` choosing between the journal's blocks and every block of the
@@ -5635,6 +5657,74 @@ mod sparse_walk_tests {
             second.1, 15,
             "the three the journal names and the copy took after they were written (3, 17, 18) are \
              not visited: the fourteen never taken and block 40, fifteen blocks, not the walk's eighteen"
+        );
+    }
+
+    /// A copy of four 4 MiB pieces — 256 blocks — whose first refresh finds
+    /// blocks 0..=191 (the first three pieces) written, at the asking that also
+    /// takes the whole copy, and whose second finds blocks 192 and 255 (the
+    /// fourth piece) written: the refresh copies those two, and the collector
+    /// does not look at one entry of the three clean pieces — their stamps say
+    /// they have had nothing since the take, and the span's 192 old notes are
+    /// never materialized (T021 §3.1, §7.6).
+    ///
+    /// The visits are the same with a filter or a descent, so the count is the
+    /// only thing that tells the two apart: [`crate::watch::counting_entries`]
+    /// counts the journal's `written` entries the collector examines — every
+    /// entry of the span for a filter, the two the fourth piece names for a
+    /// descent. The stamps of blocks, pieces and regions are not entries: a
+    /// descent may read the 64 blocks of the one dirty piece.
+    #[test]
+    fn a_refresh_through_the_journal_does_not_look_at_a_clean_pieces_entries() {
+        assert!(sparse_walk(), "the refresh walks sparsely unless VICTORY_SPARSE_WALK=0");
+        assert!(
+            !std::env::var_os("VICTORY_GENERATION_WALK").is_some_and(|v| v == "0"),
+            "this test measures the walk VICTORY_GENERATION_WALK=0 turns off"
+        );
+        let (thin, _thin_room) = copy_span(TITLE_PIECES, PIECES_SPAN);
+        let (full, _full_room) = copy_span(TITLE_PIECES + PIECES_SPAN * PAGE, PIECES_SPAN);
+        let (at, base) = (thin.start as usize, thin.start as usize / PAGE);
+        let pages = |blocks: &[usize]| -> Vec<(usize, u16)> { blocks.iter().map(|&block| (base + block, u16::MAX)).collect() };
+        let span = (base, base + PIECES_SPAN);
+
+        // The first refresh: three pieces' notes, and all 256 blocks taken at
+        // that asking (nothing had been).
+        let (first, first_runs) = {
+            let old: Vec<usize> = (0..3 * PIECE_BLOCKS).collect();
+            let _armed = crate::watch::armed_asks(vec![(span.0, span.1, pages(old.as_slice()))]);
+            let mut later = Later::default();
+            let first = thin.update_gap(at, at + PIECES_SPAN * PAGE, Some(&mut later));
+            (first, std::mem::take(&mut later.runs))
+        };
+        // The second: two notes, both in the fourth piece, and the collector's
+        // looks at the journal's entries counted.
+        let (second, second_runs, examined) = {
+            let _armed = crate::watch::armed_asks(vec![(span.0, span.1, pages(&[3 * PIECE_BLOCKS, PIECES_SPAN - 1]))]);
+            let counted = crate::watch::counting_entries();
+            let mut later = Later::default();
+            let second = thin.update_gap(at, at + PIECES_SPAN * PAGE, Some(&mut later));
+            (second, std::mem::take(&mut later.runs), counted.examined())
+        };
+
+        // The oracle: a copy in the same state — all 256 taken at asking 2 —
+        // walked over every block with the fourth piece's two notes.
+        let _take = walk_written(&full, 0, PIECES_SPAN - 1, 2, &[], true);
+        let (oracle_runs, oracle) =
+            walk_written(&full, 0, PIECES_SPAN - 1, 3, &[(3 * PIECE_BLOCKS, u64::MAX), (PIECES_SPAN - 1, u64::MAX)], false);
+
+        assert_eq!((first.1, first.2), (PIECES_SPAN as u64, PIECES_SPAN as u64), "the first refresh takes what it visits");
+        assert_eq!(first.0, PIECES_SPAN * PAGE);
+        assert_eq!(shifted(&first_runs, at), vec![(0, PIECES_SPAN * PAGE, false)]);
+        let runs = shifted(&second_runs, at);
+        assert_eq!((second.1, second.2), (2, 2), "the two the fourth piece's notes name, and no other");
+        assert_eq!(runs, oracle_runs, "the refresh copies the walk's runs");
+        assert_eq!(second.2, oracle.copied, "and the same blocks");
+        assert_eq!(second.0, oracle.bytes, "and the same bytes");
+        assert_eq!(runs.len(), 2, "one run a block, apart");
+        assert!(
+            examined <= 2,
+            "the collector looked at {examined} entries of the journal's `written` for the span: the \
+             two the fourth piece's notes name, not the 192 the three clean pieces hold"
         );
     }
 }

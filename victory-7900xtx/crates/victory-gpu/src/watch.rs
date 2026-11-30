@@ -216,6 +216,12 @@ impl Journal {
         };
         let mut out = Vec::new();
         for (&page, &write) in self.written.range(first..last) {
+            // (Tests only: an entry of `written` this collector examines — a
+            // filter counts each it walks, a descent each it materializes —
+            // [`CountingEntries`]. The stamps of blocks, pieces and regions are
+            // not entries.)
+            #[cfg(test)]
+            examined();
             if self.block_last.get(page).is_none_or(|&at| at == 0) {
                 return raw(self);
             }
@@ -225,6 +231,51 @@ impl Journal {
         }
         out
     }
+}
+
+// Test only: how many of the journal's `written` entries a collector examines
+// on a thread ([`counting_entries`]).
+#[cfg(test)]
+thread_local! {
+    static EXAMINED_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test only: the journal's `written` entries a collector examines on this
+/// thread, counted from here until the guard is dropped, so that a test can say
+/// what a span's clean pieces cost it: a collector that filters the span walks
+/// every entry of it, one that descends the summaries materializes the notes of
+/// the pieces that had a write only
+/// (`docs/knowledge-base/t021-dirty-index-decision.md` 3.1, 7.6).
+#[cfg(test)]
+pub(crate) struct CountingEntries(());
+
+#[cfg(test)]
+impl CountingEntries {
+    /// The entries examined since this was armed.
+    pub(crate) fn examined(&self) -> u64 {
+        EXAMINED_IN_TEST.with(|n| n.get())
+    }
+}
+
+#[cfg(test)]
+impl Drop for CountingEntries {
+    fn drop(&mut self) {
+        EXAMINED_IN_TEST.with(|n| n.set(0));
+    }
+}
+
+/// Test only: [`CountingEntries`] armed, its count reset.
+#[cfg(test)]
+pub(crate) fn counting_entries() -> CountingEntries {
+    EXAMINED_IN_TEST.with(|n| n.set(0));
+    CountingEntries(())
+}
+
+/// (Tests only) One `written` entry of a span a collector looks at: a filter
+/// counts each it walks, a descent each it materializes ([`CountingEntries`]).
+#[cfg(test)]
+fn examined() {
+    EXAMINED_IN_TEST.with(|n| n.set(n.get() + 1));
 }
 
 /// Grows a summary to hold `at` and raises it to `now`: in steps of
