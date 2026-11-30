@@ -8148,3 +8148,174 @@ mod dirty_at_tests {
         assert!(!dirty_known(9, 4, 0x1000, 0x2000));
     }
 }
+
+/// §7.6's replay: what a collected refresh costs against the list it replaces,
+/// on the heap run89's census found — no game data, no trace and no kernel
+/// asking: the journal is the test's own and the copy's notes are the census's
+/// shape (`docs/knowledge-base/t021-dirty-index-decision.md` 1, 6.1, 7.6).
+///
+/// Ignored, so the ordinary suite keeps to the fixtures: `-- --ignored --exact`
+/// runs it. The fallback sweep it prints is T005's caveat made a number (§9):
+/// the collector's cost is the whole of the 9.035 ms a frame only while nothing
+/// falls back.
+#[cfg(test)]
+mod replay_tests {
+    use super::{PAGE, Shadow};
+    use std::time::{Duration, Instant};
+
+    /// The heap run89's census found: 174.0 MiB, 2,784 × 64 KiB
+    /// (`docs/knowledge-base/t005-allocation-census.md` 6).
+    const HEAP_BLOCKS: usize = 2_784;
+    /// The blocks one refresh found written, run89's 984.74 (t021 §6.1): the
+    /// list today's walk is handed.
+    const NOTED: usize = 985;
+    /// The blocks a collected refresh hands the walk: run89 copied 167.05 blocks
+    /// in 7.02 runs, one to a piece (§6.1).
+    const DIRTY: usize = 7;
+    /// A piece's blocks: 4 MiB of 64 KiB.
+    const PIECE_BLOCKS: usize = (4 * 1024 * 1024) / PAGE;
+    /// Refreshes a frame runs over the heap: 23.80 (§1).
+    const PER_FRAME: f64 = 23.8;
+    /// The asking the copy took every block at, and the one the seven were
+    /// written at — after the take, as a refresh's writes are.
+    const TAKEN_AT: u64 = 10;
+    const WRITTEN_AT: u64 = 11;
+    /// §7.6's gate for the snapshot and the collection together: 0.3 ms a frame
+    /// at 23.80 refreshes, 12,605 ns a refresh.
+    const GATE_NS: u64 = 12_605;
+    /// Batches a median is taken of, and the refreshes in one.
+    const BATCHES: usize = 9;
+    const REFRESHES: usize = 200;
+
+    #[test]
+    #[ignore = "a replay benchmark: run it with --ignored --exact (t021 §7.6)"]
+    fn a_replay_of_the_heaps_refreshes_measures_the_collector_against_the_list_it_replaces() {
+        // The summaries and the switch, armed for this thread: `Journal::note`
+        // raises the summaries of the journal below, and the collector answers
+        // only with both (`crate::watch::armed_asks_in`, cleared on drop).
+        let _armed = crate::watch::armed_asks_in(Vec::new(), true, true);
+
+        // The heap's copy: 2,784 blocks of title memory at an address the
+        // journal's summaries reach. Its CPU side is one page of this test's —
+        // nothing here copies a byte, and `Shadow::taken` reads the copy's notes
+        // and not the memory — so the 174 MiB is address space, never touched.
+        let base = crate::watch::unused_span(HEAP_BLOCKS);
+        let room = vec![0u8; PAGE];
+        let copy = Shadow::unbacked((base * PAGE) as u64, room.as_ptr() as *mut u8, (HEAP_BLOCKS * PAGE) as u64, false);
+        {
+            // Every block taken at one asking, no range note over them, none
+            // untaken: the shape of a heap every refresh has swept (§1).
+            let mut notes = copy.copied.lock().unwrap_or_else(|e| e.into_inner());
+            notes.pages.fill(TAKEN_AT);
+            notes.untaken = 0;
+        }
+
+        // The seven blocks written since: one in each of seven pieces, as a
+        // collected refresh's dirty blocks fall.
+        let dirty: Vec<usize> = (0..DIRTY).map(|piece| piece * PIECE_BLOCKS + PIECE_BLOCKS / 2).collect();
+        // The rest of the journal's list: `NOTED` blocks in all, spread over the
+        // heap as its writes are.
+        let mut noted: Vec<usize> = Vec::with_capacity(NOTED - DIRTY);
+        let mut step = 0usize;
+        while noted.len() < NOTED - DIRTY {
+            let block = (step * 7) % HEAP_BLOCKS;
+            if !dirty.contains(&block) {
+                noted.push(block);
+            }
+            step += 1;
+        }
+        noted.sort_unstable();
+        let mut written: Vec<(usize, u64)> = noted.iter().map(|&block| (base + block, TAKEN_AT)).collect();
+        written.extend(dirty.iter().map(|&block| (base + block, WRITTEN_AT)));
+        written.sort_unstable();
+        // (Built once, before the clock: a refresh pays for the collection, not
+        // for the journal.)
+        let journal = crate::watch::Replay::new(&written);
+
+        let (from, to) = (base * PAGE, (base + HEAP_BLOCKS) * PAGE);
+        let span = (base, base + HEAP_BLOCKS);
+        // (Before the clock: the collector hands the walk the seven, and the list
+        // it replaces is the journal's 985 — the walk's 984.74 visits a refresh.)
+        let taken = copy.taken(from, to);
+        let collected = journal.collect(span.0, span.1, Some(&taken));
+        assert_eq!(collected.len(), DIRTY, "the collector hands over the dirty blocks alone");
+        assert_eq!(
+            collected.iter().map(|&(page, _)| page).collect::<Vec<_>>(),
+            dirty.iter().map(|&block| base + block).collect::<Vec<_>>(),
+            "and they are the blocks written since the take"
+        );
+        assert_eq!(journal.raw(span.0, span.1).len(), NOTED, "the list today's walk is handed");
+        assert_eq!(journal.collect(span.0, span.1, None).len(), NOTED, "and the collector's own fallback");
+        {
+            let notes = copy.copied.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(notes.pages.iter().all(|&stamp| stamp == TAKEN_AT), "every block of the copy is the take's");
+            assert_eq!(notes.untaken, 0, "and none untaken");
+        }
+
+        // One batch: `REFRESHES` refreshes, `fallback` of them as a run with the
+        // collector off does it — no snapshot, the journal's whole list.
+        let batch = |fallback: f64| -> Duration {
+            let raws = (REFRESHES as f64 * fallback).round() as usize;
+            let started = Instant::now();
+            let mut sink = 0usize;
+            for i in 0..REFRESHES {
+                let list = if i < raws {
+                    journal.raw(span.0, span.1)
+                } else {
+                    let taken = copy.taken(from, to);
+                    journal.collect(span.0, span.1, Some(&taken))
+                };
+                sink += std::hint::black_box(&list).len();
+            }
+            let took = started.elapsed();
+            std::hint::black_box(sink);
+            took
+        };
+        // The median batch, ns a refresh: one clock reading can be a scheduler's
+        // and not the work's.
+        let per_refresh = |fallback: f64| -> u64 {
+            let mut ns: Vec<u64> = (0..BATCHES)
+                .map(|_| (batch(fallback).as_nanos() / REFRESHES as u128) as u64)
+                .collect();
+            ns.sort_unstable();
+            ns[ns.len() / 2]
+        };
+        // (Two batches not reported: the first 22 KiB snapshot allocation, and
+        // the journal's nodes into cache.)
+        let _ = batch(1.0);
+        let _ = batch(0.0);
+
+        let baseline = per_refresh(1.0);
+        let candidate = per_refresh(0.0);
+        println!(
+            "T006 replay: heap_blocks={HEAP_BLOCKS} noted={NOTED} dirty={DIRTY} refreshes_per_frame={PER_FRAME} batches={BATCHES} refreshes_per_batch={REFRESHES}"
+        );
+        println!(
+            "T006 replay: baseline_ns_per_refresh={baseline} candidate_ns_per_refresh={candidate} candidate_us_per_frame={:.3} speedup={:.2}",
+            candidate as f64 * PER_FRAME / 1e3,
+            baseline as f64 / candidate.max(1) as f64
+        );
+        for fallback in [0.0, 0.10, 0.25, 0.33, 0.50, 1.00] {
+            let ns = per_refresh(fallback);
+            println!(
+                "T006 replay: fallback={fallback:.2} ns_per_refresh={ns} us_per_frame={:.3}",
+                ns as f64 * PER_FRAME / 1e3
+            );
+        }
+        // §7.6's gate: with nothing falling back, the snapshot and the collection
+        // are within 0.3 ms of a 23.80-refresh frame, and cheaper than the list
+        // they replace.
+        assert!(
+            candidate <= GATE_NS,
+            "the collector's snapshot and collection cost {candidate} ns a refresh, {:.3} ms a frame at {PER_FRAME} refreshes: over the {GATE_NS} ns a refresh (0.3 ms) gate",
+            candidate as f64 * PER_FRAME / 1e6
+        );
+        assert!(
+            candidate < baseline,
+            "the collector costs {candidate} ns a refresh, the list it replaces {baseline}: not cheaper"
+        );
+        println!(
+            "T006 replay: gate=pass candidate_ns_per_refresh={candidate} limit_ns_per_refresh={GATE_NS} baseline_ns_per_refresh={baseline}"
+        );
+    }
+}

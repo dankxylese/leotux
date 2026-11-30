@@ -367,25 +367,57 @@ pub(crate) fn no_notes(first: usize, last: usize) -> bool {
 /// The notes are made by [`Journal::note`] with the summaries armed
 /// ([`armed_asks_in`]), so the summaries are the ones a run's notes raise: a
 /// journal whose summaries were not raised answers with the whole list rather
-/// than the collector's, which the assertion below refuses — a test that forgot
-/// to arm them would otherwise compare the journal's list with itself.
+/// than the collector's, which [`Replay::new`] refuses — a test that forgot to
+/// arm them would otherwise compare the journal's list with itself.
 #[cfg(test)]
 pub(crate) fn collected(written: &[(usize, u64)], first: usize, last: usize, taken: Option<&Taken>) -> Vec<(usize, u64)> {
-    assert!(summarised(), "a collected journal is summarized: arm the summaries before its notes");
-    let mut j = Journal {
-        written: BTreeMap::new(),
-        parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-        ahead: Vec::new(),
-        ahead_asked: 0,
-        kept: false,
-        region_last: Vec::new(),
-        piece_last: Vec::new(),
-        block_last: Vec::new(),
-    };
-    for &(page, now) in written {
-        j.note(page, WHOLE, now);
+    Replay::new(written).collect(first, last, taken)
+}
+
+/// Test only: a journal of the notes a replay asks the collector over, built
+/// once and asked many times — so that a timed refresh pays for the collection
+/// and not for the journal, which a run builds as its writes come
+/// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.6: what a collected
+/// refresh costs a frame, against the list it replaces).
+#[cfg(test)]
+pub(crate) struct Replay(Journal);
+
+#[cfg(test)]
+impl Replay {
+    /// The journal of `written` (`(page, the asking that last found it
+    /// written)`, in page order), its summaries raised by [`Journal::note`] as a
+    /// run's notes raise them.
+    pub(crate) fn new(written: &[(usize, u64)]) -> Replay {
+        assert!(summarised(), "a collected journal is summarized: arm the summaries before its notes");
+        let mut j = Journal {
+            written: BTreeMap::new(),
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+            region_last: Vec::new(),
+            piece_last: Vec::new(),
+            block_last: Vec::new(),
+        };
+        for &(page, now) in written {
+            j.note(page, WHOLE, now);
+        }
+        Replay(j)
     }
-    j.written_since(first, last, taken)
+
+    /// Today's list for `[first, last)`: every note of the span materialized
+    /// from `written`, as the walk is handed it — `written_since`'s own `raw`,
+    /// without the test-only count of its entries ([`CountingEntries`]).
+    pub(crate) fn raw(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.0.written.range(first..last).map(|(&page, &write)| (page, write)).collect()
+    }
+
+    /// [`Journal::written_since`] over this journal: the collector's list for a
+    /// copy whose notes are `taken`, and the whole list when they are not (a run
+    /// with the collector off).
+    pub(crate) fn collect(&self, first: usize, last: usize, taken: Option<&Taken>) -> Vec<(usize, u64)> {
+        self.0.written_since(first, last, taken)
+    }
 }
 
 /// Grows a summary to hold `at` and raises it to `now`: in steps of
