@@ -5402,6 +5402,12 @@ fn never_taken(pages: &[u64], base: usize, first: usize, last: usize) -> Vec<usi
     out
 }
 
+/// The fixtures of the sparse walk and the collector. Their arms — the
+/// summaries, the collector's switch, the recorded `again_at` — are the
+/// thread's, while the journal they note into is the whole process's: they run
+/// one thread at a time (`--test-threads=1`, as the gate runs them). A second
+/// thread's notes in the journal would answer a fixture's refresh for it, and
+/// its arms would answer another's.
 #[cfg(test)]
 mod sparse_walk_tests {
     use super::{Later, PAGE, Ranged, Shadow, Walked, recorded_again, sparse_walk};
@@ -6166,6 +6172,52 @@ mod sparse_walk_tests {
         assert_eq!(runs, oracle_runs, "the refresh copies the walk's runs");
         assert_eq!(counts.0, oracle_walked.bytes);
         assert_eq!(counts.2, oracle_walked.copied);
+    }
+
+    /// §7.5: a span that reaches past the summaries' limit is answered with the
+    /// journal's whole list — never an empty or a filtered one. (The walk is not
+    /// run over it: the span is 64 GiB of pages, and what a walk does with a
+    /// list is the other fixtures' subject — the list is the whole of this
+    /// guard.)
+    #[test]
+    fn a_span_past_the_summary_limit_is_answered_with_the_journals_list() {
+        let _armed = crate::watch::armed_asks_in(Vec::new(), true, true);
+        let base = crate::watch::unused_span(8);
+        let limit = crate::watch::blocks_limit();
+        let replay = crate::watch::Replay::new(&[(base + 1, 10), (base + 2, 20)]);
+        // (Every block of the span taken at the first asking: a collector that
+        // filtered these would keep the one written after the take and drop the
+        // other, and one that gave up would answer with nothing.)
+        let taken = crate::watch::Taken::new(base, vec![10; 8], 0);
+        let list = replay.collect(base, limit + 1, Some(&taken));
+        assert_eq!(list, vec![(base + 1, 10), (base + 2, 20)], "the journal's whole list");
+        assert_eq!(list, replay.raw(base, limit + 1), "the list today's walk is handed");
+    }
+
+    /// §7.5: a `block_last` that does not reach the span is answered with the
+    /// journal's whole list, never a shorter one — and the walk given that list
+    /// still copies the block written since the take.
+    #[test]
+    fn a_block_summary_that_does_not_reach_the_span_is_answered_with_the_journals_list() {
+        let _armed = crate::watch::armed_asks_in(Vec::new(), true, true);
+        let base = crate::watch::unused_span(8);
+        let mut replay = crate::watch::Replay::new(&[(base + 1, 10), (base + 2, 20)]);
+        // (The block summaries cut before the span's end: the pages the notes are
+        // of kept none of their askings.)
+        replay.shorten_block_last(base + 1);
+        let (copy, _room) = copy_span(base * PAGE, 4);
+        notes_of(&copy, &[(0, 10), (1, 10), (2, 10), (3, 10)], None);
+        let from = copy.start as usize;
+        let taken = copy.taken(from, from + 4 * PAGE);
+        let list = replay.collect(base, base + 4, Some(&taken));
+        assert_eq!(list, vec![(base + 1, 10), (base + 2, 20)], "the journal's whole list");
+        assert_eq!(list, replay.raw(base, base + 4), "the list today's walk is handed");
+        // (And the walk it is handed to: block 2 was written after the take and
+        // is copied, block 1's write is the take's own and is not.)
+        let written: Vec<(usize, u64)> = list.iter().map(|&(page, at)| (page - base, at)).collect();
+        let (runs, walked) = walk_written(&copy, 0, 3, 20, &written, true);
+        assert_eq!(runs, vec![(2 * PAGE, 3 * PAGE, true)], "the stale block, whole");
+        assert_eq!((walked.blocks, walked.named, walked.copied), (2, 2, 1), "two named, one copied");
     }
 }
 

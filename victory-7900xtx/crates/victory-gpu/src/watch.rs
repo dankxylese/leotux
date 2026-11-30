@@ -365,6 +365,14 @@ pub(crate) fn no_notes(first: usize, last: usize) -> bool {
     journal().written.range(first..last).next().is_none()
 }
 
+/// Test only: the page the summaries stop at ([`BLOCKS_MAX`]) — a span that
+/// reaches past it is answered with the journal's whole list
+/// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.5).
+#[cfg(test)]
+pub(crate) fn blocks_limit() -> usize {
+    BLOCKS_MAX
+}
+
 /// Test only: the pages [`Journal::written_since`] hands a walk over
 /// `[first, last)` for a copy whose notes are `taken`, on a journal of the notes
 /// `written` (`(page, the asking that last found it written)`, in page order) —
@@ -424,6 +432,13 @@ impl Replay {
     /// with the collector off).
     pub(crate) fn collect(&self, first: usize, last: usize, taken: Option<&Taken>) -> Vec<(usize, u64)> {
         self.0.written_since(first, last, taken)
+    }
+
+    /// Test only: the journal's block summaries cut to `len` entries — a journal
+    /// whose summaries do not reach the span it is asked about, which must be
+    /// answered with the whole list and never a shorter one (t021 7.5).
+    pub(crate) fn shorten_block_last(&mut self, len: usize) {
+        self.0.block_last.truncate(len);
     }
 }
 
@@ -819,11 +834,13 @@ pub(crate) fn armed_asks_in(answers: Vec<(usize, usize, Vec<(usize, u16)>)>, sum
     if summaries {
         let j = journal();
         for &(first, last, _) in &answers {
-            for (&page, _) in j.written.range(first..last) {
+            for (&page, &write) in j.written.range(first..last) {
+                let raised = j.block_last.get(page).copied().unwrap_or(0);
                 assert!(
-                    j.block_last.get(page).is_some_and(|&at| at > 0),
-                    "the note at page {page} of the span was made with the summaries off: a fixture \
-                     that collects arms them before its notes"
+                    raised >= write,
+                    "the note at page {page} of the span was made with the summaries off, or after \
+                     they stopped: its block's summary says {raised} and the note {write} — a \
+                     fixture that collects arms them before its notes"
                 );
             }
         }
