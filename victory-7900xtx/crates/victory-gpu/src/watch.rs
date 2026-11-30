@@ -79,6 +79,11 @@ const REGION: usize = 64 << 20;
 /// it say which 64 blocks are worth looking at, and usually none are.
 const PIECE: usize = 4 << 20;
 
+/// A piece's pages: 64 of the journal's 64 KiB blocks. The unit a snapshot
+/// keeps its least take in ([`Taken::pieces`]) and a descent weighs a piece
+/// by.
+const PIECE_PAGES: usize = PIECE / PAGE;
+
 /// The regions, pieces and 64 KiB blocks whose last write the journal
 /// summarises: 8 MB of each (64 TiB, 4 TiB and 64 GiB of address space),
 /// grown in steps as writes come (R6: 8 bytes each, far under the windows
@@ -240,11 +245,13 @@ impl Journal {
             return raw(self);
         }
         let mut out = Vec::new();
-        for piece in first / (PIECE / PAGE)..last.div_ceil(PIECE / PAGE) {
-            let (lo, hi) = ((piece * (PIECE / PAGE)).max(first), ((piece + 1) * (PIECE / PAGE)).min(last));
-            // The piece's oldest take: a write at or before it is one no block
-            // of the piece can lack, so the piece is clean.
-            let since = (lo..hi).map(|page| taken.cutoff(page)).min().unwrap_or(u64::MAX);
+        for piece in first / PIECE_PAGES..last.div_ceil(PIECE_PAGES) {
+            let (lo, hi) = ((piece * PIECE_PAGES).max(first), ((piece + 1) * PIECE_PAGES).min(last));
+            // The piece's least take, from the snapshot's minima: no page of the
+            // piece was taken after it, so a write at or before it is one no
+            // block of the piece can lack, and the piece is clean. (A piece the
+            // snapshot does not hold whole is 0 here: descended, not skipped.)
+            let since = taken.piece_cutoff(piece);
             // (A region or a piece the arrays do not reach is not skipped: the
             // blocks below say.)
             let region_at = self.region_last.get(piece / (REGION / PIECE)).copied().unwrap_or(u64::MAX);
@@ -1723,12 +1730,38 @@ pub(crate) struct Taken {
     pages: Vec<u64>,
     /// The asking a range holding the span was taken whole (0: none).
     ranged: u64,
+    /// The piece [`Taken::pieces`] starts at.
+    first_piece: usize,
+    /// The least asking after which the copy had taken any block of each piece
+    /// the snapshot holds whole, `max` the range note — 0 for a piece it does
+    /// not, which skips nothing.
+    pieces: Vec<u64>,
 }
 
 impl Taken {
-    /// The notes of the span from `base` on, and its range note.
+    /// The notes of the span from `base` on, and its range note: the piece
+    /// minima are built here, from the snapshot, after the copy's notes have
+    /// been released and before the journal is asked — so a descent reads one
+    /// value a piece instead of scanning its pages
+    /// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.6).
     pub(crate) fn new(base: usize, pages: Vec<u64>, ranged: u64) -> Taken {
-        Taken { base, pages, ranged }
+        // `min` of `max(note, range)` over a piece is `max` of the least note,
+        // the range: `max` is monotone. A piece the snapshot holds only in part
+        // is 0 — a minimum over fewer pages than the piece can only be greater,
+        // and a piece weighed against one that skips it would skip a write.
+        let first_piece = base / PIECE_PAGES;
+        let mut pieces = Vec::with_capacity(pages.len() / PIECE_PAGES + 1);
+        let mut at = 0;
+        while at < pages.len() {
+            let page = base + at;
+            // (The pages to the piece's end, and those the snapshot holds.)
+            let held = ((page / PIECE_PAGES + 1) * PIECE_PAGES - page).min(pages.len() - at);
+            let whole = page % PIECE_PAGES == 0 && held == PIECE_PAGES;
+            let least = pages[at..at + held].iter().copied().min().unwrap_or(0);
+            pieces.push(if whole { least.max(ranged) } else { 0 });
+            at += held;
+        }
+        Taken { base, pages, ranged, first_piece, pieces }
     }
 
     /// The asking after which the copy last took `page`: its own note, or a
@@ -1739,6 +1772,14 @@ impl Taken {
     fn cutoff(&self, page: usize) -> u64 {
         let at = page.checked_sub(self.base).and_then(|i| self.pages.get(i)).copied().unwrap_or(0);
         at.max(self.ranged)
+    }
+
+    /// [`Taken::cutoff`] of the piece's least taken page: no page of the piece
+    /// the snapshot holds whole was taken after it, so a piece whose last write
+    /// is not after it has nothing to collect. (`0` — a piece the snapshot does
+    /// not hold whole — is not after any write, and skips nothing.)
+    fn piece_cutoff(&self, piece: usize) -> u64 {
+        piece.checked_sub(self.first_piece).and_then(|i| self.pieces.get(i).copied()).unwrap_or(0)
     }
 }
 

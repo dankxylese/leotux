@@ -5179,18 +5179,26 @@ impl Shadow {
     }
 
     /// The copy's own notes of `[from, to)` ([`crate::watch::Taken`]): the
-    /// asking after which each block of the span was last copied, and the one a
-    /// range holding it was taken whole. Read under the notes' lock, which is
-    /// released here — before the journal is asked, never with it held
-    /// (`crate::watch::collecting`).
+    /// asking after which each block of the span was last copied, the one a
+    /// range holding it was taken whole, and the least of the two over each
+    /// piece the snapshot holds whole — what a descent weighs a piece by
+    /// rather than scanning its pages (t021 7.6). Read under the notes' lock,
+    /// which is released there — before the minima are built and before the
+    /// journal is asked, never with it held (`crate::watch::collecting`).
     fn taken(&self, from: usize, to: usize) -> crate::watch::Taken {
         let base = self.start as usize / PAGE;
         let (first, last) = (from / PAGE, to.saturating_sub(1) / PAGE);
-        let notes = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let till = (last + 1).saturating_sub(base).min(notes.pages.len());
-        let since = first.saturating_sub(base).min(till);
-        let ranged = if crate::watch::light() { notes.ranged(from, to) } else { 0 };
-        crate::watch::Taken::new(base + since, notes.pages[since..till].to_vec(), ranged)
+        // (The span's notes cloned under their lock, which is released before
+        // the snapshot's piece minima are built from the clone and before the
+        // journal is asked: `crate::watch::collecting`, t021 7.1.)
+        let (from_page, stamps, ranged) = {
+            let notes = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let till = (last + 1).saturating_sub(base).min(notes.pages.len());
+            let since = first.saturating_sub(base).min(till);
+            let ranged = if crate::watch::light() { notes.ranged(from, to) } else { 0 };
+            (base + since, notes.pages[since..till].to_vec(), ranged)
+        };
+        crate::watch::Taken::new(from_page, stamps, ranged)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
