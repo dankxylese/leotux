@@ -235,12 +235,12 @@ pub(super) fn attribute(
 }
 
 /// Reads a submission's probes, once, at the fence value the caller observed,
-/// and gives them back. Refused reads (a fence short of the target, a device
-/// gone, too few ticks) consume nothing, so the submission is counted as
-/// unread rather than as measured.
+/// and gives them back only on success. A pending read leaves the token and its
+/// probes owned; any refused read leaves the slots permanently owned rather
+/// than risking an early re-stamp, and the submission is counted as unread.
 pub(super) fn read(held: &mut Held, completed: u64) {
     // A pending read neither takes the token nor touches the mapping: its
-    // probes remain owned by this submission for a later landing attempt.
+    // probes remain owned by this submission and are never re-stamped early.
     if held.target().is_some_and(|target| completed != u64::MAX && completed < target) {
         return;
     }
