@@ -6,6 +6,19 @@ the open world comes after.
 
 ## Current queue (2026-11-28, post-rollback; the closed paths are in closed-paths.md)
 
+## Six-fork scout actions (2026-11-30)
+
+Source and filtered-out paths: `logs/2026-11-30-six-fork-scout.md` (commit d5b4aff).
+All comparisons were rechecked against the ACTIVE `victory-7900xtx` renderer and run84.
+
+- [ ] CBV 256-byte alignment rescue: use an exact aligned host copy instead of a null CBV when `shadow.gpu(address) % 256 != 0`. Run84 hit the existing warning once at `0xdce38cbb0`. Add a deterministic aligned/non-null/bytes-correct descriptor test and rescued/still-null counters; bound copy cost if this is not rare. SMALL CORRECTNESS, first implementation candidate.
+- [ ] Range-index CARDED for `send_copied` (VIctory-reloaded `VICTORY_CARD_NEAR` pattern): stop upgrading every carded shadow before rejecting non-overlaps. Run84 last-30 related submit-lane median: 4.5 ms. Pin overlapping/disjoint/multi-shadow/pending-write behavior and no missed update, then upchecked runtime A/B. CARD_TOUCHED's neutral result does not close this distinct walk.
+- [ ] Card plan-once: remove or reuse the diagnostics-only second `plan()` used for `port_rt::BY_ORDER`. Run84 last-30 whole-stage median: 3.25 ms, NOT the expected saving. Count/time actual duplicate calls first and preserve the diagnostic's meaning; diagnostics-build A/B only.
+- [ ] Masked-upload eligibility instrumentation: count word runs, bytes, and engagements for title words under in-flight writes before considering VIctory-reloaded's `masked.rs` + card pass. Run84 last-30 submit-lane median: 9.75 ms. NO PORT until the eligible volume justifies the medium-risk guard/flight ordering work.
+- [ ] AVX2 `merge_piece`: port the scalar-equivalence test and microbenchmark 32-byte-chunk merging against our scalar loop; cache feature detection outside the hot loop. Runtime work only if the local benchmark and actual merged-byte volume justify it.
+- [ ] Fetch/write overlap probe: run the existing `VICTORY_FETCH_CHECK=1` in a separately approved run and read mid-flight catch counts. Do not port victory-amd `fetchguard` on zero/local-no-evidence; if nonzero, review its fence/wait cost before implementation.
+- [ ] Placed-UAV provenance probe: identify why run84's null placed-UAV records carry `address=0x0` and whether the views are bound to meaningful resources. Do not blind-port NVIctory mirroring until address ownership and binding are proved.
+
 ## Current work: the off-lock protection race's real fix, then coalescing
 
 TEST DEBT CLEARED (2026-11-29):
