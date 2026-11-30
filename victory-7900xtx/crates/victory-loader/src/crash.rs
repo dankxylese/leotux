@@ -127,11 +127,12 @@ fn switch(name: &str) -> bool {
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
     // Read here, not in the handler: a faulting thread may hold any lock,
-    // the heap's included. Two switches: a title can have one race without
-    // the other, and a run that turns one off must still be guarded by the
-    // other.
+    // the heap's included. Each its own switch: a title can have one race
+    // without another, and a run that turns one off must still be guarded by
+    // the others.
     SKIP_NULL_VTABLE.store(switch("VICTORY_SKIP_NULL_VTABLE"), Relaxed);
     SKIP_NULL_CHAIN.store(switch("VICTORY_SKIP_NULL_CHAIN"), Relaxed);
+    SKIP_NULL_SCAN.store(switch("VICTORY_SKIP_NULL_SCAN"), Relaxed);
     SKIP_SMALL_WRITE.store(switch("VICTORY_SKIP_SMALL_WRITE"), Relaxed);
     SKIP_NULL_PROBE.store(switch("VICTORY_SKIP_NULL_PROBE"), Relaxed);
     static AT_EXIT: std::sync::Once = std::sync::Once::new();
@@ -504,19 +505,35 @@ static SKIP_NULL_VTABLE: AtomicBool = AtomicBool::new(true);
 
 /// `VICTORY_SKIP_NULL_CHAIN` (on unless it is `0`): a load through a null
 /// pointer in a chain of them is skipped instead of ending the process (see
-/// [`skip_null_chain`]). Its own switch, on its own: the two faults are
+/// [`skip_null_chain_load`]). Its own switch, on its own: the two faults are
 /// different shapes of the title's lifecycle races, and a run may want one
 /// skipped and the other reported. Read once by [`report_crashes`], as
 /// above.
 static SKIP_NULL_CHAIN: AtomicBool = AtomicBool::new(true);
 
+/// `VICTORY_SKIP_NULL_SCAN` (on unless it is `0`): the title's bounded
+/// empty-container scan — a loop of `0x18` slots whose container is not there,
+/// so the same count read faults once per slot — is answered at the loop's own
+/// exit instead of the process ending when the site's allowance runs out (see
+/// [`skip_null_scan`]). Its own switch, on its own: `VICTORY_SKIP_NULL_CHAIN=0`
+/// must leave the scan answering run86's loop, and `0` here must leave the
+/// chain guard's load of zero exactly as it was. Read once by
+/// [`report_crashes`], as above.
+static SKIP_NULL_SCAN: AtomicBool = AtomicBool::new(true);
+
 /// The skips the guard made, printed at exit and put in crash reports: a
 /// title that limps must not read like one that never faltered.
 static NULL_VTABLE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
-/// The loads [`skip_null_chain`] skipped, counted with the vtable skips in
+/// The loads [`skip_null_chain_load`] skipped, counted with the vtable skips in
 /// the same accounting (at exit, and in every crash report).
 static NULL_CHAIN_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// The scans [`skip_null_scan`] answered: counted with the others, but apart
+/// from [`NULL_CHAIN_SKIPS`] — one scan is one skip where the loop it is in
+/// would have taken `0x18` of them, and the difference is the measure of the
+/// race's shape rather than of its frequency.
+static NULL_SCAN_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_SKIP_SMALL_WRITE` (on unless it is `0`): a store through a small
 /// non-null pointer — a size or a count where a pointer belongs — is skipped
@@ -540,7 +557,7 @@ static SKIP_NULL_PROBE: AtomicBool = AtomicBool::new(true);
 /// at exit and in every crash report, beside the other three.
 static NULL_PROBE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
-/// Title images the loader mapped, that [`skip_null_chain`] may skip in: a
+/// Title images the loader mapped, that [`skip_null_chain_faults`] may skip in: a
 /// fixed table, so that the handler reads it without a lock (the faulting
 /// thread may hold any of the title's, ours or the heap's). More images than
 /// a title ships; one that does not fit is not skipped in, which is the safe
@@ -566,7 +583,7 @@ impl ImageSpan {
 static SPANS: [ImageSpan; TITLE_IMAGES] = [const { ImageSpan::new() }; TITLE_IMAGES];
 
 /// Notes the title image the loader just mapped at `base`, `len` bytes long.
-/// [`skip_null_chain`] skips nothing outside one: the host's code (the
+/// [`skip_null_chain_faults`] skips nothing outside one: the host's code (the
 /// runtime's, the C runtime's, the graphics driver's) reads a null pointer
 /// for its own reasons, and hiding that would hide our bugs as the title's.
 pub(crate) fn title_image(base: usize, len: usize) {
@@ -1060,6 +1077,37 @@ fn chain_load(code: &[u8], at: usize) -> Option<ChainLoad> {
     })
 }
 
+/// A null chain fault as the tests drive it: the load of zero below, and — when
+/// its own switch says so — the bounded empty-container scan
+/// ([`skip_null_scan`]), which answers run86's loop at the function's own exit
+/// instead of one skip per slot of a container that is not there. The handler
+/// goes through [`skip_null_faults`], which passes the same two switches
+/// explicitly.
+#[cfg(test)]
+fn skip_null_chain(context: &mut CONTEXT, record: &EXCEPTION_RECORD) -> bool {
+    skip_null_chain_faults(context, record, true, SKIP_NULL_SCAN.load(Relaxed))
+}
+
+/// The two answers a chain load has, with their switches given: `generic` is
+/// [`skip_null_chain_load`]'s load of zero, `scan` is [`skip_null_scan`]'s exit
+/// of the loop. They are separate switches, and separate answers: a fault that
+/// is not the scan's shape falls through to the load of zero without having
+/// counted anything at the site, and one the scan's shape does answer is not
+/// counted twice in the handler.
+fn skip_null_chain_faults(
+    context: &mut CONTEXT,
+    record: &EXCEPTION_RECORD,
+    generic: bool,
+    scan: bool,
+) -> bool {
+    if scan
+        && let Some(answered) = skip_null_scan(context, record)
+    {
+        return answered;
+    }
+    generic && skip_null_chain_load(context, record)
+}
+
 /// The guard for the title's other null race: a chain of loads in which a
 /// middle pointer is null. In the run30 crash the title's own
 /// `movq 0x1a8(%rcx),%rax; movq 0x18(%rax),%rdx; movq 0x20(%rax),%rcx;
@@ -1083,7 +1131,7 @@ fn chain_load(code: &[u8], at: usize) -> Option<ChainLoad> {
 /// The site table and its loop breaker are the vtable guard's, keyed by
 /// `rip`: a faulting site is a faulting site, whatever shape it has, and one
 /// that repeats forever must stop being skipped just the same.
-fn skip_null_chain(context: &mut CONTEXT, record: &EXCEPTION_RECORD) -> bool {
+fn skip_null_chain_load(context: &mut CONTEXT, record: &EXCEPTION_RECORD) -> bool {
     let p = record.ExceptionInformation;
     if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
         || record.NumberParameters < 2
@@ -1146,6 +1194,167 @@ fn skip_null_chain(context: &mut CONTEXT, record: &EXCEPTION_RECORD) -> bool {
         );
     }
     true
+}
+
+/// run86's bounded empty-container scan, as the title's own code has it: the
+/// loop's head, the count read it walks once per slot, the test and back edge
+/// the empty count takes, and the exit the head's `je` names — the function's
+/// epilogue and its `ret`. Offsets are from the loop head, and the constants
+/// are the site's own bytes (`game_scarlett_master.exe` 0x144f42070 for the
+/// head, 0x144f4207d for the read, 0x144f421d5 for the exit).
+const NULL_SCAN_HEAD_AT: usize = 0x0d;
+const NULL_SCAN_HEAD: [u8; 13] = [
+    0x48, 0xff, 0xc7, // inc rdi
+    0x48, 0x83, 0xff, 0x18, // cmp rdi,0x18
+    0x0f, 0x84, 0x58, 0x01, 0x00, 0x00, // je head+0x165
+];
+const NULL_SCAN_LOAD: [u8; 5] = [0x45, 0x0f, 0xb7, 0x7d, 0x18]; // movzx r15d,word [r13+0x18]
+const NULL_SCAN_EDGE: [u8; 5] = [0x4d, 0x85, 0xff, 0x74, 0xe9]; // test r15,r15; je head
+const NULL_SCAN_EXIT_AT: usize = 0x165;
+const NULL_SCAN_EXIT: [u8; 17] = [
+    0x48, 0x83, 0xc4, 0x38, // add rsp,0x38
+    0x5b, 0x5d, 0x5f, 0x5e, // pop rbx, rbp, rdi, rsi
+    0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, // pop r12, r13, r14, r15
+    0xc3, // ret
+];
+/// The loop's slots (`cmp rdi,0x18`): at the last one the loop has ended, and a
+/// fault there is another fault.
+const NULL_SCAN_SLOTS: u64 = 0x18;
+/// The count's displacement from a null container: the address the read faults
+/// on.
+const NULL_SCAN_DISP: u64 = 0x18;
+
+/// The scan's answer to run86's loop: the function's own exit, once, instead of
+/// one skip per slot.
+///
+/// The site reads a count at the head of a loop of [`NULL_SCAN_SLOTS`] slots
+/// (`movzx r15d, word [r13+0x18]`, [`NULL_SCAN_HEAD_AT`] past the head) through
+/// a container that is not there. The container is the same at every slot (the
+/// loop writes `r13` nowhere), so a null one faults this single instruction
+/// once per slot, and the count the chain guard writes zero takes the loop's own
+/// back edge to `inc rdi`: 24 skips at one site to reach the `cmp rdi,0x18` that
+/// ends the loop, where a site's allowance is 8. The answer is where the loop
+/// ends: the function's exit the head's `je` names (head+0x165) and its
+/// epilogue, which is the return the last slot would take.
+///
+/// The shape is enough to land there because with the container null the arm
+/// the loop takes never writes `r13` and never touches memory at all: `inc rdi`,
+/// `cmp`, `je` out, the count read, its test, and `je` back. The unknown
+/// non-zero body between the back edge and the exit is not reached, so the
+/// epilogue is exactly the benign return the 24th slot would make.
+///
+/// Fail-closed, all of: a read (not a write, not an execute) faulting exactly
+/// `0x18`; `rip` inside a title image the loader mapped; the read exactly
+/// [`NULL_SCAN_LOAD`] and [`chain_load`]'s reading of it — base `r13`,
+/// destination `r15`, a word of two bytes, five bytes long, displacement 0x18;
+/// `r13` exactly 0 and the counter `rdi` below [`NULL_SCAN_SLOTS`]; the loop's
+/// head exactly [`NULL_SCAN_HEAD`] at `rip - 0x0d`, the test and back edge
+/// exactly [`NULL_SCAN_EDGE`] at `rip + 5`; the exit the head's `je` names,
+/// taken from its own displacement, at exactly head+0x165; and exactly
+/// [`NULL_SCAN_EXIT`] there. Every read is a [`read_into`] of the title's code,
+/// so one that is not there refuses the scan. Anything else is the chain
+/// guard's load of zero, which is not counted here.
+///
+/// The site table and its loop breaker are the other guards', keyed by `rip`:
+/// a scan that keeps being needed stops being answered just the same.
+///
+/// `None` when the fault is not this shape at all — the caller has its own
+/// answer for it (the load of zero), and nothing was counted at the site;
+/// `Some(false)` when it is this shape and the site's allowance is spent, so
+/// that the fault is reported as the other guards report theirs.
+fn skip_null_scan(context: &mut CONTEXT, record: &EXCEPTION_RECORD) -> Option<bool> {
+    let p = record.ExceptionInformation;
+    // (Cheapest first: most chain faults are another displacement, and none of
+    // the reads below happen until this one is the scan's.)
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        || record.NumberParameters < 2
+        || p[0] != 0
+        || p[1] as u64 != NULL_SCAN_DISP
+    {
+        return None;
+    }
+    let rip = context.Rip as usize;
+    if !in_title_image(rip) {
+        return None;
+    }
+    let head = rip.checked_sub(NULL_SCAN_HEAD_AT)?;
+    // The state as well as the bytes: the container is null, the loop is still
+    // inside its slots, and the fault is the read the load makes of it.
+    if *gpr(context, 13) != 0 || context.Rdi >= NULL_SCAN_SLOTS {
+        return None;
+    }
+    let room = (0x1000 - (rip & 0xfff)).min(8);
+    let mut read_bytes = [0u8; 8];
+    // SAFETY: reads the title's code at `rip` through the system, which faults
+    // nothing of ours; the buffer is ours.
+    if !unsafe { read_into(rip, &mut read_bytes[..room]) } {
+        return None;
+    }
+    if read_bytes[..NULL_SCAN_LOAD.len()] != NULL_SCAN_LOAD {
+        return None;
+    }
+    let Some(load) = chain_load(&read_bytes[..room], 0) else {
+        return None;
+    };
+    let shape = (13, 15, 2u8, NULL_SCAN_LOAD.len(), NULL_SCAN_DISP);
+    if (load.base, load.dst, load.width, load.len, load.disp) != shape {
+        return None;
+    }
+    // The loop's head and the edge the empty count takes, each read on its own
+    // so that one that is not there refuses the scan and nothing else.
+    let mut head_bytes = [0u8; NULL_SCAN_HEAD.len()];
+    // SAFETY: as above, at the head's own address.
+    if !unsafe { read_into(head, &mut head_bytes) } || head_bytes != NULL_SCAN_HEAD {
+        return None;
+    }
+    let edge_at = rip.wrapping_add(NULL_SCAN_LOAD.len());
+    let mut edge = [0u8; NULL_SCAN_EDGE.len()];
+    // SAFETY: as above, at the instructions after the read.
+    if !unsafe { read_into(edge_at, &mut edge) } || edge != NULL_SCAN_EDGE {
+        return None;
+    }
+    // The exit, from the `je`'s own displacement rather than assumed: the head
+    // is compared whole above, so this is the fixed +0x158 from the `je` at
+    // +0x07, and the check says so.
+    let displacement = i32::from_le_bytes([
+        head_bytes[9],
+        head_bytes[10],
+        head_bytes[11],
+        head_bytes[12],
+    ]);
+    let exit = head
+        .wrapping_add(NULL_SCAN_HEAD_AT)
+        .wrapping_add_signed(displacement as isize);
+    if exit != head.wrapping_add(NULL_SCAN_EXIT_AT) {
+        return None;
+    }
+    let mut exit_bytes = [0u8; NULL_SCAN_EXIT.len()];
+    // SAFETY: as above, at the function's own epilogue.
+    if !unsafe { read_into(exit, &mut exit_bytes) } || exit_bytes != NULL_SCAN_EXIT {
+        return None;
+    }
+    let Some(n) = count_skip(rip) else {
+        tracing::warn!(
+            site = %locate(rip),
+            "null container scan not answered at the loop's exit: too many at this site"
+        );
+        return Some(false);
+    };
+    // The count the read would have loaded had the container been there with
+    // nothing in it, and the return that slot would take.
+    *gpr(context, load.dst) = 0;
+    context.Rip = exit as u64;
+    let total = NULL_SCAN_SKIPS.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(4) {
+        tracing::warn!(
+            site = %locate(rip),
+            slot = context.Rdi,
+            skip = n,
+            total,
+            "null container scan answered at the loop's exit"
+        );
+    }
+    Some(true)
 }
 
 /// A store through a base register: `mov [base + disp], reg` (or an
@@ -1465,8 +1674,11 @@ fn skip_null_probe(context: &mut CONTEXT, record: &EXCEPTION_RECORD) -> bool {
 
 /// The survival guards, in the order the handler runs them; `vtable`,
 /// `chain`, `write` and `probe` are their switches as [`report_crashes`] read
-/// them. Their own switches, not each other's: a run that turns one off keeps
-/// the others.
+/// them, and the scan's is read here (an atomic load: no lock, no
+/// environment). Its own switches, not each other's: a run that turns one off
+/// keeps the others, and the chain's two answers are the same rule —
+/// `VICTORY_SKIP_NULL_CHAIN=0` leaves run86's loop answered by the scan, and
+/// `VICTORY_SKIP_NULL_SCAN=0` leaves the chain guard's load of zero as it was.
 fn skip_null_faults(
     context: &mut CONTEXT,
     record: &EXCEPTION_RECORD,
@@ -1478,7 +1690,8 @@ fn skip_null_faults(
     if vtable && skip_null_vtable(context, record) {
         return true;
     }
-    if chain && skip_null_chain(context, record) {
+    let scan = SKIP_NULL_SCAN.load(Relaxed);
+    if (chain || scan) && skip_null_chain_faults(context, record, chain, scan) {
         return true;
     }
     if write && skip_small_write(context, record) {
@@ -1519,7 +1732,7 @@ unsafe extern "C" {
 
 /// Process exit: how many calls and loads the guards skipped, so that a run
 /// which limped through them is not read as one that did not. One line with
-/// the four counters by name — the measure of how often the title's race
+/// the five counters by name — the measure of how often the title's race
 /// fires — and one line for each kind that did skip.
 extern "C" fn skips_at_exit() {
     let sites = SITES_SEEN
@@ -1528,22 +1741,31 @@ extern "C" fn skips_at_exit() {
         .count();
     let vtable = NULL_VTABLE_SKIPS.load(Relaxed);
     let chain = NULL_CHAIN_SKIPS.load(Relaxed);
+    let scans = NULL_SCAN_SKIPS.load(Relaxed);
     let writes = WRITE_SKIPS.load(Relaxed);
     let probes = NULL_PROBE_SKIPS.load(Relaxed);
     tracing::info!(
         null_vtable = vtable,
         null_chain = chain,
+        null_scan = scans,
         small_write = writes,
         null_probe = probes,
         sites,
-        "NULL_VTABLE_SKIPS {vtable} NULL_CHAIN_SKIPS {chain} WRITE_SKIPS {writes} \
-         NULL_PROBE_SKIPS {probes} SITES {sites} (at exit)"
+        "NULL_VTABLE_SKIPS {vtable} NULL_CHAIN_SKIPS {chain} NULL_SCAN_SKIPS {scans} \
+         WRITE_SKIPS {writes} NULL_PROBE_SKIPS {probes} SITES {sites} (at exit)"
     );
     if vtable != 0 {
         tracing::info!(skips = vtable, sites, "null vtable calls skipped (at exit)");
     }
     if chain != 0 {
         tracing::info!(skips = chain, sites, "null chain loads skipped (at exit)");
+    }
+    if scans != 0 {
+        tracing::info!(
+            skips = scans,
+            sites,
+            "null container scans answered at their loop's exit (at exit)"
+        );
     }
     if writes != 0 {
         tracing::info!(skips = writes, sites, "writes through a small pointer skipped (at exit)");
@@ -1596,12 +1818,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
     }
     // `VICTORY_SKIP_NULL_VTABLE` / `VICTORY_SKIP_NULL_CHAIN` /
-    // `VICTORY_SKIP_SMALL_WRITE` / `VICTORY_SKIP_NULL_PROBE` (each on unless
-    // `0`): a virtual call through a null vtable pointer, a load through a
-    // null pointer in a chain of them, a store through a small non-null
-    // pointer (a size where a pointer belongs), or a linear probe of a table
-    // that is not there is the title's own lifecycle race, and is answered
-    // rather than ending the process (see [`skip_null_faults`]).
+    // `VICTORY_SKIP_NULL_SCAN` / `VICTORY_SKIP_SMALL_WRITE` /
+    // `VICTORY_SKIP_NULL_PROBE` (each on unless `0`): a virtual call through a
+    // null vtable pointer, a load through a null pointer in a chain of them (or
+    // the bounded empty-container loop such a load sits in, answered at its
+    // function's own exit), a store through a small non-null pointer (a size
+    // where a pointer belongs), or a linear probe of a table that is not there
+    // is the title's own lifecycle race, and is answered rather than ending the
+    // process (see [`skip_null_faults`]).
     let skipped = {
         // SAFETY: the system passes the exception being dispatched, and
         // `skip_null_faults` reports the exception it could not skip.
@@ -1841,6 +2065,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         (
             NULL_CHAIN_SKIPS.load(Relaxed),
             "null chain loads skipped before this",
+        ),
+        (
+            NULL_SCAN_SKIPS.load(Relaxed),
+            "null container scans answered at their loop's exit before this",
         ),
         (
             WRITE_SKIPS.load(Relaxed),
@@ -3101,18 +3329,23 @@ mod tests {
         0xc3, // ret
     ];
 
-    /// The three ways [`loop_page`] carries the loop: as the title has it, with
-    /// an exit that is no epilogue of the title's, and with a count read whose
-    /// test does not branch back. 0x400 apart, and each fixture is 0x176 bytes
-    /// at most.
+    /// The ways [`loop_page`] carries the loop: as the title has it, with an
+    /// exit that is no epilogue of the title's, and with a count read whose test
+    /// does not branch back. 0x400 apart, and each fixture is 0x176 bytes at
+    /// most. [`LOOP_SCAN_ALONE`] is a second copy of the shape as the title has
+    /// it, at an address no other test drives: the breaker is keyed by `rip`, so
+    /// a test watching one site's own allowance needs a site of its own.
     const LOOP_AS_TITLE: usize = 0x000;
     const LOOP_EXIT_ALTERED: usize = 0x400;
     const LOOP_EDGE_ALTERED: usize = 0x800;
+    const LOOP_SCAN_ALONE: usize = 0xc00;
 
-    /// The loop, laid three ways into one page of our own — leaked and
-    /// registered as a title image, as [`title_code`]'s page is, so the guard
-    /// will skip in it and the span outlives every test. Each window has its
-    /// own address, so each is a site of its own in the guards' breaker.
+    /// The loop, laid into one page of our own four ways — twice as the title
+    /// has it, once with an exit that is no epilogue, once with a test that does
+    /// not branch back — leaked and registered as a title image, as
+    /// [`title_code`]'s page is, so the guard will skip in it and the span
+    /// outlives every test. Each window has its own address, so each is a site
+    /// of its own in the guards' breaker.
     ///
     /// Only the shape the guard has to know is here: the bytes between the back
     /// edge and the exit are the page's `int3`, not the loop's body.
@@ -3132,7 +3365,12 @@ mod tests {
                     assert!(at + code.len() <= len, "a write past the page");
                     std::ptr::copy_nonoverlapping(code.as_ptr(), base.add(at), code.len());
                 };
-                for window in [LOOP_AS_TITLE, LOOP_EXIT_ALTERED, LOOP_EDGE_ALTERED] {
+                for window in [
+                    LOOP_AS_TITLE,
+                    LOOP_EXIT_ALTERED,
+                    LOOP_EDGE_ALTERED,
+                    LOOP_SCAN_ALONE,
+                ] {
                     let edge: &[u8] = if window == LOOP_EDGE_ALTERED {
                         &LOOP_NOT_A_BACK_EDGE
                     } else {
@@ -3231,6 +3469,58 @@ mod tests {
             "a refused fault's rip was moved"
         );
         assert_eq!(context.R15, 0x1234, "a refused fault's registers were changed");
+    }
+
+    #[test]
+    fn the_scan_and_the_chain_guard_keep_their_own_switch() {
+        // As [`loop_skip`], with the two switch answers given rather than read
+        // off the statics: a test must not move a global the other tests' guards
+        // are reading.
+        fn loop_skip_with(window: usize, base: u64, generic: bool, scan: bool) -> (bool, CONTEXT) {
+            // SAFETY: an all-zero context is valid.
+            let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+            context.Rip = (loop_page() + window + LOOP_FAULT_AT) as u64;
+            context.EFlags = 0x202 | CMP_FLAGS;
+            context.R13 = base;
+            context.Rdi = 8;
+            context.R15 = 0x1234;
+            let record = access_violation(base as usize + 0x18, 0);
+            let skipped = skip_null_chain_faults(&mut context, &record, generic, scan);
+            (skipped, context)
+        }
+        // The chain guard's switch off, the scan's on: run86's loop is still
+        // answered at its exit.
+        let (skipped, context) = loop_skip_with(LOOP_SCAN_ALONE, 0, false, true);
+        assert!(
+            skipped,
+            "the scan was not answered with the chain guard's switch off"
+        );
+        assert_eq!(
+            context.Rip as usize,
+            loop_page() + LOOP_SCAN_ALONE + LOOP_EXIT_AT,
+            "the scan's answer is the loop's own exit, whatever the chain guard's switch says"
+        );
+        // The scan off, the chain guard on: the same fault is the load of zero,
+        // the instruction after the read — what the guard did before the scan
+        // existed.
+        let (skipped, context) = loop_skip_with(LOOP_SCAN_ALONE, 0, true, false);
+        assert!(skipped, "the chain guard stopped answering with the scan off");
+        assert_eq!(
+            context.Rip as usize,
+            loop_page() + LOOP_SCAN_ALONE + LOOP_FAULT_AT + LOOP_COUNT_READ.len(),
+            "the scan's switch off must leave the chain guard's load of zero exactly as it was"
+        );
+        // Neither: nothing is answered, and nothing is counted — a fault
+        // answered by neither must not spend the allowance the two answers use.
+        let (skipped, _) = loop_skip_with(LOOP_SCAN_ALONE, 0, false, false);
+        assert!(!skipped, "a fault was answered with both switches off");
+        let rip = loop_page() + LOOP_SCAN_ALONE + LOOP_FAULT_AT;
+        assert_eq!(
+            count_skip(rip),
+            Some(3),
+            "the two answers above were not one skip each at this site (a scan is one skip where \
+             the loop it is in would have taken 24), or a fault answered by neither spent one"
+        );
     }
 
     #[test]
