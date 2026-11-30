@@ -48,5 +48,6 @@ memory; the observed 32-byte single-page crash could not partially write this wa
 - MSVC check and diagnostics `victory` build: green.
 - Run82 artifacts: `run-dirs/leotux-run82/` in the parent project.
 
-Independent review and runtime validation are still required. No subsequent run
-is launched without the user's explicit green light.
+Both independent reviews passed, including the overlap/fallback follow-up. Runtime
+validation is still required. No subsequent run is launched without the user's
+explicit green light.
