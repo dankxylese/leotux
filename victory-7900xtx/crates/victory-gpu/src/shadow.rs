@@ -6104,8 +6104,9 @@ mod sparse_walk_tests {
         let (oracle, _oracle_room) = copy_span(base * PAGE, SPAN);
         let at = thin.start as usize;
 
-        // The take at asking 10: blocks 1 and 3 written whole, blocks 0..=5
-        // taken, 6 and 7 never.
+        // The take, at the journal's own first asking (the askings are the
+        // journal's, not this fixture's): blocks 1 and 3 written whole, blocks
+        // 0..=5 taken, 6 and 7 never.
         for copy in [&thin, &oracle] {
             let _armed = crate::watch::armed_asks_in(
                 vec![(base, base + 6, vec![(base + 1, u16::MAX), (base + 3, u16::MAX)])],
@@ -6117,9 +6118,10 @@ mod sparse_walk_tests {
             assert_eq!((copied, visited, blocks), (6 * PAGE, 6, 6), "the take copies what it visits");
         }
 
-        // The refresh at asking 11: block 5 written in one 4 KiB part. The
-        // collector drops the notes of 1 and 3 (taken at 10), so the walk copies
-        // block 5 in part, and 6 and 7 whole because they were never taken.
+        // The refresh, at a later asking: block 5 written in one 4 KiB part.
+        // The collector drops the notes of 1 and 3 (taken at the first asking),
+        // so the walk copies block 5 in part, and 6 and 7 whole because they
+        // were never taken.
         let (runs, again, counts) = {
             let recorded = recorded_again();
             let _armed = crate::watch::armed_asks_in(vec![(base, base + SPAN, vec![(base + 5, WRITTEN)])], true, true);
@@ -6141,8 +6143,13 @@ mod sparse_walk_tests {
         assert_eq!(counts, (2 * PAGE + PART, 3, 3), "the bytes, the blocks visited and copied");
 
         // The full walk over the same notes is the oracle: the same runs, bytes
-        // and blocks, cut to the same part.
-        let (oracle_runs, oracle_walked) = walk_written(&oracle, 0, SPAN - 1, 11, &[(5, 11)], false);
+        // and blocks, cut to the same part. Its write is derived from the take
+        // the oracle copy actually took — the askings are the journal's, so
+        // thin's take, the oracle's and the refresh's are three different ones.
+        let taken = stamp_of(&oracle, 5);
+        assert!(taken != 0, "the oracle's take copied block 5");
+        let write = taken + 1;
+        let (oracle_runs, oracle_walked) = walk_written(&oracle, 0, SPAN - 1, write, &[(5, write)], false);
         assert_eq!(runs, oracle_runs, "the refresh copies the walk's runs");
         assert_eq!(counts.0, oracle_walked.bytes);
         assert_eq!(counts.2, oracle_walked.copied);
