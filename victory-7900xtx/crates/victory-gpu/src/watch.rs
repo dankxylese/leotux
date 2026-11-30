@@ -195,6 +195,36 @@ impl Journal {
             None => WHOLE,
         }
     }
+
+    /// The pages of `[first, last)` written since the copy took them (`taken`):
+    /// T006's collector. Every page the journal has written there, as before,
+    /// where the answer cannot be trusted — the switch off, the summaries not
+    /// kept, or a note of the span the summaries have not seen (a span past
+    /// their arrays, or a note made while they were not) — and never an empty
+    /// list for a span the journal has notes in
+    /// (`docs/knowledge-base/t021-dirty-index-decision.md` 3.3, 7.2).
+    ///
+    /// A page is kept when its last write is after the copy's take of it,
+    /// `max(its note, the range's)` ([`Taken::cutoff`]). The stamp kept is the
+    /// journal's own (`written`), which is never older than the summaries';
+    /// `block_last` only says whether the summaries have the span, so one they
+    /// have not seen hands the whole list back rather than a shorter one.
+    fn written_since(&self, first: usize, last: usize, taken: Option<&Taken>) -> Vec<(usize, u64)> {
+        let raw = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+        let Some(taken) = taken.filter(|_| generation_walk() && summarised()) else {
+            return raw(self);
+        };
+        let mut out = Vec::new();
+        for (&page, &write) in self.written.range(first..last) {
+            if self.block_last.get(page).is_none_or(|&at| at == 0) {
+                return raw(self);
+            }
+            if write > taken.cutoff(page) {
+                out.push((page, write));
+            }
+        }
+        out
+    }
 }
 
 /// Grows a summary to hold `at` and raises it to `now`: in steps of
@@ -1428,14 +1458,77 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
+/// Whether a refresh's walk is fed only the blocks the journal found written
+/// after the copy took them (`VICTORY_GENERATION_WALK`; on unless it is `0`):
+/// T006's collector ([`Taken`], [`Journal::written_since`]). `0` hands the walk
+/// every page the journal has written in the span, as before, whatever the
+/// summaries say.
+fn generation_walk() -> bool {
+    crate::toggled!("VICTORY_GENERATION_WALK")
+}
+
+/// Whether a refresh collects its copy's pages at all: [`generation_walk`] with
+/// the summaries kept, which is what the collector reads to know the span is
+/// covered. Off, there is nothing to take the copy's notes for, and nothing is
+/// taken (`Shadow::update_gap`).
+pub(crate) fn collecting() -> bool {
+    generation_walk() && summarised()
+}
+
+/// A copy's own notes of a refresh's span, taken under the copy's notes' lock
+/// before the journal is asked: the asking after which each 64 KiB block of
+/// the span from `base` on was last copied (0: never), and the asking after
+/// which a range holding the span was taken whole (0: none). The asking
+/// [`writes_taken`] makes is given it, so that the pages it hands the walk are
+/// those written since the copy took them
+/// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.1, 7.2).
+pub(crate) struct Taken {
+    /// The page the first of `pages` is of.
+    base: usize,
+    /// The span's blocks' notes, from `base` on.
+    pages: Vec<u64>,
+    /// The asking a range holding the span was taken whole (0: none).
+    ranged: u64,
+}
+
+impl Taken {
+    /// The notes of the span from `base` on, and its range note.
+    pub(crate) fn new(base: usize, pages: Vec<u64>, ranged: u64) -> Taken {
+        Taken { base, pages, ranged }
+    }
+
+    /// The asking after which the copy last took `page`: its own note, or a
+    /// range's holding the span — `max` of the two, the `taken` the walk tests
+    /// (`Shadow::walk_stale`). A page the notes do not reach is 0, which
+    /// collects rather than skips: an older snapshot may only over-collect,
+    /// and the walk rechecks the notes it holds live.
+    fn cutoff(&self, page: usize) -> u64 {
+        let at = page.checked_sub(self.base).and_then(|i| self.pages.get(i)).copied().unwrap_or(0);
+        at.max(self.ranged)
+    }
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
+///
+/// No copy's notes go with it: every page the journal has written in the span
+/// is returned. A refresh asks with them ([`writes_taken`]).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_taken(start, end, guarded, None)
+}
+
+/// [`writes`] for a refresh of a copy whose notes of the span are `taken`: the
+/// pages handed back are those written after the copy took them, collected in
+/// the one journal acquisition the asking makes. `taken` was read before the
+/// ask, under the copy's notes' lock and not with it held, so nothing of the
+/// copy's is locked while the journal's is waited for
+/// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.1).
+pub(crate) fn writes_taken(start: usize, end: usize, guarded: bool, taken: Option<&Taken>) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written_since(first, last, taken) };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {

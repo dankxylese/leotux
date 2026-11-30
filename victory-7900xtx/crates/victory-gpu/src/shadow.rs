@@ -5178,6 +5178,21 @@ impl Shadow {
         self.copied.lock().unwrap_or_else(|e| e.into_inner()).ranged(from, to)
     }
 
+    /// The copy's own notes of `[from, to)` ([`crate::watch::Taken`]): the
+    /// asking after which each block of the span was last copied, and the one a
+    /// range holding it was taken whole. Read under the notes' lock, which is
+    /// released here — before the journal is asked, never with it held
+    /// (`crate::watch::collecting`).
+    fn taken(&self, from: usize, to: usize) -> crate::watch::Taken {
+        let base = self.start as usize / PAGE;
+        let (first, last) = (from / PAGE, to.saturating_sub(1) / PAGE);
+        let notes = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let till = (last + 1).saturating_sub(base).min(notes.pages.len());
+        let since = first.saturating_sub(base).min(till);
+        let ranged = if crate::watch::light() { notes.ranged(from, to) } else { 0 };
+        crate::watch::Taken::new(base + since, notes.pages[since..till].to_vec(), ranged)
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> (usize, u64, u64) {
@@ -5190,7 +5205,13 @@ impl Shadow {
     /// without a walk adds no blocks.
     fn update_gap(&self, from: usize, to: usize, mut later: Option<&mut Later>) -> (usize, u64, u64) {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            // The copy's own notes of the span, taken before the journal is
+            // asked and with their lock released: the collector runs in the
+            // asking (`crate::watch::writes_taken`), which must never be
+            // waited for with this copy's notes held
+            // (`docs/knowledge-base/t021-dirty-index-decision.md` 7.1).
+            let taken = crate::watch::collecting().then(|| self.taken(from, to));
+            if let Some((now, written)) = crate::watch::writes_taken(from, to, true, taken.as_ref()) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
