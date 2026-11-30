@@ -359,6 +359,98 @@ pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
     e.2 += us;
 }
 
+#[cfg(test)]
+mod range_tests {
+    use super::{range, ranges};
+
+    /// One row as the report reads it: the range's (start, length), then what
+    /// the table kept for it (copies, bytes, microseconds, memory type), and
+    /// then the blocks its refreshes' walks visited and the blocks they
+    /// copied.
+    type Row = ((usize, usize), (u64, u64, u64, u32, u64, u64));
+
+    /// One test at a time: the table belongs to the process, and reading it
+    /// drains it, as the report does.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _left = ranges();
+        held
+    }
+
+    /// What the table holds for `key`, if it holds a row for it.
+    fn row(rows: &[Row], key: (usize, usize)) -> Option<(u64, u64, u64, u32, u64, u64)> {
+        rows.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    /// Two ranges refreshed once each keep their own blocks: the one's visited
+    /// and copied counts are not the other's, and neither disturbs the
+    /// counters the table already kept (copies, bytes, time, memory type).
+    #[test]
+    fn blocks_stay_with_their_own_range_key() {
+        let _alone = alone();
+        let big = (0x1_0000_0000usize, 0x7_000_000usize);
+        let small = (0x3_0000_0000usize, 0x40_000usize);
+        let untouched = (0x5_0000_0000usize, 0x1000usize);
+        range(big.0, big.1, 120, 0, 1_792, 12);
+        range(small.0, small.1, 45, 0x20_0000, 4, 4);
+        let rows = ranges();
+        assert_eq!(
+            row(&rows, big),
+            Some((1, 0x7_000_000, 120, 0, 1_792, 12)),
+            "the big range: one copy, 1,792 blocks visited, 12 of them copied"
+        );
+        assert_eq!(
+            row(&rows, small),
+            Some((1, 0x40_000, 45, 0x20_0000, 4, 4)),
+            "the small range: its own four blocks, visited and copied alike"
+        );
+        assert_eq!(row(&rows, untouched), None, "a range no refresh touched has no row");
+        assert_eq!(rows.len(), 2, "two ranges refreshed, two rows");
+    }
+
+    /// Refreshes of one range add up, whichever range is refreshed between
+    /// them, and a refresh whose walk copied no block still counts the blocks
+    /// it visited.
+    #[test]
+    fn refreshes_of_one_range_add_up_around_another() {
+        let _alone = alone();
+        let first = (0x7_0000_0000usize, 0x3_0000usize);
+        let between = (0x9_0000_0000usize, 0x1_0000usize);
+        range(first.0, first.1, 300, 0, 64, 0);
+        range(between.0, between.1, 10, 0, 4, 1);
+        range(first.0, first.1, 100, 0, 32, 2);
+        let rows = ranges();
+        assert_eq!(
+            row(&rows, first),
+            Some((2, 0x6_0000, 400, 0, 96, 2)),
+            "two refreshes of the first range: 96 blocks visited, 2 copied"
+        );
+        assert_eq!(
+            row(&rows, between),
+            Some((1, 0x1_0000, 10, 0, 4, 1)),
+            "the range between them kept its own four blocks"
+        );
+    }
+
+    /// Nothing refreshed: no rows at all, so the report cannot read a block
+    /// count off a range that was never walked. A refresh that walked and
+    /// copied nothing keeps its row at zero rather than dropping it or being
+    /// given a count.
+    #[test]
+    fn a_range_no_refresh_touched_reports_no_blocks() {
+        let _alone = alone();
+        assert_eq!(ranges(), Vec::new(), "no refresh, no row");
+        let quiet = (0xb_0000_0000usize, 0x1000usize);
+        range(quiet.0, quiet.1, 0, 0, 0, 0);
+        assert_eq!(
+            ranges(),
+            vec![(quiet, (1, 0x1000, 0, 0, 0, 0))],
+            "a refresh with nothing to walk or copy is one row of zeros"
+        );
+    }
+}
+
 /// How many of the heaviest ranges and regions the log names
 /// (`VICTORY_COPYSTAT_TOP`, 40 unless given).
 ///
