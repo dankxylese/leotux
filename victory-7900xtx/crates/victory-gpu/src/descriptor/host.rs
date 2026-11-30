@@ -938,6 +938,12 @@ impl Spans {
 /// [`REMAPPED`] so that what such writes do is counted by itself.
 static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// More ranges came than [`PAGE_WRITTEN`] keeps: the next texture pass looks
+/// at every placed slot once instead
+/// ([`HostHeap::texture_slots_page_written`]). Taken once, by the same heap
+/// that takes the ranges.
+static PAGE_OVERFLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Since the start: such ranges kept for a pass; ranges dropped because no
 /// pass took them; slots of placed textures that held bytes of them when a
 /// pass took them; of those, the slots whose texture had been uploaded
@@ -952,11 +958,50 @@ pub(crate) static PAGE_WRITES: [std::sync::atomic::AtomicU64; 4] =
 /// two frames on takes those of the next frame with it.
 const PAGE_WRITE_AFTER: u64 = 2;
 
+/// Keeps `[start, end)` in a journal of ranges (`ranges`, `most` of them) for
+/// the next texture pass: a range that goes on where the last ended widens
+/// it. Full, the journal is emptied first and `true` returns — ranges were
+/// dropped, so the pass looks at every placed slot instead (`flag`), and
+/// `dropped` counts them (`STALE[2]`, `PAGE_WRITES[1]`). `flag` is set under
+/// the journal's lock, as the clear is, so no pass can take the journal
+/// between the two. Locks `ranges` and calls nothing.
+fn note_range(
+    ranges: &Mutex<Vec<(u64, u64)>>,
+    flag: &std::sync::atomic::AtomicBool,
+    dropped: &std::sync::atomic::AtomicU64,
+    most: usize,
+    start: u64,
+    end: u64,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut ranges = ranges.lock().unwrap_or_else(|e| e.into_inner());
+    // Pages are mapped one after the other.
+    if let Some(last) = ranges.last_mut()
+        && last.1 == start
+    {
+        last.1 = end;
+        return false;
+    }
+    if ranges.len() < most {
+        ranges.push((start, end));
+        return false;
+    }
+    // No pass runs (no shader that picks textures by index is bound): the
+    // ranges go, and the next pass looks at every placed slot. Lost, a
+    // texture streamed in there stayed stale or null for the run.
+    dropped.fetch_add(ranges.len() as u64, Relaxed);
+    flag.store(true, Relaxed);
+    ranges.clear();
+    ranges.push((start, end));
+    true
+}
+
 /// The bytes of a write the guards do not see are in title memory `[at,
 /// at + len)`: the placed textures there changed with no descriptor
 /// written and nothing mapped. Kept for the next texture pass
 /// ([`HostHeap::texture_slots_page_written`]), as [`remapped`] keeps its
-/// ranges; locks one mutex and calls nothing.
+/// ranges; locks one mutex and calls nothing. More ranges than it keeps:
+/// [`PAGE_OVERFLOWED`], and the pass looks at every placed slot once.
 pub(crate) fn page_written(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
@@ -965,24 +1010,18 @@ pub(crate) fn page_written(at: usize, len: usize) {
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     PAGE_WRITES[0].fetch_add(1, Relaxed);
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
-    }
-    if ranges.len() >= MOST {
-        PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
+    note_range(&PAGE_WRITTEN, &PAGE_OVERFLOWED, &PAGE_WRITES[1], MOST, start, end);
 }
 
 /// Title memory the runtime mapped, unmapped or is about to write since a
 /// texture pass last took the ranges ([`remapped`]).
 static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// More ranges came than [`REMAPPED`] keeps: the next texture pass looks at
+/// every placed slot once instead ([`HostHeap::texture_slots_remapped`]).
+/// Taken once, by the same heap that takes the ranges.
+static OVERFLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
@@ -1018,7 +1057,9 @@ fn stale_rule() -> Rule {
 /// textures there may have arrived, gone, or changed with no descriptor
 /// written. The range is kept for the next texture pass
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
-/// locks held: this locks one mutex of its own and calls nothing.
+/// locks held: this locks one mutex of its own and calls nothing. More
+/// ranges than it keeps: [`OVERFLOWED`], and the pass looks at every placed
+/// slot once.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
@@ -1027,22 +1068,8 @@ pub(crate) fn remapped(at: usize, len: usize) {
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
-    }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
+    note_range(&REMAPPED, &OVERFLOWED, &STALE[2], MOST, start, end);
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -2209,21 +2236,38 @@ impl HostHeap {
     /// went makes the slot null ([`HostHeap::texture_slot_gone`]), and a
     /// texture streamed into the place of another of the same description
     /// is uploaded although no descriptor says so. Slots tables read are
-    /// left to their draws. Returns how many slots it made due.
+    /// left to their draws. After ranges were dropped ([`OVERFLOWED`]) it
+    /// looks at every placed slot once instead: those whose memory is there
+    /// are uploaded again, which is what a dropped range would have done.
+    /// Returns how many slots it made due.
     /// shortcut: the ranges are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
+    /// whose pass runs first takes them, and the flag with them (a title has
+    /// one view heap: with two, the other heap's placed slots are left as
+    /// they showed).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
-        if ranges.is_empty() {
+        // Taken once: set again only by another overflow.
+        let all = OVERFLOWED.swap(false, Relaxed);
+        if ranges.is_empty() && !all {
             return 0;
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            if all {
+                placed.by_slot.keys().copied().collect()
+            } else {
+                ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            }
         };
+        if all {
+            tracing::info!(
+                "remapped ranges overflowed: a look at all {} placed slots",
+                slots.len()
+            );
+        }
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
@@ -2269,24 +2313,57 @@ impl HostHeap {
     /// its host copy exists, so the upload needs no room on the card. A
     /// slot still waiting for its first upload is left as it is: that
     /// upload takes the bytes that are there by then. Slots tables read
-    /// are left to their draws. Counted either way; returns how many slots
-    /// it made due.
+    /// are left to their draws. After ranges were dropped
+    /// ([`PAGE_OVERFLOWED`]) it looks at every placed slot once instead, by
+    /// the same rules. Counted either way; returns how many slots it made
+    /// due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
         let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
-        if ranges.is_empty() {
+        // Taken once: set again only by another overflow. With the due bit
+        // clear (`VICTORY_PAGE_WRITES` unset) nothing is made due either
+        // way: the whole heap is not uploaded again for a write nothing
+        // asked to act on.
+        let all = PAGE_OVERFLOWED.swap(false, Relaxed);
+        if ranges.is_empty() && !all {
             return 0;
         }
-        self.slots_written_under(&ranges, frame, crate::watch::page_writes() & 2 != 0)[2]
+        let counts = self.slots_written_under(
+            if all { None } else { Some(&ranges[..]) },
+            frame,
+            crate::watch::page_writes() & 2 != 0,
+        );
+        if all {
+            tracing::info!(
+                "page-written ranges overflowed: a look at {} placed slots",
+                counts[0]
+            );
+        }
+        counts[2]
     }
 
-    /// [`HostHeap::texture_slots_page_written`] for `ranges` (start, end):
-    /// the slots that held bytes of them, those of them uploaded before,
-    /// and those made due (the latter, if `due`).
-    fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, due: bool) -> [usize; 3] {
+    /// [`HostHeap::texture_slots_page_written`] for `ranges` (start, end), or
+    /// for every placed slot (`None`: ranges were dropped, so any of them may
+    /// hold bytes of one): the slots that held bytes of them, those of them
+    /// uploaded before, and those made due (the latter, if `due`).
+    fn slots_written_under(
+        &self,
+        ranges: Option<&[(u64, u64)]>,
+        frame: u64,
+        due: bool,
+    ) -> [usize; 3] {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
+            match ranges {
+                Some(ranges) => {
+                    ranges
+                        .iter()
+                        .flat_map(|&(start, end)| placed.slots_holding(start, end))
+                        .collect()
+                }
+                None => placed.by_slot.keys().copied().collect(),
+            }
         };
         slots.sort_unstable();
         slots.dedup();
@@ -6728,6 +6805,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
     fn remapped_memory_makes_its_texture_slots_due() {
+        let _journals = journals();
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -6754,6 +6832,219 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    /// The tests that take the two journals ([`REMAPPED`], [`PAGE_WRITTEN`])
+    /// and their flags, one at a time.
+    static JOURNALS: Mutex<()> = Mutex::new(());
+
+    /// Both journals, held for the length of one test: emptied and their
+    /// flags cleared when it starts and again when it ends, so a failed
+    /// assert leaves them as it found them.
+    struct Journals {
+        /// Held until after the clear that ends the test.
+        held: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Journals {
+        fn drop(&mut self) {
+            // (Read, so it is not a field nothing looks at: what is held is
+            // the journal lock itself.)
+            let _ = &self.held;
+            clear_journals();
+        }
+    }
+
+    /// Empties both journals and clears both flags.
+    fn clear_journals() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for ranges in [&REMAPPED, &PAGE_WRITTEN] {
+            ranges.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        for flag in [&OVERFLOWED, &PAGE_OVERFLOWED] {
+            flag.store(false, Relaxed);
+        }
+    }
+
+    fn journals() -> Journals {
+        let held = JOURNALS.lock().unwrap_or_else(|e| e.into_inner());
+        clear_journals();
+        Journals { held }
+    }
+
+    /// A journal that is full drops what it kept, counts it, and sets its
+    /// flag before the journal is refilled: what the pass must see is the
+    /// flag and the one range kept after the drop. No host GPU.
+    #[test]
+    fn a_full_journal_sets_its_flag_and_counts_what_it_dropped() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let ranges = Mutex::new(Vec::new());
+        let flag = AtomicBool::new(false);
+        let dropped = AtomicU64::new(0);
+        let note = |start: u64, end: u64| note_range(&ranges, &flag, &dropped, 4, start, end);
+        // Pages are mapped one after the other: the second widens the first.
+        assert!(!note(0x1000, 0x2000));
+        assert!(!note(0x2000, 0x3800));
+        assert_eq!(*ranges.lock().unwrap(), [(0x1000, 0x3800)]);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert!(!flag.load(Ordering::Relaxed));
+        // Elsewhere, up to the four it keeps: nothing dropped.
+        assert!(!note(0x1_0000, 0x1_1000));
+        assert!(!note(0x2_0000, 0x2_1000));
+        assert!(!note(0x2_5000, 0x2_6000));
+        assert_eq!(ranges.lock().unwrap().len(), 4);
+        assert!(!flag.load(Ordering::Relaxed));
+        // One more: the four go, the new one is kept, and the flag is set.
+        assert!(note(0x3_0000, 0x3_1000));
+        assert_eq!(dropped.load(Ordering::Relaxed), 4);
+        assert!(flag.load(Ordering::Relaxed));
+        assert_eq!(*ranges.lock().unwrap(), [(0x3_0000, 0x3_1000)]);
+    }
+
+    /// The journals keep `MOST` ranges — the number the producers pass — and
+    /// the one that does not fit is what drops them. The producer's own step,
+    /// without a host GPU.
+    #[test]
+    fn a_journal_keeps_the_ranges_its_producers_ask_for() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        // The same number as `remapped` and `page_written`: over 6 frames of
+        // the 5,000 ranges a frame `join` names, a pass that stops running.
+        const MOST: usize = 1 << 15;
+        let ranges = Mutex::new(Vec::new());
+        let flag = AtomicBool::new(false);
+        let dropped = AtomicU64::new(0);
+        let at = |i: usize| 0x7f00_0000_0000u64 + (i as u64) * 0x2000;
+        for i in 0..MOST {
+            let (start, end) = (at(i), at(i) + 0x1000);
+            assert!(!note_range(&ranges, &flag, &dropped, MOST, start, end), "range {i}");
+        }
+        assert_eq!(ranges.lock().unwrap().len(), MOST);
+        assert!(!flag.load(Ordering::Relaxed));
+        assert!(note_range(&ranges, &flag, &dropped, MOST, at(MOST), at(MOST) + 0x1000));
+        assert_eq!(dropped.load(Ordering::Relaxed), MOST as u64);
+        assert_eq!(*ranges.lock().unwrap(), [(at(MOST), at(MOST) + 0x1000)]);
+    }
+
+    /// Ranges dropped from [`REMAPPED`] make every placed slot due once, at
+    /// the pass that takes the journal: the range kept after the drop lies
+    /// under no placed texture, so only the flag can have made them.
+    #[test]
+    fn dropped_remapped_ranges_make_every_placed_slot_due_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _journals = journals();
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        // (By index: the queue hands them out newest write first.)
+        let slots = |at: u64| -> Vec<u32> {
+            let mut due: Vec<u32> =
+                heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect();
+            due.sort_unstable();
+            due
+        };
+        // 64x64 BC7, one mip, at addresses no other test and no title uses.
+        let at = 0x7fec_0000_0000u64;
+        let view = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        assert!(heap.note_buffer(1, Some(&view(at)), false).is_empty());
+        assert!(heap.note_buffer(2, Some(&view(at + 0x10_0000)), false).is_empty());
+        for (index, write) in heap.texture_slots_due(u64::MAX, 8).0 {
+            heap.texture_slot_done(index, write, None);
+        }
+        assert_eq!(slots(u64::MAX), []);
+        // A journal with room for two ranges overflows on the third, all of
+        // them far from the two textures (a smaller `most` stands in for the
+        // 32,768 the producer keeps).
+        let far = at + 0x40_0000;
+        let note = |i: u64| {
+            let (start, end) = (far + i * 0x2000, far + i * 0x2000 + 0x1000);
+            note_range(&REMAPPED, &OVERFLOWED, &STALE[2], 2, start, end)
+        };
+        assert!(!note(0));
+        assert!(!note(1));
+        assert!(note(2));
+        assert!(OVERFLOWED.load(Relaxed));
+        assert_eq!(heap.texture_slots_remapped(50), 2);
+        assert_eq!(slots(50), []);
+        assert_eq!(slots(51), [1, 2]);
+        // Taken once: the pass after it has nothing to do.
+        assert!(!OVERFLOWED.load(Relaxed));
+        assert_eq!(heap.texture_slots_remapped(52), 0);
+        for (index, write) in heap.texture_slots_due(52, 8).0 {
+            heap.texture_slot_done(index, write, None);
+        }
+        // A slot a draw read through a table is left to that draw still: the
+        // drop does not put it in the queue.
+        heap.tabled_in(1, true, 60);
+        assert!(!note(3));
+        assert!(!note(4));
+        assert!(note(5));
+        assert_eq!(heap.texture_slots_remapped(60), 1);
+        assert_eq!(slots(70), [2]);
+    }
+
+    /// Ranges dropped from [`PAGE_WRITTEN`] make every placed slot that was
+    /// uploaded before the write due, as a kept range does — and nothing is
+    /// made due when the due bit is clear (`VICTORY_PAGE_WRITES` unset).
+    #[test]
+    fn dropped_page_written_ranges_make_uploaded_slots_due_only_when_asked() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _journals = journals();
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let at = 0x7feb_0000_0000u64;
+        let view = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        // Both placed and both uploaded before the write: out of the queue.
+        assert!(heap.note_buffer(1, Some(&view(at)), false).is_empty());
+        assert!(heap.note_buffer(2, Some(&view(at + 0x10_0000)), false).is_empty());
+        for (index, write) in heap.texture_slots_due(u64::MAX, 8).0 {
+            heap.texture_slot_done(index, write, None);
+        }
+        // Asked not to act: every placed slot held, two uploaded before, none
+        // made due — counted, as a kept range would count them.
+        assert_eq!(heap.slots_written_under(None, 60, false), [2, 2, 0]);
+        // Asked to: the same two, by the same tail a kept range goes through
+        // (held, uploaded, due).
+        assert_eq!(heap.slots_written_under(None, 50, true), [2, 2, 2]);
+        // Due PAGE_WRITE_AFTER frames on, as a kept range would make them.
+        // (By index: the queue hands them out newest write first.)
+        let slots = |at: u64| -> Vec<u32> {
+            let mut due: Vec<u32> =
+                heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect();
+            due.sort_unstable();
+            due
+        };
+        assert!(!slots(51).contains(&1));
+        assert_eq!(slots(52), [1, 2]);
+        // A slot still waiting for its first upload is left to that upload,
+        // and the dropped journal, taken with the due bit clear, makes
+        // nothing due and still takes its flag.
+        let Some(waiting) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        assert!(waiting.note_buffer(4, Some(&view(at)), false).is_empty());
+        assert_eq!(waiting.slots_written_under(None, 50, true), [1, 0, 0]);
+        let far = at + 0x40_0000;
+        let note = |i: u64| {
+            let (start, end) = (far + i * 0x2000, far + i * 0x2000 + 0x1000);
+            note_range(&PAGE_WRITTEN, &PAGE_OVERFLOWED, &PAGE_WRITES[1], 2, start, end)
+        };
+        assert!(!note(0));
+        assert!(!note(1));
+        assert!(note(2));
+        assert!(PAGE_OVERFLOWED.load(Relaxed));
+        let queued = waiting.texture_slots_due(50, 8).0.len();
+        assert_eq!(waiting.texture_slots_page_written(50), 0);
+        assert!(!PAGE_OVERFLOWED.load(Relaxed));
+        assert_eq!(waiting.texture_slots_due(50, 8).0.len(), queued);
     }
 
     /// A write of no placed texture view forgets the slot in the spans
