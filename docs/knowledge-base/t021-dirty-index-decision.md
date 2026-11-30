@@ -54,13 +54,14 @@ frame the decision:
 The per-range table is keyed `(start, len)` (`copystat.rs:199-203`, `360-370`)
 and is explicitly *not* per copy. run89 makes the difference measurable:
 
-- **291 distinct keys** of more than 50 MiB overlap the target, and **all of
-  them end at `0x948c0000`**, with `len = 0x948c0000 − start` exactly
-  (`0x89ac0000+0xae00000`, `0x89b3de20+0xad821e0`, `0x8b3a1960+0x951e6a0`, …).
-  A set of copies that all happened to end at one address is implausible; a set
-  of *runs of one copy*, split at a gap and taken to the end of its span, is
-  what `update_gap` (`shadow.rs:5191-5219`) produces. So the 291 keys are run
-  windows of one span, not 291 copies.
+- **291 distinct keys** of more than 50 MiB overlap the target (421 keys in
+  all), and **289 of them end at `0x948c0000`**, with `len = 0x948c0000 −
+  start` exactly (`0x89ac0000+0xae00000`, `0x89b3de20+0xad821e0`,
+  `0x8b3a1960+0x951e6a0`, …); the other two end at `0x8f804b30` and `0x8f788e30`
+  and are separate spans. 289 copies that all happened to end at one address is
+  implausible; a set of *runs of one copy*, split at a gap and taken to the end
+  of its span, is what `update_gap` (`shadow.rs:5191-5219`) produces. So the 291
+  keys are run windows of one span, not 291 copies.
 - **Host copies alive: 4,434–4,475** by the end of run89 (median 4,274 over the
   26 windows; 4,459 MB at the last), from 1 at startup. Card-side copies: 101,
   2,933 MB.
@@ -82,15 +83,28 @@ whole-copy path, and this is checkable rather than assumed:
 - the whole-copy path returns before any walk and takes real time for its bytes
   (`shadow.rs:5212-5219`); a 1.37 MB whole copy would show ~0.1-0.3 ms, and
   these rows show 0.00;
-- a row exists only because `Batch::update` ran (`host.rs:9832-9844`), so an
-  epoch-clean skip cannot produce one.
+- a row exists only because `Batch::update` ran (`host.rs:9832-9844`).
 
-What is left is a walk that was entered and selected nothing: `copy_stale`
-visiting an empty set of journal blocks (`shadow.rs:5639-5672`) over a span whose
-written pages all lie outside the run's start. That costs no measurable time,
-and it is 2.3% of rows carrying 0.0 ms. The residual ambiguity — whether such a
-run should have been skipped at all — needs the per-row marker the T021 log
-already asks for, and it cannot change the decision at 0.00 ms a row.
+The most likely source is `Shadow::update`'s **own epoch-clean early return**
+(`shadow.rs:4902-4908`): a run that passed the coarse per-span test, reached
+`Shadow::update`, and found its sub-range provably clean returns `(0, 0, 0)` —
+after `Batch::update` has begun, so the row is still written, with the declared
+span against it and no time. The fine check exists precisely for this case (a
+span the summary can answer for this copy though not for the asking's cut-off),
+and the coarse skip answers 1,425 such spans a frame (§6).
+
+A walk that merely selected nothing is a much weaker candidate, because the run
+reached `Shadow::update` only after `nothing_new_fast` said something *was*
+written in that same span: the walk over that span then has at least one block
+to visit, and the one way round it — the gap split narrowing the span after the
+test — is the exception, not the rule. Two other early returns share the
+signature (in place, dead copy, empty intersection, `shadow.rs:4888-4901`), so
+the class is "returned before any walk", with the epoch the likely member. The
+first draft called all 24 "walks that selected nothing" and that was wrong.
+
+Either way the class is 2.3% of rows at 0.00 ms and does not move the decision.
+The per-row marker the T021 log asks for would separate the returns; it is not
+worth a switch for 0.00 ms a row.
 
 ## 2. Where the 9.035 ms goes
 
@@ -153,14 +167,16 @@ region → piece → block and short-circuiting; the design makes the same desce
 
 ### 3.1 Read cost
 
+Per refresh, both in the same units (7.02 blocks are selected per refresh):
+
 | per refresh of the key | bit set | generation |
 | --- | ---: | ---: |
-| items inspected | 167 bits | 43 piece stamps + 7 dirty pieces × 64 blocks ≈ 491 stamps |
-| cost at ~1-2 ns/item | ≈ 0.2 µs | ≈ 0.5-1.0 µs |
-| per frame (23.8) | ≈ 5 µs | ≈ 12-24 µs |
-| vs the walk it replaces | ≈300 µs/refresh at 305 ns × 985 | same |
+| items inspected | 44 words of a 348-byte bitmap, 7 of them dirty | 43 piece stamps + ≤7 dirty pieces × 64 blocks ≈ 491 stamps |
+| cost at ~1-2 ns/item | ≈ 0.05 µs | ≈ 0.5-1.0 µs |
+| per frame (× 23.8) | ≈ 1.2 µs | ≈ 12-24 µs |
+| vs the walk it replaces | ≈300 µs/refresh (305 ns × 985) | same |
 
-The bit set is cheaper to read, by 8-19 µs/frame — 0.02% of the frame. The
+The bit set is cheaper to read, by ~10-20 µs/frame — 0.02% of the frame. The
 generation's read is still O(what is dirty) rather than O(span), because the
 descent stops at clean pieces: with 7 dirty blocks in at most 7 of the 43
 pieces, it reads 491 stamps, not 2,784.
@@ -170,15 +186,26 @@ pieces, it reads 491 stamps, not 2,784.
 | | bit set | generation |
 | --- | ---: | ---: |
 | notes/frame (all threads) | ≈ 2,500 (1,950 pages found written by the kernel, 384 fault-opened blocks, 144 block-by-block answers, 14 whole) | same |
-| copies covering a page | **≈ 24.4** (4,459 MB of copies over a 182.45 MB span) | 0 |
-| work at note time | ≈ 61,000 bit sets/frame + an interval index over 4,434 live spans | 3 `raise` calls already made by `summarise` |
-| cost at 2-5 ns per set | **122-305 µs/frame** | 0 |
+| copies covering a page | **unmeasured**: ≤ 24.4 (all 4,459 MB of live copies over a 182.45 MB span) and probably near 0.3 | 0 |
+| work at note time | one bit set per covering copy per note + an interval index over 4,434 live spans | 3 `raise` calls already made by `summarise` |
+| cost at 2-5 ns per set, at the 24.4 ceiling | 122-305 µs/frame | 0 |
 | clear | per take, stamp-conditional (a blanket clear loses a note landed between take and clear) | none — the cut-off moves |
 
-So the bit set pays, at note time, **5-20× the generation's entire read cost**,
-and it pays it whether or not any refresh reads. The fan-out is the number that
-was missing when T005 called this design "a 348-byte bitmap": 348 bytes is the
-*state*, and ~24 covering copies per note is the *price*.
+The fan-out is the number that was missing when T005 called this design "a
+348-byte bitmap": 348 bytes is the *state*, and the covering-copy count is the
+*price*. **It is not measured, and the range is wide.** 24.4 is only the
+arithmetic ceiling — every live copy byte overlapping this span, which cannot be
+true, since the census separates 3,392 MB of the 4,459 MB as "windows outside
+buffers". If only buffer-resident copies overlap the heap, the floor is nearer
+**0.3** copies per page. At 0.3 the note cost is ~1.5-4 µs/frame and the bit set
+wins on every column; at 24.4 it is 122-305 µs and loses. Nothing in run89
+measures which, and a note-side fan-out counter does not exist.
+
+So the bit set is **not** rejected on a measured 5-20× cost. It is rejected on
+what does not depend on the number: it needs a span index over 4,434 live copies
+maintained as copies come and go, its clear must be stamp-conditional, and a
+copy the index misses loses a write silently. Those are new invariants; the
+generation has none of them, at any fan-out.
 
 ### 3.3 Fallback semantics
 
@@ -187,20 +214,36 @@ between two notes, or missed by the span index) silently loses a write, and the
 clear must be conditional on the take stamp or it loses a note in the window
 between take and clear.
 
-Generation: **no fallback tier at all.** Every note is already page-granular —
-`Journal::note` (`watch.rs:114-130`) is called with a page and its parts, whether
-the caller is a kernel asking, a guard answer, a fault, a remap
-(`title_memory_remapped`, `watch.rs:5953-5960`, via `open`, `watch.rs:5177-5180`)
-or an unmap (`watch.rs:5965-5990`). A whole-span invalidation is therefore not a
-special case: it is 2,784 ordinary notes raising 2,784 stamps, and the next
-refresh correctly finds 2,784 dirty blocks. Nothing can be missed, because the
-read is of the same stamps the note writes — there is no second structure to
-disagree with the first.
+Generation: **three tiers, and the design changes only the first.** An earlier
+draft claimed there was no fallback tier at all; that was wrong, and the tiers
+are worth stating because two of them are the existing fallbacks and must stay
+exactly as they are:
 
-The one residual fallback the generation inherits is the one `untouched` already
-has: a span outside the summary's coverage (past `BLOCKS_MAX`, `watch.rs:87-95`)
-answers "unknown" and the walk falls back to the journal's `written` set. The
-heap's blocks are at index ~35,200 of 1,048,576, so this fires never here.
+1. **Notes are page-granular.** `Journal::note` (`watch.rs:114-130`) takes one
+   page and its parts, from a kernel asking, a guard answer, a fault, or a
+   mapping change. A mapping change notes its whole range as `WHOLE` in
+   `views_changed` (`watch.rs:770-795`) — **only when `views_whole()`**
+   (`watch.rs:616-620`, `VICTORY_VIEW_WATCH_ALL=1`); otherwise it opens the range
+   (`open`, `watch.rs:5177-5180`) and leaves the blocks not clean, so the next
+   asking counts them written through the guards. Either way the pages reach the
+   journal, and a whole-span invalidation is 2,784 ordinary notes rather than a
+   special case — visible to the collector, never silently dropped.
+2. **A span the summary cannot answer falls back to today's list.** Past
+   `BLOCKS_MAX`/`PIECES_MAX`/`REGIONS_MAX` (`watch.rs:86-95`), with no entry for
+   the span, or with the summary off, the collector must return "unknown" and
+   the walk must use the journal's `written.range(first..last)` exactly as today.
+   **It must never return an empty list for an unknown span**: with the summary
+   off `block_last` is all zeros, and an empty collection would copy nothing and
+   leave the card stale — the one failure mode this change could introduce.
+3. **`writes()` returning `None` still whole-copies.** Memory that is not
+   write-watched and not a view takes `shadow.rs:5192-5220`
+   (`self.copy(from, to)`), unchanged by this design. That path is also where the
+   `VICTORY_ASK_KNOWN` class lands for unguarded ranges (`writes`,
+   `watch.rs:1388-1392`): askings not made because the kernel would refuse.
+
+So the design's claim is narrower than "no fallback": it adds no *new* fallback
+and no new structure that could disagree with the journal. What it replaces is
+only the list the sparse walk is fed.
 
 ## 4. How often a whole-range invalidation actually happens
 
@@ -217,19 +260,30 @@ all 2,784 blocks of the span had been noted, every later refresh would visit
 - Mapping activity: 390 views/s mapped and 900/s unmapped, 76,225 views alive,
   161,305 alias pages (xmem counters). At 11.2 fps that is ~80 unmaps and ~35
   maps per frame.
-- Kernel refusals (`ask_known`, `told_refused`) contributed **0**: 0 refused
-  askings in all 128 asking lines (max 0), so this class has no rate to price.
+- The `VICTORY_ASK_KNOWN` class is **not** zero and was misread in the first
+  draft. "0 of them refused" is the kernel refusing an asking it was given;
+  "**not made as the kernel would refuse**" is a different counter and runs at
+  **246/frame median (max 284)** in run89's 128 asking lines. Each of those is
+  an asking skipped over a placeholder reservation (`told_refused`,
+  `watch.rs:1388-1392`), which for an unguarded range returns `None` and takes
+  the whole-copy path (`shadow.rs:5192-5220`) — i.e. it is already a whole copy
+  today and stays one. Its bytes are not attributed per range, so it is a real,
+  uncounted share of the frame's copy traffic; it is not a new cost the index
+  introduces, and it cannot lose a write.
 - What is *not* bounded: the bytes per mapping event, which no counter reports.
   A partial invalidation of the span is therefore bounded only by §4.1's
   tolerance, not by a measurement.
 
 ### 4.1 The sweep
 
-Model, with `f` the fraction of the key's refreshes that find the whole span
-dirty (2,784 visits instead of ~491 stamp reads), using the measured per-visit
-and per-copy costs and the same 167 copied blocks in both branches:
+Per frame, with `n = 23.8` refreshes, `f` the fraction of them that find the
+whole span dirty, 491 stamps or 2,784 visits per refresh, and the same 167.05
+copied blocks in both branches:
 
-    T(f) = (1 − f) · (491 stamps + 167 copies) + f · (2,784 visits + 167 copies)
+    T(f) = n · [ (1 − f) · 491 · c_stamp + f · 2,784 · c_visit ] + 167.05 · c_copy
+         = (1 − f) · (0.018 + 2.32) + f · (20.21 + 2.32)   ms   [c_stamp 1.5 ns,
+                                                                c_visit 305 ns,
+                                                                c_copy 13.9 µs]
 
 | f | modelled ms/frame at 305 ns/visit, 13.9 µs/copied block |
 | ---: | ---: |
@@ -251,76 +305,103 @@ design wins below `f ≈ 0.33`, which is worth stating three ways:
   span — would be ~10× that tolerance and would erase the win. It is not
   observed, and it would leave the permanent signature above.
 
-The bit set has the same curve plus its 122-305 µs of note work, so its
-break-even is slightly worse.
+The bit set has the same curve plus its note work — anywhere from ~1.5 µs to
+305 µs/frame depending on the fan-out (§3.2) — so its break-even is worse in
+proportion.
 
 ## 5. Verdict
 
 **GO for T006, design: per-page generation stamps** — extend `untouched` to
-collect blocks, feed `walk_stale` from that list, add no state, clear nothing.
+collect blocks, feed `walk_stale`'s named list from the collection, add no state,
+clear nothing.
 
-Bounded to: the 174 MiB key; the measured addressable cost of 3.3-6.7 ms/frame
-(§2); correctness unchanged for every write class in T005 §6, since the read
-consumes the same stamps the notes raise.
+Bounded to: the 174 MiB key; an addressable cost of **3.3-6.7 ms/frame, bounded
+and not measured** (§2 — the visit/copy split is not identified); correctness
+unchanged for every write class in T005 §6, since the read consumes the same
+stamps the notes raise.
 
-Not selected: the bit set. Its read is 8-19 µs/frame cheaper and its note-side
-fan-out is 120-305 µs/frame, it needs a new span index over 4,434 live copies,
-and its clear is a correctness hazard that the generation does not have.
+Not selected: the bit set — on invariants, not on a cost that is measured. Its
+read is 8-19 µs/frame cheaper; its note-side fan-out is **unmeasured** anywhere
+between ~0.3 and 24.4 covering copies per page (24.4 is only the arithmetic
+ceiling), so its note cost is anywhere from ~1.5 µs to ~305 µs/frame. What does
+not depend on that number is that it needs a span index over 4,434 live copies
+kept correct as copies come and go, a stamp-conditional clear, and it loses a
+write silently if the index misses a copy. The generation has no new structure
+at note time, nothing to clear, and nothing to miss.
 
 **On the rule as written.** The instruction was to take the generation only if
 its read-time cost *and* fallback semantics are superior. Fallback semantics:
-yes, decisively (§3.3). Read-time: no, not in isolation — 491 stamps against 167
-bits, ~8-19 µs/frame worse. The design is proposed on total cost (≈ 5-20× cheaper
-than the bit set) and on having no new invariant, not on the isolated read
-constant. If the owner reads the rule strictly, the bit set is the compliant
-answer and the difference is 120-305 µs/frame of note work against a new
-write-side structure; that trade is stated here so it can be overruled in one
-line rather than discovered in review.
+yes — it adds no fallback and no structure that can disagree with the journal
+(§3.3). Read-time: no, not in isolation — 491 stamps against 167 bits, 8-19
+µs/frame worse, and that comparison is 0.02% of the frame in either direction.
+If the owner reads the rule strictly and wants the measured-cheaper read, the bit
+set is the compliant answer and its price is the fan-out index and its
+invariants; the note cost cannot be priced until a fan-out counter exists. That
+trade is stated here so it can be overruled in one line.
 
 ## 6. Conditions the GO rests on
 
-1. **The summary is kept on.** `summarised()` is `VICTORY_REFRESH_EPOCH ||
-   VICTORY_EPOCH_VERIFY` (`watch.rs:2343-2353`) — **off in run89**. With it off,
-   `block_last` is never raised and the generation read has nothing to read. So
-   T006 must either keep the summary on permanently or raise the stamps
-   unconditionally. Cost: three `raise` calls per note (~2,500/frame, ~15-40 µs)
-   and the arrays' memory (< 300 KB for this span at index 35,200; the arrays
-   grow only to the highest unit touched).
-2. **Turning the summary on does not already do the job.** It would let
-   `nothing_new_fast` skip a run whole. In run89 that would have removed the
-   rows that already cost 0.00 ms (the 24 of §1.2, ~2% of rows; two of them are
-   spans inside the heap's address range). The 18 world rows all visit > 0
-   blocks, so the skip cannot answer them. The baseline for T006 stays ~9.0 ms;
-   the existing feature is a precondition, not a substitute.
-3. **Equality with the walk.** The collected set must equal what the sparse walk
-   visits today, block for block, including the parts (`parts_written`), a range
-   taken whole (`ranged`), and never-taken blocks (`never_taken`,
-   `shadow.rs:5308`, used at `shadow.rs:5646-5650`). This is a test, not a
-   hope — see §7.
+1. **The summary stays on in production — it already is.** `summarised()` is
+   `VICTORY_REFRESH_EPOCH || VICTORY_EPOCH_VERIFY` (`watch.rs:2343-2353`);
+   `VICTORY_REFRESH_EPOCH=1` is set by `run-victory-direct.sh:59` and documented
+   as the default (`README.md:162`), and the trace says so in the line's own
+   text: `refresh epochs per frame (VICTORY_REFRESH_EPOCH=1, verified 0)`. So
+   `block_last` is already being raised and the arrays' memory is already paid;
+   the condition is that this stays a production default, not a flag a future
+   run can drop. The extra cost the design adds at note time is zero.
+2. **The baseline already contains the skips, so the gain is measured over
+   them.** run89 answers **1,425 spans/frame clean by the summaries (3,416.3 MB)
+   with 0 disagreements since the start**, and run88/run84 did the same (1,195 /
+   1,252 spans). The 9.035 ms of §1 is what is left *after* that: the 18 world
+   rows all have blocks to visit, so the coarse skip cannot answer them. The
+   collector is the same mechanism one level finer, and its delta must be read
+   against this 9.035 ms baseline — not against a no-summary baseline, which no
+   measured run has.
+3. **Same runs, copies and bytes — and strictly fewer visits.** The collector
+   must produce exactly the runs, copies and bytes the journal-fed walk produces
+   today, with a strictly smaller visited set. It replaces **only** the named
+   list (`journal.written.range`, `shadow.rs:5649-5650`); `walk_stale` keeps its
+   never-taken arm (`never_taken`, `shadow.rs:5308`, merged at
+   `shadow.rs:5646-5653`) unchanged, because a block never taken is stale
+   whether or not the journal has a note for it.
 4. **The whole-span rate stays 0.** Monitor visits/refresh for the key: a jump
    to ~2,784 means a whole-span invalidation and re-opens the decision.
 
 ## 7. The smallest remaining falsifiable test
 
-No game, no production counter:
+No game, no production counter. The first three are obligations on the
+implementation, not just tests, because each is a way the collector can be
+quietly wrong:
 
-1. **Equality (unit).** Extend `every_refresh_of_a_random_sequence_finds_the_same_blocks`
-   (`shadow.rs:5444`) to the collector: over random write sequences, the
-   collector's list must yield the same runs and the same bytes as the
-   journal-fed walk. The existing test already compares the sparse and full
-   walks this way; the collector is a third arm.
-2. **Coverage (unit).** For a random note sequence, every block whose
-   `block_last > since` must appear in the collector's list, and no other; and a
-   block taken at stamp `now` must not reappear until a newer note.
-3. **Coarse notes (unit).** A `WHOLE` note over the span, a remap note and an
-   unmapping note must each make every page of the range collectable — the
-   §3.3 claim, tested rather than argued.
-4. **Replay (local benchmark).** Replay the measured shape — 2,784 blocks, 985
+1. **One journal acquisition.** The collector must be produced inside the *same*
+   `journal_mut()` acquisition as the asking's `next_asking()` and its notes
+   (`writes`, `watch.rs:1456-1463`), so a note that lands afterwards takes a
+   greater stamp than the asking's and is picked up by the next refresh rather
+   than lost. A collector built from a second read of the journal reopens the
+   window between take and collect.
+2. **The exact cutoff.** The cutoff is per block and is the same `taken` the walk
+   uses: `max(copied.pages[block], ranged)` (`shadow.rs:5611-5613`). `ranged`
+   alone over-collects (safe, slower); `copied.pages` alone misses a range taken
+   whole (unsafe). Test both directions on a copy with a range note.
+3. **`again_at` only what was copied.** `parts_written(&again_at)` and
+   `by_parts` (`shadow.rs:5690-5692`) must keep being driven by the pages the
+   walk actually took — the collector deciding not to visit a page must keep it
+   out of `again_at`, or the 4 KiB parts of a page nobody copied will be asked
+   about.
+4. **Equality (unit).** Extend `every_refresh_of_a_random_sequence_finds_the_same_blocks`
+   (`shadow.rs:5444`) to a third arm: over random write sequences the collector's
+   walk must yield identical runs, copies and bytes, and a visited count no
+   larger and strictly smaller at least once.
+5. **Never empty when unknown (unit).** With the summary off, a span past the
+   arrays, or no entry for the span, the collector must hand back the journal's
+   own list — assert it never returns an empty list where `written` has entries,
+   and never copies nothing for a stale block.
+6. **Replay (local benchmark).** Replay the measured shape — 2,784 blocks, 985
    ever-noted, 7 dirty per refresh, 23.8 refreshes — through the collector and
    through today's `written.range` path, and report ns/refresh for both. The GO
    holds only if the collector's per-refresh time is at or below the copy floor
-   (2.3-5.7 ms/frame for the copies, §2) plus ≤ 0.3 ms/frame of enumeration.
-5. **One A/B run (owner's green light, T017's protocol).** The visit counter
+   (2.3-5.7 ms/frame, §2) plus ≤ 0.3 ms/frame of enumeration.
+7. **One A/B run (owner's green light, T017's protocol).** The visit counter
    must fall from 22,007 to ~170 per frame and the per-range ms from 9.0 to the
    copy floor. Anything less falsifies the model in §4.1, not the design.
 
@@ -340,21 +421,24 @@ census window, which is not measurable in these numbers.
 
 1. **The split between visiting and copying is not identified** (§2); the 37-74%
    range is the honest bound, and the low end rests on one 20.9-block row.
-2. **The bit set's note cost is modelled, not measured** (2-5 ns per set over
-   ~61,000 sets/frame). If the real cost were 20× lower, its total would fall
-   under the generation's and §5's tie-break would need redoing. The fan-out
-   count (24.4) is measured; the per-set cost is not.
+2. **The bit set's note cost is unknown by two orders of magnitude**, because
+   both its factors are: the fan-out is anywhere from ~0.3 to 24.4 covering
+   copies per page (24.4 is the arithmetic ceiling, not a measurement), and the
+   per-set cost is modelled at 2-5 ns. That is why §5's choice rests on
+   invariants rather than cost, and why a fan-out counter beside the note would
+   be the first thing to add if the bit set were ever revisited.
 3. **No per-span remap/unmap counter exists.** §4 bounds the effect from the
    permanence of a whole-span note and from the mapping totals, not from a count
    of events that touched these 174 MiB. If T006 lands, one address-keyed
    counter beside `title_memory_remapped` would close this.
-4. **run89 ran with the summary off**, so the 9.035 ms is the no-summary cost.
-   §6.2 argues the summary's skip would not have removed it, from the 24 zero
-   rows; that is an argument from the data, not a measurement with the switch on.
+4. **run89 ran with the summary on** — 1,425 spans/frame answered clean (3,416
+   MB), 0 disagreements — so the 9.035 ms already contains those skips and the
+   T006 delta is what remains after them (§6.2). An earlier draft had the switch
+   off and the baseline wrong; the trace's own line settles it.
 5. **T006 stays bounded**: only this key, only the read path. The exact-store
    journal is still NO-GO for the reasons T005 §9 gives (it cannot remove the
    fault it runs from, its coverage is unmeasurable, and physical-page views
    cannot be write-watched). Nothing here reopens it.
-6. **No FPS claim.** The 3.3-6.7 ms is a per-range measurement; whether it moves
+6. **No FPS claim.** The 3.3-6.7 ms is a per-range bound; whether it moves
    the frame depends on the refresh barrier and on the GPU side, neither of which
    this note touches.
