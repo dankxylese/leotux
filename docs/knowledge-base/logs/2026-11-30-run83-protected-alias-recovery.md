@@ -65,5 +65,10 @@ step for a census containing only the fault view, and no double open/count if a
 future caller supplies a multi-segment fault range. The full gate and
 diagnostics build were rerun after those changes.
 
-Runtime validation is still required. No new run is launched without the
-user's green light.
+Run84 validated `72dce458` in gameplay. It reached the same point where the
+user ends the other stable runs and was then closed normally: unit result
+`success`, exit status 0, no unhandled exception, and no descriptor-copy loss.
+The user judged performance at the best-run level, perhaps more stable, with no
+major improvement. Treat this as a correctness/stability fix at performance
+parity, not a new performance win. Artifacts and the saved unit journal are in
+`run-dirs/leotux-run84/`.
