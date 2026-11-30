@@ -1897,14 +1897,16 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         let copied = unsafe { crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize) };
         // SAFETY: as above.
         #[cfg(not(windows))]
-        let copied = unsafe {
+        unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize);
-            true
-        };
+        }
+        #[cfg(windows)]
         if copied {
             for i in 0..u64::from(count) {
                 mirror(dst + i * step);
             }
+        } else {
+            crate::watch::lost("descriptor copy", dst as usize, len as usize);
         }
     }
 }

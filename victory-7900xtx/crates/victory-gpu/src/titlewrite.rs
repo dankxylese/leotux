@@ -178,37 +178,55 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
 /// copied; a false answer means the caller must not mirror a partial record.
 ///
 /// # Safety
-/// `[from, from + n)` and `[to, to + n)` are the title's.
+/// `[from, from + n)` and `[to, to + n)` are the title's. Both ranges must be
+/// readable for the optional same-record comparison. An unwritable destination
+/// is reported as `false`, not faulted through an unregistered host memcpy.
 pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) -> bool {
-    // SAFETY: by the caller.
-    unsafe {
-        let there = || std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n);
-        if crate::toggled!("VICTORY_SAME_RECORDS") && there() {
-            add(8);
-            return true;
-        }
-        if n == 0 {
-            return true;
-        }
-        if !copies_on() {
-            // This is OUR host copy, not a title store. A raw std::ptr::copy
-            // faults in an unregistered memcpy and gets title-store fail-closed
-            // semantics; a partially opened descriptor copy then crashes the
-            // process (run82). The registered copy takes its failing exit and
-            // reports false instead. Overlapping copies still need memmove.
-            if !overlap(to as usize, from as usize, n) && crate::safecopy::on() {
-                return crate::safecopy::copy(to, from, n);
-            }
-            std::ptr::copy(from, to, n);
-            return true;
-        }
-        if !crate::watch::guards_any(to as usize, n) || overlap(to as usize, from as usize, n) {
-            std::ptr::copy(from, to, n);
-            return true;
-        }
-        in_pieces(to as usize, n, |_, _, _| false, |at, offset, len| std::ptr::copy_nonoverlapping(from.add(offset), at as *mut u8, len));
-        true
+    if n == 0 {
+        return true;
     }
+    // SAFETY: the caller promises readable ranges for this comparison.
+    let there = || unsafe { std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n) };
+    if crate::toggled!("VICTORY_SAME_RECORDS") && there() {
+        add(8);
+        return true;
+    }
+    // A true overlap needs memmove, not the forward safe copy. Going through a
+    // temporary keeps that meaning while BOTH halves remain fail-safe. Two
+    // disjoint ranges in one 64 KiB block are not an overlap and take the
+    // ordinary registered copy; page-granular overlap tests would send those
+    // back through raw memcpy (the residual run82 crash path).
+    if ranges_meet(to as usize, from as usize, n) {
+        let mut temporary = vec![0u8; n];
+        // SAFETY: the temporary is writable for `n`; the source is the caller's.
+        if !unsafe { copy_without_fault(temporary.as_mut_ptr(), from, n) } {
+            return false;
+        }
+        // SAFETY: the destination is the caller's; the temporary is readable.
+        return unsafe { copy_without_fault(to, temporary.as_ptr(), n) };
+    }
+    // SAFETY: disjoint title ranges as promised by the caller.
+    unsafe { copy_without_fault(to, from, n) }
+}
+
+/// Copy host bytes into title memory without an unregistered host memcpy.
+/// The usual path is the registered assembly; its documented kernel fallback
+/// applies when `VICTORY_SAFE_COPY=0`, rather than reintroducing a raw fault.
+unsafe fn copy_without_fault(to: *mut u8, from: *const u8, n: usize) -> bool {
+    if crate::safecopy::on() {
+        // SAFETY: as the caller; the registered copy has a failing exit.
+        return unsafe { crate::safecopy::copy(to, from, n) };
+    }
+    use windows_sys::Win32::System::{Diagnostics::Debug::WriteProcessMemory, Threading::GetCurrentProcess};
+    let mut written = 0;
+    // SAFETY: the system validates the title ranges and reports a partial copy.
+    unsafe { WriteProcessMemory(GetCurrentProcess(), to.cast(), from.cast(), n, &mut written) != 0 && written == n }
+}
+
+/// Whether two non-empty byte ranges meet, unlike [`overlap`]'s deliberate
+/// block-granular alias test for title imports.
+fn ranges_meet(to: usize, from: usize, n: usize) -> bool {
+    to < from.saturating_add(n) && from < to.saturating_add(n)
 }
 
 /// Whether the two ranges meet, if only in a block (of which only one might
@@ -493,5 +511,19 @@ mod tests {
         assert_ne!(unsafe { VirtualProtect(page, 4096, PAGE_READWRITE, &mut old) }, 0);
         assert!(unsafe { put(page.cast::<u8>(), source.as_ptr(), source.len()) });
         assert_eq!(unsafe { std::slice::from_raw_parts(page.cast::<u8>(), source.len()) }, &source);
+        // Same block, disjoint ranges: not an overlap, so this must still use
+        // the registered copy and report the read-only destination safely.
+        assert_ne!(unsafe { VirtualProtect(page, 4096, PAGE_READONLY, &mut old) }, 0);
+        assert!(!unsafe { put(page.cast::<u8>(), page.cast::<u8>().add(64), 32) });
+        // A real overlap goes through a temporary and keeps memmove semantics.
+        assert_ne!(unsafe { VirtualProtect(page, 4096, PAGE_READWRITE, &mut old) }, 0);
+        let before: Vec<u8> = (0..128).map(|v| v as u8).collect();
+        unsafe { std::ptr::copy_nonoverlapping(before.as_ptr(), page.cast::<u8>(), before.len()) };
+        let mut expected = before.clone();
+        for i in 0..64 {
+            expected[16 + i] = before[i];
+        }
+        assert!(unsafe { put(page.cast::<u8>().add(16), page.cast::<u8>(), 64) });
+        assert_eq!(unsafe { std::slice::from_raw_parts(page.cast::<u8>(), 80) }, &expected[..80]);
     }
 }
