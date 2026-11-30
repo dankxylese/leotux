@@ -555,17 +555,17 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Test only: the pages the kernel is to be said to have found written in a
-/// span (page numbers), for [`kernel_written`] and so for [`writes`], and the
-/// journal's summaries kept — the state a run is in (`VICTORY_REFRESH_EPOCH=1`;
-/// `docs/knowledge-base/t021-dirty-index-decision.md` 6.1).
-///
-/// Nothing of a collector is here and nothing a run does: it is the answer the
-/// kernel gives an asking, so the notes [`writes`] makes of it, the summaries
-/// those raise and the list it hands the walk are the ones a run's are. (A
-/// collector of the summaries must answer "unknown" and fall back while they
-/// are not kept — 3.3 — which is what every test process would answer without
-/// this.)
+// Test only: the pages the kernel is to be said to have found written in a
+// span (page numbers), for [`kernel_written`] and so for [`writes`], and the
+// journal's summaries kept — the state a run is in (`VICTORY_REFRESH_EPOCH=1`;
+// `docs/knowledge-base/t021-dirty-index-decision.md` 6.1).
+//
+// Nothing of a collector is here and nothing a run does: it is the answer the
+// kernel gives an asking, so the notes [`writes`] makes of it, the summaries
+// those raise and the list it hands the walk are the ones a run's are. (A
+// collector of the summaries must answer "unknown" and fall back while they
+// are not kept — 3.3 — which is what every test process would answer without
+// this.)
 #[cfg(test)]
 thread_local! {
     /// (First page, past the last, the pages found written): [`armed_asks`].
