@@ -5187,10 +5187,27 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
         return (0, false, Vec::new(), false);
     }
     let one = open_one_view();
-    // (Only a range with a block guarded together with the other views of its
-    // page needs the step: it is the one whose other views are another shard's
-    // state.)
-    let _views = views_step_over(first, last);
+    // Only an unbookmarked title fault needs the alias census. Read its own
+    // protection and recovery record in ONE shard-lock pass; a recorded fault
+    // stays with the established all-view recovery.
+    let alias_candidate = fault.is_some_and(|block| {
+        let g = Guards::lock(shard_of(block));
+        !g.protected.contains(block) && !g.desynced.contains(&block)
+    });
+    let fault_aliases = if alias_candidate {
+        crate::inplace::pages_of(fault.expect("title fault") * BLOCK)
+    } else {
+        Vec::new()
+    };
+    // A census-proven alias needs the same serialization as a bookkeeping one:
+    // cover_here must not mark an alias clean between our invalidation and the
+    // give-back. Reuse the census below instead of discovering it unlocked in
+    // the middle of the open.
+    let _views = if fault_aliases.is_empty() {
+        views_step_over(first, last)
+    } else {
+        Some(ViewsStep::take())
+    };
     let mut here = 0;
     let mut faulted = false;
     let mut fault_back = false;
@@ -5211,16 +5228,9 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             }
             (mine, told)
         };
-        // A view made read-only through an alias can have no `aliased` entry
-        // of its own (a view mapped anew after the guard's bookkeeping). For a
-        // title fault with no recovery record, the physical-page census is
-        // also a source of aliases. A recorded fault stays with the all-view
-        // recovery that knows its refusal.
-        let alias_fault = fault.filter(|block| {
-            !mine.contains(block) && !Guards::lock(shard_of(*block)).desynced.contains(block)
-        });
-        if let Some(block) = alias_fault {
-            told.extend(crate::inplace::pages_of(block * BLOCK).into_iter().map(|other| other / BLOCK));
+        let alias_fault = fault.filter(|_| alias_candidate).filter(|block| !mine.contains(block));
+        if alias_fault.is_some() {
+            told.extend(fault_aliases.iter().map(|other| other / BLOCK));
         }
         told.sort_unstable();
         told.dedup();
@@ -5242,38 +5252,39 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
         }
         // (The answer counts this range's blocks, not aliases opened with
         // them; `open` can reach views at other addresses below.)
-        let range = mine.clone();
+        let mut range = mine.clone();
         let mut open: Vec<usize> = mine;
-        if !one {
-            // (And opened where we hold them read-only: a write through any
-            // view of the page is this memory written.)
-            for (shard_of_block, group) in by_shard(told.clone()) {
+        let proof_fault = alias_fault.filter(|block| !open.contains(block));
+        let mut protected_alias = false;
+        if !one || proof_fault.is_some() {
+            // One pass over the groups: all-view opens every protected alias;
+            // one-view only takes the alias's protected ENTRY as proof. A bit
+            // alone is set before the protection call and is not proof enough.
+            for (shard_of_block, group) in by_shard(told) {
                 let g = Guards::lock(shard_of_block);
-                open.extend(group.into_iter().filter(|block| g.protected.contains(*block)));
+                if let Some(block) = proof_fault {
+                    protected_alias |= group.iter().any(|other| *other != block && g.protected.contains(*other));
+                }
+                if !one {
+                    open.extend(group.into_iter().filter(|block| g.protected.contains(*block)));
+                }
             }
-            open.sort_unstable();
-            open.dedup();
         }
-        // A protected alias proves this page is guarded. In one-view mode its
-        // entry stays protected and only the fault view is opened; in all-view
-        // mode the aliases above are opened too. With no protected alias this
-        // adds nothing, so a page the title made read-only itself is declined.
-        if let Some(block) = alias_fault.filter(|block| !open.contains(block)) {
-            let protected_alias = if one {
-                told.iter().copied().filter(|&other| other != block).any(|other| {
-                    Guards::lock(shard_of(other)).protected.contains(other) || PROTECTED.all(other, other + 1)
-                })
-            } else {
-                open.iter().any(|&other| other != block)
-            };
-            // Any recovery record on the page puts this back under the
-            // established all-view path; a one-view open must not bypass it.
-            let recorded = told.iter().any(|&each| Guards::lock(shard_of(each)).desynced.contains(&each));
-            if protected_alias && !recorded {
+        // A protected alias proves this page is guarded. One-view mode leaves
+        // that alias protected; all-view opened it above. With no protected
+        // alias this adds nothing, so title-owned read-only memory is declined.
+        if let Some(block) = proof_fault {
+            if protected_alias {
                 open.push(block);
-                open.sort_unstable();
+                // This block IS in the caller's range, unlike an alias opened
+                // incidentally: count its give-back for journaling/metrics.
+                range.push(block);
             }
         }
+        open.sort_unstable();
+        open.dedup();
+        range.sort_unstable();
+        range.dedup();
         #[cfg(feature = "diagnostics")]
         ALIASES[1].fetch_add(open.len().saturating_sub(mine_len) as u64, std::sync::atomic::Ordering::Relaxed);
         for (shard_of_block, group) in by_shard(open) {
@@ -9906,40 +9917,43 @@ mod tests {
 
     /// A view can be read-only through a protected alias while having no bit,
     /// entry, or alias bookkeeping of its own. The physical-page census must
-    /// find that proof. One-view mode opens the fault view and leaves the
-    /// protected alias alone.
+    /// find that proof. One-view mode opens only the fault view; all-view mode
+    /// opens the protected alias too. The in-range fault counts as opened.
     #[test]
     fn a_write_through_an_alias_not_in_the_guard_set_is_opened() {
         let _seams = seams::armed();
-        let (section, whole, other) = two_views_of_one_page();
-        let _views = Views::take(section, &[(whole, 2 * BLOCK), (other, BLOCK)]);
-        // `other` and the second page of `whole` are the two addresses of one
-        // physical page; the first page is not part of this test.
-        let view = whole + BLOCK;
-        assert!(guard(other, other + BLOCK).is_some());
-        assert!(!writable(view) && !writable(other));
-        let block = view / BLOCK;
-        for each in [block, other / BLOCK] {
-            let mut g = Guards::lock(shard_of(each));
-            alias_forgotten(&mut g, each);
+        for one in [true, false] {
+            seams::arm_open_one_view(one);
+            let (section, whole, other) = two_views_of_one_page();
+            let _views = Views::take(section, &[(whole, 2 * BLOCK), (other, BLOCK)]);
+            // `other` and the second page of `whole` are two addresses of one
+            // physical page; the first page is not part of this test.
+            let view = whole + BLOCK;
+            assert!(guard(other, other + BLOCK).is_some());
+            assert!(!writable(view) && !writable(other));
+            let block = view / BLOCK;
+            for each in [block, other / BLOCK] {
+                let mut g = Guards::lock(shard_of(each));
+                alias_forgotten(&mut g, each);
+            }
+            {
+                let mut g = Guards::lock(shard_of(block));
+                g.protected.remove(block);
+                g.clean.remove(block);
+                g.desynced.remove(&block);
+                PUBLISHED.clear(block);
+                PROTECTED.clear(block);
+            }
+            assert!(crate::inplace::pages_of(view).contains(&other), "the census lost the physical alias");
+            assert!(Guards::lock(shard_of(other / BLOCK)).protected.contains(other / BLOCK));
+            assert!(!Guards::lock(shard_of(block)).desynced.contains(&block));
+            let (opened, noted, _, refused) = open_fault(view, view + 1, Some(block), false);
+            assert_eq!(opened, 1, "the in-range fault view is counted as opened");
+            assert!(!refused, "the give-back was not refused");
+            assert!(noted, "the protected alias did not bring the fault view back");
+            assert!(writable(view));
+            assert_eq!(writable(other), !one, "the configured view mode was not preserved");
         }
-        {
-            let mut g = Guards::lock(shard_of(block));
-            g.protected.remove(block);
-            g.clean.remove(block);
-            g.desynced.remove(&block);
-            PUBLISHED.clear(block);
-            PROTECTED.clear(block);
-        }
-        assert!(crate::inplace::pages_of(view).contains(&other), "the census lost the physical alias");
-        assert!(Guards::lock(shard_of(other / BLOCK)).protected.contains(other / BLOCK));
-        assert!(PROTECTED.all(other / BLOCK, other / BLOCK + 1));
-        let (opened, noted, _, refused) = open_fault(view, view + 1, Some(block), false);
-        assert_eq!(opened, 0, "the fault view is not in the caller's protected range");
-        assert!(!refused, "the give-back was not refused");
-        assert!(noted, "the protected alias did not bring the fault view back");
-        assert!(writable(view));
-        assert!(!writable(other), "one-view mode leaves the other protected view alone");
     }
 
     /// A view the all-view open does not hold read-only may be writable at its
