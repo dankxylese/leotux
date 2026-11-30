@@ -115,8 +115,9 @@ The 0.6 ms figure is **not** usable as a forecast at today's refresh count:
 costs. Either fewer `guard()` calls are made per refresh than refreshes happen
 (the `published` bit path, `watch.rs:2326`, answers some with no call at all) or
 the call is cheaper than run 58's; the traces cannot say which. The
-`walk_stale()` figure is consistent with the live counters only as an all-copies
-total — §5 says what the live number is and why it cannot be read per copy.
+`walk_stale()` figure is a full-scan-era count for that heap
+(66,406 = 23.85 × 2,784), not corroboration of today's sparse-walk totals —
+§5 says what the live number is and why it cannot be read per range key.
 
 ### 2.3 The shards agree, which is corroboration and not attribution
 
@@ -194,12 +195,12 @@ one copy's runs. They must not be added.
 | time / frame | 6.78 ms (max 7.92) | same | yes |
 | **walk, all copies** | | | |
 | blocks visited / frame | **20,541** (max 35,217; run84 25,781 / 35,707) | `C::BlocksWalked` (`shadow.rs:5430`) | yes |
-| blocks named written / frame | = visited, every frame | `walk_stale`'s `named` (`shadow.rs:5497`) | yes |
+| blocks named written / frame | = visited in 45/49 windows, never >1.5% apart | `walk_stale`'s `named` (`shadow.rs:5497`) | yes |
 | **guard cycle, all threads** | | | |
 | write faults | 324 | `open_fault`, counted per frame | yes |
 | blocks made read-only | 559 | `set_read_only` (`watch.rs:4108`) | yes |
 | protection-change ms | 33.2 | `set_read_only`/`make_writable` | yes |
-| guard-lock blocked ms | 36.4–40.3 | `Guards::lock` (`watch.rs:3450`) | yes |
+| guard-lock blocked ms | 29.5–40.3 over six late censuses | `Guards::lock` (`watch.rs:3450`) | yes |
 | `guard()` time, all ranges | 29.5 med, 41.4 in the last census | `writes`→`guard` (`copystat::C::GuardUs`) | yes |
 | kernel askings / MB | 244 / 1,765 | `kernel_written` (`watch.rs:531`) | yes |
 | blocks hot / turned hot | 27 / 25.6 | `hot_written` (`watch.rs:668`), `hot_frames` (`watch.rs:2811`) | yes |
@@ -245,8 +246,9 @@ revision of this note used it as a measurement. That is retracted (§10.1).
 
 What the traces do carry is one total for all copies per frame: **20,541 blocks
 visited** (median, max 35,217) in run88 and 25,781 (max 35,707) in run84. In
-every frame of both runs the number named written equals the number visited,
-which is what the sparse walk produces in the steady state: once every block of
+45 of the 49 windows the number named written equals the number visited; the
+other four differ by less than 1.5%, with visited always larger. That is what
+the sparse walk produces in the steady state: once every block of
 a copy has been taken, `never_taken` is empty (`shadow.rs:5246`,
 `shadow.rs:5546-5550`) and the visited set is exactly `journal.written ∩ span`
 (`shadow.rs:5497`, `shadow.rs:5552`).
@@ -278,18 +280,18 @@ Re-derived direction, with the arithmetic shown:
 | ns per visited block | ≥180 ns | ≥193 ns | 6.43 / 35,707 and 6.78 / 35,217 |
 
 So the direction is **tens of visited blocks per changed block**: the windows
-give 47–64 : 1, and the review's ≈56 sits inside that. As a byte fraction, 1/56
-is 1.8% of visited bytes copied, which is the order this arithmetic gives (the
-review's ≈10% uses a narrower enumerated volume; either way it is not 0.22%).
-The cost per visited block is **at least ~190 ns**, and ~330 ns if the whole
-frame's visits were this copy's; the old 97–104 ns came from dividing by blocks
-the walk does not visit and is retracted.
+give 47–64 : 1. The global copied-byte fraction is about 1.8–2.1%; the per-copy
+fraction is unsettled, provably not the retracted 0.22%, and cannot be below
+about 0.7% even if every visit were attributed to this copy. The cost per
+visited block is **at least ~190 ns**, and ~330 ns if the whole frame's visits
+were this copy's; the old 97–104 ns came from dividing by blocks the walk does
+not visit and is retracted.
 
 What survives from the earlier reading, correctly scoped: the *declared span* is
 455× the copied bytes, and 99.78% of that span is unchanged. That is a statement
 about the declaration, not about the walk. It is why a narrower unit — not a
 faster walk — is the lever, and it is the only claim about this allocation that
-does not need the per-copy visit count.
+does not need the per-range-key visit count.
 
 ## 6. Every write class, and the complete fallback
 
@@ -406,13 +408,13 @@ The fourth is **a column, not a new mechanism**, and it is the one T006 needs
 first. `C::BlocksWalked` is added in `copy_stale` (`shadow.rs:5430`), one frame
 below `Batch::update`, which calls `copystat::range` with the copy's identity in
 hand (`host.rs:9842`). Carrying "blocks visited" and "blocks copied" up to those
-two `copystat` calls gives a per-copy visit count at the same place the per-copy
-time already lives. Without it, every statement about this allocation's walk is
-an upper bound (§5).
+two `copystat` calls gives a per-range-key visit count at the same place the
+per-range-key time already lives. Without it, every statement about this
+allocation's walk is an upper bound (§5).
 
 That is ~40 lines in the existing patterns, gated on `feature = "diagnostics"`
-and on nothing else: no behaviour change, no new tracking. It is the first thing
-T006's implementation session should land and read, before any scope is fixed.
+and on nothing else: no behaviour change, no new tracking. It is T021's first
+deliverable, before T006's scope is fixed.
 
 For the eligibility question there is a smaller one already built:
 `titlewrite::busiest()` (`titlewrite.rs:376`) prints the 16 busiest faulting
@@ -427,7 +429,7 @@ set that cannot shrink as copies take blocks — and a per-copy dirty set would
 change both properties. Whether T006 should be that change is **not decided
 here**, for two reasons this census establishes:
 
-1. **The per-copy visit count that sizes the win is unmeasured** (§5, §8). The
+1. **The per-range-key visit count that sizes the win is unmeasured** (§5, §8). The
    20,541 is all copies; this copy's share could be most of it or a fraction.
 2. **The delta over the machinery that already exists is not priced.** The
    journal already keeps an exact per-block last write (`block_last`, raised in
@@ -469,7 +471,7 @@ this allocation, on three independent grounds, unchanged by this revision:
 
 No game, and no counter added to production, in this order:
 
-1. **Size it first** — land the per-copy visit column (§8), read it in one
+1. **Size it first** — land the per-range-key visit column (§8), read it in one
    ordinary approved run, and only then commit to a number of blocks saved. The
    benchmark below is the second gate, not the first.
 2. **Equality** — extend `every_refresh_of_a_random_sequence_finds_the_same_blocks`
@@ -546,9 +548,10 @@ all threads; none of it is attributable to this allocation.
    and the only profile in the source (`titlewrite.rs:8-13`) is another heap's
    and another run's.
 3. No saving is forecast. The 6.43–6.78 ms bounds what any walk change can
-   return; the index's own per-note cost, the per-refresh fixed cost and the
-   fallback rate are all unmeasured, and §9 makes the first of them a
-   precondition rather than an assumption.
+   return. The per-note fan-out across thousands of live copies is the dominant
+   delta term, not a rounding item; it, the per-refresh fixed cost and the
+   fallback rate are unmeasured, and §9 makes the first a precondition rather
+   than an assumption.
 4. `closed-paths.md:38` already warns that the 20 GB "refreshed" figure is
    declared span length, not reads — this note does not re-litigate that, it
    prices one allocation's share of it.
