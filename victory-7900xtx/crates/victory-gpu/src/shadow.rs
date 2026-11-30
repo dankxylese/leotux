@@ -5327,7 +5327,7 @@ fn never_taken(pages: &[u64], base: usize, first: usize, last: usize) -> Vec<usi
 
 #[cfg(test)]
 mod sparse_walk_tests {
-    use super::{Later, PAGE, Shadow, Walked};
+    use super::{Later, PAGE, Shadow, Walked, sparse_walk};
     use std::sync::Arc;
 
     /// The blocks of a copy here.
@@ -5355,6 +5355,38 @@ mod sparse_walk_tests {
     fn walk(copy: &Shadow, from: usize, to: usize, now: u64, written: &[usize], sparse: bool) -> (Vec<(usize, usize, bool)>, Walked) {
         let (at, base) = (copy.start as usize, copy.start as usize / PAGE);
         let written: Vec<(usize, u64)> = written.iter().map(|&block| (base + block, now)).collect();
+        let mut later = Later::default();
+        let walked = copy.walk_stale(at + from * PAGE, at + (to + 1) * PAGE, now, &written, Some(&mut later), sparse);
+        (later.runs.iter().map(|&(from, to, known)| (from - at, to - at, known)).collect(), walked)
+    }
+
+    /// [`Shadow::copy_stale`] — the refresh's own entry, the walk
+    /// [`sparse_walk`] chooses — of the copy's blocks `[from, to]`, the journal
+    /// naming `written` as (block, the asking that last found it written): the
+    /// runs it found (offsets in the copy) and what it looked at. (`Later`
+    /// keeps the runs instead of taking them: no byte is copied.)
+    fn refresh(copy: &Shadow, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> (Vec<(usize, usize, bool)>, Walked) {
+        let (at, base) = (copy.start as usize, copy.start as usize / PAGE);
+        let written: Vec<(usize, u64)> = written.iter().map(|&(block, write)| (base + block, write)).collect();
+        let mut later = Later::default();
+        let walked = copy.copy_stale(at + from * PAGE, at + (to + 1) * PAGE, now, &written, Some(&mut later));
+        (later.runs.iter().map(|&(from, to, known)| (from - at, to - at, known)).collect(), walked)
+    }
+
+    /// [`Shadow::walk_stale`] of the same blocks, `sparse` choosing between the
+    /// journal's blocks and every block of the range (the full walk, the oracle
+    /// [`refresh`]'s runs, blocks and bytes are compared with): the runs it
+    /// found and what it looked at.
+    fn walk_written(
+        copy: &Shadow,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        sparse: bool,
+    ) -> (Vec<(usize, usize, bool)>, Walked) {
+        let (at, base) = (copy.start as usize, copy.start as usize / PAGE);
+        let written: Vec<(usize, u64)> = written.iter().map(|&(block, write)| (base + block, write)).collect();
         let mut later = Later::default();
         let walked = copy.walk_stale(at + from * PAGE, at + (to + 1) * PAGE, now, &written, Some(&mut later), sparse);
         (later.runs.iter().map(|&(from, to, known)| (from - at, to - at, known)).collect(), walked)
@@ -5506,6 +5538,62 @@ mod sparse_walk_tests {
         let (runs, quiet) = walk(&sparse, 0, BLOCKS - 1, 4, &[], true);
         assert!(runs.is_empty(), "no runs");
         assert_eq!((quiet.blocks, quiet.copied), (0, 0), "nothing visited, nothing copied");
+    }
+
+    /// A copy that took blocks 0..=49, whose journal still names blocks 3, 17
+    /// and 18 (written before the copy took them), block 40 (written after),
+    /// and block 60 (in the tail no refresh has taken): the refresh visits the
+    /// block written since and the blocks never taken, and not the three the
+    /// journal names but the copy already holds. Blocks 3, 17 and 18 are
+    /// copied by neither walk, so the runs, the blocks copied and the bytes
+    /// are the full walk's, and the visits are three fewer than the sparse
+    /// walk's, which looks at every block the journal names however old its
+    /// note (T006: `docs/knowledge-base/t021-dirty-index-decision.md` §6.3 and
+    /// §7.4, `VICTORY_GENERATION_WALK`, on unless it is `0`, §6.5).
+    #[test]
+    fn a_refresh_of_a_taken_copy_visits_only_blocks_written_since() {
+        let (full, _full_room) = copy_of();
+        let (thin, _thin_room) = copy_of();
+        // (Measured on the walk a run takes by default: the generation switch
+        // is on unless `VICTORY_GENERATION_WALK=0`, and this test reads it as
+        // it stands rather than setting it — the environment belongs to the
+        // test binary, every test in it.)
+        assert!(
+            !std::env::var_os("VICTORY_GENERATION_WALK").is_some_and(|v| v == "0"),
+            "this test measures the walk VICTORY_GENERATION_WALK=0 turns off"
+        );
+        assert!(sparse_walk(), "the refresh walks sparsely unless VICTORY_SPARSE_WALK=0");
+
+        // (Block, the asking that last found it written): 3, 17 and 18 before
+        // the copy took them, 40 after, 60 after one the copy never took.)
+        let written = [(3, 2), (17, 2), (18, 2), (40, 3), (60, 2)];
+
+        // Both copies take blocks 0..=49 at asking 2 through the refresh
+        // itself: blocks 50..=63 are never taken.
+        for copy in [&full, &thin] {
+            let (runs, walked) = refresh(copy, 0, 49, 2, &[]);
+            assert_eq!(runs, vec![(0, 50 * PAGE, false)]);
+            assert_eq!((walked.blocks, walked.copied), (50, 50));
+        }
+
+        // The refresh of the whole copy at asking 3: the full walk looks at
+        // every block and copies block 40 and the fourteen never taken; the
+        // refresh looks at those fifteen only, the journal's three old notes
+        // proving nothing to copy.
+        let (full_runs, full_walked) = walk_written(&full, 0, BLOCKS - 1, 3, &written, false);
+        let (thin_runs, thin_walked) = refresh(&thin, 0, BLOCKS - 1, 3, &written);
+        assert_eq!((full_walked.blocks, full_walked.copied), (BLOCKS as u64, 15), "the full walk's side of the fixture");
+        assert_eq!(full_walked.bytes, 15 * PAGE);
+        assert_eq!(thin_runs, full_runs, "the refresh copies the full walk's runs");
+        assert_eq!(thin_walked.copied, full_walked.copied, "and the same blocks");
+        assert_eq!(thin_walked.bytes, full_walked.bytes, "and the same bytes");
+        assert!(thin_runs.contains(&(40 * PAGE, 41 * PAGE, true)), "block 40, written after it was taken");
+        assert!(thin_runs.contains(&(50 * PAGE, BLOCKS * PAGE, false)), "the never-taken tail, whole");
+        assert_eq!(
+            thin_walked.blocks, 15,
+            "the three the journal names and the copy took after they were written (3, 17, 18) are \
+             not visited: the fourteen never taken and block 40, fifteen blocks, not the sparse walk's eighteen"
+        );
     }
 }
 
