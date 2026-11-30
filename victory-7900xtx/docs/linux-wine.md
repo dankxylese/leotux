@@ -676,6 +676,17 @@ those copies, looked for on the card) 6.5. A quarter of the card's time is ours,
 passes that stand for the snapshots and compares the processor did before. A list takes
 83 microseconds at the least from its sending to its signal.
 
+### Attribution without regrouping (`VICTORY_GPU_ATTRIB=1`)
+
+In a diagnostics build this adds timestamp-only probe lists around each submission's real
+lists without adding queue waits or changing its ExecuteCommandLists groups. The report
+separates title lists, preludes (copies/uploads), card steps/fills, compares and other layer
+work in ms/frame. It is not the schedule-changing `VICTORY_GPU_TIMING` measurement and makes
+no FPS claim. `VICTORY_CARD_SPANS` and `VICTORY_GPU_TIMING` are refused rather than mixed
+with it; submissions without usable marks are reported as unmeasured. The 512-probe pool is
+returned only after results are read. Standalone copy queues, upload-ahead, fetch and present
+are named as unmeasured; their intervals are not currently counted.
+
 ### The frame recorder under Wine (`VICTORY_RECORD`)
 
 It faulted at the first submission (runs 47, 48 and 59: a read of 0x2b20 in d3d12core, from

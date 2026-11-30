@@ -12,11 +12,11 @@ still-relevant ticket; its former position carries no priority.
 
 Open tickets currently selected for implementation, one ID per entry:
 
-- T002
 - T003
 - T005
 - T007
 - T010
+- T020
 - T004
 - T011
 - T012
@@ -36,25 +36,27 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 74 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 82 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 91 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 100 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 110 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 121 |
-| T006 | Implement an exact dirty journal for the selected allocation | 10 | 8 | 131 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 142 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 151 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 162 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 171 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 180 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 189 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 198 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 207 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 216 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 225 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 234 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 245 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 76 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 84 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 93 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 102 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 112 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 123 |
+| T006 | Implement an exact dirty journal for the selected allocation | 10 | 8 | 133 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 144 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 153 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 164 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 173 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 182 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 191 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 200 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 209 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 218 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 227 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 236 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 247 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 259 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 271 |
 
 ## Ticket rules
 
@@ -88,7 +90,7 @@ cost, and compare coverage from a named trace.
 Done when: it reproduces the recorded run84 values and emits a compact report
 suitable for every A/B log without hand calculations.
 
-## [ ] T002 — Attribute GPU time to title and layer operations
+## [x] T002 — Attribute GPU time to title and layer operations
 
 Session outcome: add timestamp accounting separating title command lists, card
 compares, fills, copies/uploads, and other layer-owned work.
@@ -253,3 +255,26 @@ time, frame distribution, and correctness under matched conditions.
 Done when: a keep/revert decision proves net GPU savings and no missed store.
 If title GPU time alone remains above 33.3 ms after layer reduction, record
 that boundary in `strategy.md` rather than claiming a CPU-side solution.
+
+## [x] T019 — Fail closed on remapped and page-written journal overflow
+
+Session outcome: preserve every placed texture update when either bounded range
+journal overflows, with independent full-slot rescans instead of dropped ranges.
+
+Done when: both producers keep `1 << 15` and their existing counters; consumers
+preserve join/retain/due semantics, page-written rescans remain gated by
+`page_writes` bit 2, and focused plus full tests pass.
+
+Evidence: bc77c0ab and 1440b7b8; focused 46/46; integrated 578/1/41 with only
+the baseline census failure; independent review passed.
+
+## [ ] T020 — Widen GLC coherence and store-proven UAV inference
+
+Session outcome: port only the two sound parts of klbf-lab's shader change:
+mark actual UAV accesses globally coherent when GLC requires it and infer UAV
+when a store/atomic proves the descriptor is written. Keep `used_kind` authority.
+
+Done when: deterministic translator tests cover heap-picked/store cases and
+table SRV negatives, the cache version bumps, and no glc-only read promotion,
+images, Smem or root descriptors occur. GPU/debug-layer acceptance is required
+before any broader glc-only promotion.
