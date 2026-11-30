@@ -3094,6 +3094,10 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// The probes its segment boundaries took, read once when its fence is seen
+    /// (`attrib::read`); counted unread if it lands without that.
+    #[cfg(feature = "diagnostics")]
+    probes: attrib::Held,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -3110,6 +3114,9 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// The probes this flight's submission took (see [`Sent::probes`]).
+    #[cfg(feature = "diagnostics")]
+    probes: attrib::Held,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -4394,6 +4401,8 @@ mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+#[cfg(feature = "diagnostics")]
+mod attrib;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -5794,6 +5803,13 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        // SAFETY: a plain query; the flights handed to this
+                        // landing are the ones the fence had reached.
+                        let completed = unsafe { self.fence.GetCompletedValue() };
+                        attrib::read(&mut flight.probes, completed);
+                    }
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -6012,7 +6028,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        let _ = self.submit(runs, &[], false, true);
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -6054,7 +6070,7 @@ impl Host {
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true)
+            self.submit(&runs, parts, true, true)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -6084,6 +6100,8 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                #[cfg(feature = "diagnostics")]
+                probes: sent.probes,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -6114,7 +6132,9 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        // The present's copy is a submission of its own, not part of the
+        // frame's title work: it is not attributed, and the line says so.
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
             return 0;
         };
         let number = sent.number;
@@ -6139,6 +6159,8 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                #[cfg(feature = "diagnostics")]
+                probes: sent.probes,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -6274,6 +6296,13 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            // SAFETY: a plain query; this flight is behind the
+                            // value just waited for.
+                            let completed = unsafe { self.fence.GetCompletedValue() };
+                            attrib::read(&mut flight.probes, completed);
+                        }
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
@@ -6353,7 +6382,13 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[usize],
+        late: bool,
+        attributed: bool,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6782,7 +6817,26 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // The counters' probes go in at the boundaries the marks name, in
+            // the same calls: the array, `firsts` and the cuts move together
+            // (`attrib::attribute`), and card spans and the timing run are
+            // refused there, which is what leaves their own paths alone.
+            #[cfg(feature = "diagnostics")]
+            let mut held = attrib::Held::none();
+            #[cfg(feature = "diagnostics")]
+            let cuts: Vec<usize> = if attributed {
+                let (cuts, token) =
+                    attrib::attribute(self, &marks, &mut firsts, &parts, &mut lists, *submitted);
+                held = token;
+                cuts
+            } else {
+                parts.iter().filter_map(|&n| firsts.get(n).copied()).collect()
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let cuts: Vec<usize> = {
+                let _ = attributed;
+                parts.iter().filter_map(|&n| firsts.get(n).copied()).collect()
+            };
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6819,9 +6873,27 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                #[cfg(feature = "diagnostics")]
+                probes: held,
             };
             working(was_working);
             return Some((submitted, sent));
+        }
+        // Diagnostics: the counters' probes go in before the groups are read off
+        // the array, so a group carries them with its own lists. The timing run
+        // is refused inside (it groups by marks and sends each group on its
+        // own); with it off there is one group over the whole array.
+        #[cfg(feature = "diagnostics")]
+        let mut held = attrib::Held::none();
+        #[cfg(feature = "diagnostics")]
+        if attributed {
+            // One signal behind the one group. (`VICTORY_GPU_TIMING` is refused
+            // inside, so with it on the target is never used: its own grouping
+            // is what the submission sends.)
+            let target = victory_attrib::final_target(*submitted, 1).unwrap_or(0);
+            let (_cuts, token) =
+                attrib::attribute(self, &marks, &mut firsts, &parts, &mut lists, target);
+            held = token;
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -6899,6 +6971,13 @@ impl Host {
                 }
             }
             let _ = (_i, started);
+        }
+        #[cfg(feature = "diagnostics")]
+        if held.is_some() {
+            // SAFETY: a plain query; every group of this submission has been
+            // waited for, so the probes' resolves have run.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            attrib::read(&mut held, completed);
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
@@ -10827,6 +10906,8 @@ impl Meter {
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
+            #[cfg(feature = "diagnostics")]
+            attrib::line(frames);
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);

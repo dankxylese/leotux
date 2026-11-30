@@ -704,6 +704,7 @@ dependencies = [
  "blake3",
  "tempfile",
  "tracing",
+ "victory-attrib",
  "victory-core",
  "victory-formats",
  "victory-pipeline",
