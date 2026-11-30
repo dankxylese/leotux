@@ -3053,6 +3053,186 @@ mod tests {
         );
     }
 
+    /// run86's site, as the title's own code has it: the loop the null count
+    /// read sits inside (`game_scarlett_master.exe` 0x144f42070, the fault at
+    /// 0x144f4207d, the function's epilogue at 0x144f421d5 — 0x165 past the
+    /// loop head, through its `ret`). Offsets are from the loop head:
+    ///
+    /// ```text
+    /// head:  inc rdi                 48 ff c7
+    ///        cmp rdi,0x18            48 83 ff 18
+    ///        je  head+0x165          0f 84 58 01 00 00
+    /// 0x0d:  movzx r15d,[r13+0x18]    45 0f b7 7d 18     <- the fault
+    /// 0x12:  test r15,r15             4d 85 ff
+    /// 0x15:  je  head                 74 e9               (the empty count's edge)
+    /// ```
+    ///
+    /// The container is the same at every slot (`r13` is written nowhere inside
+    /// the loop), so a null one faults this single instruction once per slot,
+    /// and the count the skip writes zero takes the back edge: what ends the
+    /// loop is its own `cmp rdi,0x18`, not the guard's allowance.
+    const LOOP_HEAD: [u8; 13] = [
+        0x48, 0xff, 0xc7, // inc rdi
+        0x48, 0x83, 0xff, 0x18, // cmp rdi,0x18
+        0x0f, 0x84, 0x58, 0x01, 0x00, 0x00, // je head+0x165
+    ];
+
+    /// The count read's offset from the loop head: the instruction the fault at
+    /// `+0x4f4207d` is.
+    const LOOP_FAULT_AT: usize = 0x0d;
+
+    /// The count read: the word at +0x18 of the container, into `r15d`.
+    const LOOP_COUNT_READ: [u8; 5] = [0x45, 0x0f, 0xb7, 0x7d, 0x18];
+
+    /// Its test and the empty count's short back edge to the loop head.
+    const LOOP_EMPTY_EDGE: [u8; 5] = [0x4d, 0x85, 0xff, 0x74, 0xe9];
+
+    /// The same test with no branch after it: the back edge replaced by two
+    /// `nop`s, so there is no bounded loop for the read to be part of.
+    const LOOP_NOT_A_BACK_EDGE: [u8; 5] = [0x4d, 0x85, 0xff, 0x90, 0x90];
+
+    /// The function's own exit, which the loop's `je` at 0x07 names: `add
+    /// rsp,0x38`, the eight registers its prologue saved, `ret`.
+    const LOOP_EXIT_AT: usize = 0x165;
+    const LOOP_EXIT: [u8; 17] = [
+        0x48, 0x83, 0xc4, 0x38, // add rsp,0x38
+        0x5b, 0x5d, 0x5f, 0x5e, // pop rbx, rbp, rdi, rsi
+        0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, // pop r12, r13, r14, r15
+        0xc3, // ret
+    ];
+
+    /// The three ways [`loop_page`] carries the loop: as the title has it, with
+    /// an exit that is no epilogue of the title's, and with a count read whose
+    /// test does not branch back. 0x400 apart, and each fixture is 0x176 bytes
+    /// at most.
+    const LOOP_AS_TITLE: usize = 0x000;
+    const LOOP_EXIT_ALTERED: usize = 0x400;
+    const LOOP_EDGE_ALTERED: usize = 0x800;
+
+    /// The loop, laid three ways into one page of our own — leaked and
+    /// registered as a title image, as [`title_code`]'s page is, so the guard
+    /// will skip in it and the span outlives every test. Each window has its
+    /// own address, so each is a site of its own in the guards' breaker.
+    ///
+    /// Only the shape the guard has to know is here: the bytes between the back
+    /// edge and the exit are the page's `int3`, not the loop's body.
+    fn loop_page() -> usize {
+        static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *BASE.get_or_init(|| {
+            #[repr(align(4096))]
+            struct Page([u8; 4096]);
+            let page = Box::leak(Box::new(Page([0xcc; 4096])));
+            let len = page.0.len();
+            let base = page.0.as_mut_ptr();
+            title_image(base as usize, len);
+            // SAFETY: every write lies inside the page, which is ours and
+            // leaked; each window is 0x400 long and each fixture 0x176 at most.
+            unsafe {
+                let lay = |at: usize, code: &[u8]| {
+                    assert!(at + code.len() <= len, "a write past the page");
+                    std::ptr::copy_nonoverlapping(code.as_ptr(), base.add(at), code.len());
+                };
+                for window in [LOOP_AS_TITLE, LOOP_EXIT_ALTERED, LOOP_EDGE_ALTERED] {
+                    let edge: &[u8] = if window == LOOP_EDGE_ALTERED {
+                        &LOOP_NOT_A_BACK_EDGE
+                    } else {
+                        &LOOP_EMPTY_EDGE
+                    };
+                    lay(window, &LOOP_HEAD);
+                    lay(window + LOOP_FAULT_AT, &LOOP_COUNT_READ);
+                    lay(window + LOOP_FAULT_AT + LOOP_COUNT_READ.len(), edge);
+                    // (The altered-exit window keeps the page's `int3` where
+                    // the epilogue would be.)
+                    if window != LOOP_EXIT_ALTERED {
+                        lay(window + LOOP_EXIT_AT, &LOOP_EXIT);
+                    }
+                }
+            }
+            base as usize
+        })
+    }
+
+    /// As if the thread at the count read faulted on `0x18` through `r13` =
+    /// `base`, its counter at `rdi`, and `r15` holding what the last pass left
+    /// there: the guard's answer, and the state after it.
+    fn loop_skip(window: usize, base: u64, rdi: u64, r15: u64) -> (bool, CONTEXT) {
+        // SAFETY: an all-zero context is valid.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = (loop_page() + window + LOOP_FAULT_AT) as u64;
+        context.EFlags = 0x202 | CMP_FLAGS;
+        context.R13 = base;
+        context.Rdi = rdi;
+        context.R15 = r15;
+        let record = access_violation(base as usize + 0x18, 0);
+        let skipped = skip_null_chain(&mut context, &record);
+        (skipped, context)
+    }
+
+    #[test]
+    fn a_null_count_read_in_a_bounded_loop_lands_on_the_functions_own_exit() {
+        // run86: the level's container is null, and the read at 0x144f4207d is
+        // walked once per loop slot, so the loop's own end needs 24 skips at
+        // this one site while the guard allows SKIP_LIMIT — the run died at
+        // rdi = 8 with the answer already known. The answer is the function's
+        // own exit, which is where the zero count the loop's test takes lands.
+        let (skipped, context) = loop_skip(LOOP_AS_TITLE, 0, 8, 0x1234);
+        assert!(skipped, "the null count read was left for the crash reporter");
+        assert_eq!(context.R15, 0, "the count read's destination was not zeroed");
+        assert_eq!(
+            context.Rip as usize,
+            loop_page() + LOOP_AS_TITLE + LOOP_EXIT_AT,
+            "the skip landed at the instruction after the load — the loop's continue edge — and \
+             the loop will fault this one instruction again at every slot until the site's \
+             allowance is spent; the zero count is the loop's end, and its landing is the \
+             function's own exit"
+        );
+    }
+
+    #[test]
+    fn a_loop_whose_exit_is_not_the_functions_epilogue_is_skipped_as_one_load() {
+        // The same loop, with the bytes its `je` names not an epilogue of the
+        // title's: an exit landing must fail closed and leave the generic
+        // answer, the instruction after the load.
+        let (skipped, context) = loop_skip(LOOP_EXIT_ALTERED, 0, 8, 0);
+        assert!(skipped, "the null count read was left for the crash reporter");
+        assert_eq!(context.R15, 0, "the count read's destination was not zeroed");
+        assert_eq!(
+            context.Rip as usize,
+            loop_page() + LOOP_EXIT_ALTERED + LOOP_FAULT_AT + LOOP_COUNT_READ.len(),
+            "the skip left the instruction after the load for a branch target holding no epilogue \
+             of the title's: an exit landing on bytes it cannot prove is a guess"
+        );
+    }
+
+    #[test]
+    fn a_count_read_whose_test_does_not_branch_back_is_skipped_as_one_load() {
+        // The same read and test, with the empty count's short `je` back to the
+        // loop head replaced by `nop`s: no bounded loop to be landed out of.
+        let (skipped, context) = loop_skip(LOOP_EDGE_ALTERED, 0, 8, 0);
+        assert!(skipped, "the null count read was left for the crash reporter");
+        assert_eq!(context.R15, 0, "the count read's destination was not zeroed");
+        assert_eq!(
+            context.Rip as usize,
+            loop_page() + LOOP_EDGE_ALTERED + LOOP_FAULT_AT + LOOP_COUNT_READ.len(),
+            "the skip left the instruction after the load for a read whose test does not branch \
+             back: only a loop's own back edge is the loop's end"
+        );
+    }
+
+    #[test]
+    fn a_count_read_through_a_base_that_is_not_null_is_not_skipped() {
+        // The whole loop is there, but the container is a real object's: there
+        // is no null to answer, and the fault is reported as before.
+        let (skipped, context) = loop_skip(LOOP_AS_TITLE, 0x3000, 8, 0x1234);
+        assert!(!skipped, "a real container's read was answered with the null path");
+        assert_eq!(
+            context.Rip as usize,
+            loop_page() + LOOP_AS_TITLE + LOOP_FAULT_AT,
+            "a refused fault's rip was moved"
+        );
+        assert_eq!(context.R15, 0x1234, "a refused fault's registers were changed");
+    }
+
     #[test]
     fn a_vtable_load_is_found_behind_the_calls_argument_setup() {
         // run48's site: mov (%rdi),%r15; mov rcx,rdi; mov edx,ebx;
