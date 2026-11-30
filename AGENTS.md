@@ -130,6 +130,7 @@ Shard runs write `index.part*.json`; merge them into `index.json` with `--merge`
 2. Record: what was done, decisions made, pending items, any changed architectural constraints
 3. If a decision affects how a system works, note which `docs/` file needs updating
 4. **Propose the commit.** Once the owner agrees, commit and push in the same step
+5. **Push after EVERY commit** (owner, 2026-11-30): this applies to code, docs and WIP commits, not only `/save`. Push the current branch to `origin` immediately after creating each commit; use `git push -u origin HEAD` when it has no upstream, otherwise `git push`. Confirm the push succeeded and report any failure rather than leaving a silent unpushed backlog. Do not force-push or rewrite published history without explicit owner approval.
 
 ## Conventions
 
