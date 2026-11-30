@@ -110,10 +110,11 @@ Shard runs write `index.part*.json`; merge them into `index.json` with `--merge`
 
 ### /resume
 1. Read the 3 most recent session logs in `docs/knowledge-base/logs/`
-2. Read `docs/knowledge-base/TODO.md` IN FULL (the engineering queue: in-flight, ranked transfers, queued-for-later)
-3. Read `docs/knowledge-base/closed-paths.md` (what has been tried and closed with evidence — do not re-litigate these)
-4. Summarize current state and what's left to do
-5. Do not read source files as part of this process
+2. Read `strategy.md` (the native 30 FPS objective, structural programs, milestones, and decision gates)
+3. Read `docs/knowledge-base/TODO.md` IN FULL (the engineering queue: in-flight, ranked transfers, queued-for-later)
+4. Read `docs/knowledge-base/closed-paths.md` (what has been tried and closed with evidence — do not re-litigate these)
+5. Summarize current state and what's left to do
+6. Do not read source files as part of this process
 
 ### Key files (read as needed; they persist across sessions)
 
