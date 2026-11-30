@@ -199,33 +199,75 @@ impl Journal {
     /// The pages of `[first, last)` written since the copy took them (`taken`):
     /// T006's collector. Every page the journal has written there, as before,
     /// where the answer cannot be trusted — the switch off, the summaries not
-    /// kept, or a note of the span the summaries have not seen (a span past
-    /// their arrays, or a note made while they were not) — and never an empty
-    /// list for a span the journal has notes in
-    /// (`docs/knowledge-base/t021-dirty-index-decision.md` 3.3, 7.2).
+    /// kept, a span past their arrays, or a block the summaries say was written
+    /// and `written` has no note of — and never an empty list for a span the
+    /// journal has notes in (`docs/knowledge-base/t021-dirty-index-decision.md`
+    /// 3.3, 7.2).
+    ///
+    /// Descended the way [`Journal::untouched`] asks it: a 64 MiB region whose
+    /// last write is not after the piece's oldest take skips its pieces, a 4 MiB
+    /// piece whose is not skips its blocks, and only a block whose last write is
+    /// after the copy's take of it is looked up in `written` — the old notes of
+    /// a clean piece are never materialized (3.1). The piece's oldest take comes
+    /// from the snapshot: a piece is never weighed against one page's take.
     ///
     /// A page is kept when its last write is after the copy's take of it,
-    /// `max(its note, the range's)` ([`Taken::cutoff`]). The stamp kept is the
-    /// journal's own (`written`), which is never older than the summaries';
-    /// `block_last` only says whether the summaries have the span, so one they
-    /// have not seen hands the whole list back rather than a shorter one.
+    /// `max(its note, the range's)` ([`Taken::cutoff`]), and the stamp kept is
+    /// `written`'s, which is the summaries' too: [`Journal::note`] raises both
+    /// at one asking. A note the summaries did not see cannot be skipped this
+    /// way, and no run makes one: `summarised` is one `OnceLock`, read by the
+    /// one note path, so it never turns on after a note — a collector that runs
+    /// has had it on for every note of the process. (The `#[cfg(test)]` seam can
+    /// make that state; `armed_asks` refuses a span that holds a note of it.)
     fn written_since(&self, first: usize, last: usize, taken: Option<&Taken>) -> Vec<(usize, u64)> {
-        let raw = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+        let raw = |j: &Journal| -> Vec<(usize, u64)> {
+            let mut out = Vec::new();
+            for (&page, &write) in j.written.range(first..last) {
+                // (Tests only: every entry the fallback hands back —
+                // [`CountingEntries`].)
+                #[cfg(test)]
+                examined();
+                out.push((page, write));
+            }
+            out
+        };
         let Some(taken) = taken.filter(|_| generation_walk() && summarised()) else {
             return raw(self);
         };
+        // The summaries must reach the span, and no note at or past `BLOCKS_MAX`
+        // is summarized at all (3.3).
+        if last > BLOCKS_MAX || self.block_last.len() < last {
+            return raw(self);
+        }
         let mut out = Vec::new();
-        for (&page, &write) in self.written.range(first..last) {
-            // (Tests only: an entry of `written` this collector examines — a
-            // filter counts each it walks, a descent each it materializes —
-            // [`CountingEntries`]. The stamps of blocks, pieces and regions are
-            // not entries.)
-            #[cfg(test)]
-            examined();
-            if self.block_last.get(page).is_none_or(|&at| at == 0) {
-                return raw(self);
+        for piece in first / (PIECE / PAGE)..last.div_ceil(PIECE / PAGE) {
+            let (lo, hi) = ((piece * (PIECE / PAGE)).max(first), ((piece + 1) * (PIECE / PAGE)).min(last));
+            // The piece's oldest take: a write at or before it is one no block
+            // of the piece can lack, so the piece is clean.
+            let since = (lo..hi).map(|page| taken.cutoff(page)).min().unwrap_or(u64::MAX);
+            // (A region or a piece the arrays do not reach is not skipped: the
+            // blocks below say.)
+            let region_at = self.region_last.get(piece / (REGION / PIECE)).copied().unwrap_or(u64::MAX);
+            let piece_at = self.piece_last.get(piece).copied().unwrap_or(u64::MAX);
+            if region_at <= since || piece_at <= since {
+                continue;
             }
-            if write > taken.cutoff(page) {
+            for page in lo..hi {
+                let Some(&at) = self.block_last.get(page) else {
+                    return raw(self);
+                };
+                if at <= taken.cutoff(page) {
+                    continue;
+                }
+                let Some(&write) = self.written.get(&page) else {
+                    // (The summaries say written and the journal has no note of
+                    // it: not a state a run makes, and not one to answer from.)
+                    return raw(self);
+                };
+                // (Tests only: the one entry this collector materializes at a
+                // block — [`CountingEntries`].)
+                #[cfg(test)]
+                examined();
                 out.push((page, write));
             }
         }
@@ -643,8 +685,26 @@ impl Drop for ArmedAsks {
 /// span of `answers` (first page, past the last, the pages with their parts),
 /// for this thread, and the summaries kept: a fixture's writes seen through
 /// [`writes`], with no write-watch memory and no asking of Windows.
+///
+/// The spans must hold only notes the summaries saw — the state a run has and
+/// cannot leave (`summarised` is one `OnceLock`, read by the one note path, so
+/// it never turns on after a note). The collector descends the summaries and
+/// would not see a note made without them; a fixture that arms this after
+/// noting without it is refused here rather than silently losing the write.
 #[cfg(test)]
 pub(crate) fn armed_asks(answers: Vec<(usize, usize, Vec<(usize, u16)>)>) -> ArmedAsks {
+    {
+        let j = journal();
+        for &(first, last, _) in &answers {
+            for (&page, _) in j.written.range(first..last) {
+                assert!(
+                    j.block_last.get(page).is_some_and(|&at| at > 0),
+                    "the note at page {page} of the span was made with the summaries off: a fixture \
+                     that collects arms them before its notes"
+                );
+            }
+        }
+    }
     ASKS_IN_TEST.with(|asks| *asks.borrow_mut() = answers);
     SUMMARISED_IN_TEST.with(|on| on.set(Some(true)));
     ArmedAsks(())
