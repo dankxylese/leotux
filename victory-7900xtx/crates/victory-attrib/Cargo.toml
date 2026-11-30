@@ -1,0 +1,11 @@
+[package]
+name = "victory-attrib"
+description = "The card's time by operation: the pure plan, probe pool and sums VICTORY_GPU_ATTRIB needs, with no D3D12 in them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
