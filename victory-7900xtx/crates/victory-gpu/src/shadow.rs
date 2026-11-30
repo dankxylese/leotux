@@ -6104,24 +6104,37 @@ mod sparse_walk_tests {
         let (oracle, _oracle_room) = copy_span(base * PAGE, SPAN);
         let at = thin.start as usize;
 
-        // The take, at the journal's own first asking (the askings are the
-        // journal's, not this fixture's): blocks 1 and 3 written whole, blocks
-        // 0..=5 taken, 6 and 7 never.
-        for copy in [&thin, &oracle] {
+        // The take, at the journal's own asking (the askings are the journal's,
+        // not this fixture's): blocks 1 and 3 written whole, blocks 0..=5 taken,
+        // 6 and 7 never. Only thin takes — a second `update_gap` for the oracle
+        // would note blocks 1 and 3 again at a later asking, and thin's refresh
+        // would then find them written after the take this refresh measured.
+        let (copied, visited, blocks) = {
             let _armed = crate::watch::armed_asks_in(
                 vec![(base, base + 6, vec![(base + 1, u16::MAX), (base + 3, u16::MAX)])],
                 true,
                 true,
             );
             let mut later = Later::default();
-            let (copied, visited, blocks) = copy.update_gap(at, at + 6 * PAGE, Some(&mut later));
-            assert_eq!((copied, visited, blocks), (6 * PAGE, 6, 6), "the take copies what it visits");
+            thin.update_gap(at, at + 6 * PAGE, Some(&mut later))
+        };
+        assert_eq!((copied, visited, blocks), (6 * PAGE, 6, 6), "the take copies what it visits");
+        // (The oracle's notes are thin's, not a take of its own: they are what a
+        // second copy of this memory holds after that one take, and no note of
+        // the journal's is made for it. thin took with `Later`, so it noted no
+        // range: the oracle's are the default.)
+        {
+            let thin_notes = thin.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let mut oracle_notes = oracle.copied.lock().unwrap_or_else(|e| e.into_inner());
+            oracle_notes.pages.clone_from(&thin_notes.pages);
+            oracle_notes.untaken = thin_notes.untaken;
+            oracle_notes.ranges = Ranged::default();
         }
 
         // The refresh, at a later asking: block 5 written in one 4 KiB part.
-        // The collector drops the notes of 1 and 3 (taken at the first asking),
-        // so the walk copies block 5 in part, and 6 and 7 whole because they
-        // were never taken.
+        // The collector drops the notes of 1 and 3 (taken at that asking), so
+        // the walk copies block 5 in part, and 6 and 7 whole because they were
+        // never taken.
         let (runs, again, counts) = {
             let recorded = recorded_again();
             let _armed = crate::watch::armed_asks_in(vec![(base, base + SPAN, vec![(base + 5, WRITTEN)])], true, true);
@@ -6144,8 +6157,8 @@ mod sparse_walk_tests {
 
         // The full walk over the same notes is the oracle: the same runs, bytes
         // and blocks, cut to the same part. Its write is derived from the take
-        // the oracle copy actually took — the askings are the journal's, so
-        // thin's take, the oracle's and the refresh's are three different ones.
+        // the oracle holds (thin's) — the askings are the journal's, so neither
+        // it nor the refresh's is a number this fixture can name.
         let taken = stamp_of(&oracle, 5);
         assert!(taken != 0, "the oracle's take copied block 5");
         let write = taken + 1;
