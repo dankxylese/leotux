@@ -12,7 +12,7 @@ still-relevant ticket; its former position carries no priority.
 
 Open tickets currently selected for implementation, one ID per entry:
 
-- T021
+- T006
 - T007
 - T010
 - T020
@@ -42,21 +42,21 @@ issue's physical starting line in this file, not its priority.
 | T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 112 |
 | T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 123 |
 | T006 | Implement an allocation-local dirty-block view | 10 | 8 | 133 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 144 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 153 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 164 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 173 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 182 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 191 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 200 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 209 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 218 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 227 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 236 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 247 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 259 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 271 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 282 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 149 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 158 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 169 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 178 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 187 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 196 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 205 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 214 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 223 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 232 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 241 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 252 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 264 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 276 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 287 |
 
 ## Ticket rules
 
@@ -132,14 +132,19 @@ tracking behavior in this ticket.
 
 ## [ ] T006 — Implement an allocation-local dirty-block view
 
-Depends on: T005's directional GO and T021 returning GO; not queued before then.
+Depends on: T005 and T021; both returned the bounded generation-stamp GO.
 
-Session outcome: implement the selected range's iterable dirty-since-copy view
-over the existing journal, guards unchanged, with whole-run fail-closed fallback.
+Session outcome: implement the 174 MiB key's generation-stamped dirty-since-copy
+read view over the existing journal, guards unchanged. Snapshot the requested
+span's copy stamps before one journal asking; unknown/absent summaries and
+`VICTORY_GENERATION_WALK=0` use the existing journal list and walk.
 
-Done when: tests prove every write is covered, including hot/open blocks and
-epoch-conditional clearing, and a local fallback-rate sweep costs less than the
-existing walk. Runtime A/B belongs to T017.
+Done when: tests pin the exact `max(page, ranged)` cutoff, never-taken and
+hot/open coverage, `again_at` only for copied pages, conservative snapshot aging,
+summary-off/uncovered fallback, and a third random-refresh arm with identical
+runs/copies/bytes and strictly fewer visits at least once. A local replay
+includes snapshot and enumeration cost and beats the existing walk within the
+report's 0.3 ms/frame enumeration budget. Runtime A/B belongs to T017.
 
 ## [ ] T007 — Identify one hot heap's GPU UAV-store coverage
 
@@ -279,7 +284,7 @@ table SRV negatives, the cache version bumps, and no glc-only read promotion,
 images, Smem or root descriptors occur. GPU/debug-layer acceptance is required
 before any broader glc-only promotion.
 
-## [ ] T021 — Measure per-range block visits and price the dirty-index delta
+## [x] T021 — Measure per-range block visits and price the dirty-index delta
 
 Session outcome: add diagnostics for per-(address,len) visited/copied blocks,
 then price the dirty view against `block_last`/`untouched`, including per-note
@@ -288,3 +293,7 @@ fan-out and the whole-run fallback rate.
 Done when: a report selects a bit set or per-page generation stamp and gives
 T006 a GO/NO-GO. No tracking behavior changes in this ticket. Runtime counter
 engagement requires the user's separate green light immediately before launch.
+
+Evidence: run89 and `t021-dirty-index-decision.md` select per-page generation
+stamps and give T006 a bounded GO. The final review's cutoff-ownership,
+lock-order, fallback, equality-test and benchmark corrections are folded in.

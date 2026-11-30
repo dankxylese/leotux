@@ -57,7 +57,7 @@ and is explicitly *not* per copy. run89 makes the difference measurable:
 - **291 distinct keys** of more than 50 MiB overlap the target (421 keys in
   all), and **289 of them end at `0x948c0000`**, with `len = 0x948c0000 −
   start` exactly (`0x89ac0000+0xae00000`, `0x89b3de20+0xad821e0`,
-  `0x8b3a1960+0x951e6a0`, …); the other two end at `0x8f804b30` and `0x8f788e30`
+  `0x8b3a1960+0x951e6a0`, …); the other two end at `0x8f803b30` and `0x8f875eb0`
   and are separate spans. 289 copies that all happened to end at one address is
   implausible; a set of *runs of one copy*, split at a gap and taken to the end
   of its span, is what `update_gap` (`shadow.rs:5191-5219`) produces. So the 291
@@ -176,7 +176,7 @@ Per refresh, both in the same units (7.02 blocks are selected per refresh):
 | per frame (× 23.8) | ≈ 1.2 µs | ≈ 12-24 µs |
 | vs the walk it replaces | ≈300 µs/refresh (305 ns × 985) | same |
 
-The bit set is cheaper to read, by ~10-20 µs/frame — 0.02% of the frame. The
+The bit set is cheaper to read, by ~10-23 µs/frame — 0.02% of the frame. The
 generation's read is still O(what is dirty) rather than O(span), because the
 descent stops at clean pieces: with 7 dirty blocks in at most 7 of the 43
 pieces, it reads 491 stamps, not 2,784.
@@ -321,7 +321,7 @@ unchanged for every write class in T005 §6, since the read consumes the same
 stamps the notes raise.
 
 Not selected: the bit set — on invariants, not on a cost that is measured. Its
-read is 8-19 µs/frame cheaper; its note-side fan-out is **unmeasured** anywhere
+read is 10–23 µs/frame cheaper; its note-side fan-out is **unmeasured** anywhere
 between ~0.3 and 24.4 covering copies per page (24.4 is only the arithmetic
 ceiling), so its note cost is anywhere from ~1.5 µs to ~305 µs/frame. What does
 not depend on that number is that it needs a span index over 4,434 live copies
@@ -332,12 +332,12 @@ at note time, nothing to clear, and nothing to miss.
 **On the rule as written.** The instruction was to take the generation only if
 its read-time cost *and* fallback semantics are superior. Fallback semantics:
 yes — it adds no fallback and no structure that can disagree with the journal
-(§3.3). Read-time: no, not in isolation — 491 stamps against 167 bits, 8-19
-µs/frame worse, and that comparison is 0.02% of the frame in either direction.
-If the owner reads the rule strictly and wants the measured-cheaper read, the bit
-set is the compliant answer and its price is the fan-out index and its
-invariants; the note cost cannot be priced until a fan-out counter exists. That
-trade is stated here so it can be overruled in one line.
+(§3.3). Read-time: no, not in isolation — 44 bitmap words versus 491 stamps,
+10–23 µs/frame worse, and that comparison is 0.02% of the frame in either
+direction. If the owner reads the rule strictly and wants the measured-cheaper
+read, the bit set is the compliant answer and its price is the fan-out index and
+its invariants; the note cost cannot be priced until a fan-out counter exists.
+That trade is stated here so it can be overruled in one line.
 
 ## 6. Conditions the GO rests on
 
@@ -366,6 +366,10 @@ trade is stated here so it can be overruled in one line.
    whether or not the journal has a note for it.
 4. **The whole-span rate stays 0.** Monitor visits/refresh for the key: a jump
    to ~2,784 means a whole-span invalidation and re-opens the decision.
+5. **One switch, with the old path intact.** `VICTORY_GENERATION_WALK` is on
+   unless set to 0. The off path uses today's journal list and sparse walk;
+   summary-off and uncovered-span fallback use that path as well. Equality and
+   fallback tests exercise both sides of the switch.
 
 ## 7. The smallest remaining falsifiable test
 
@@ -373,16 +377,31 @@ No game, no production counter. The first three are obligations on the
 implementation, not just tests, because each is a way the collector can be
 quietly wrong:
 
-1. **One journal acquisition.** The collector must be produced inside the *same*
-   `journal_mut()` acquisition as the asking's `next_asking()` and its notes
-   (`writes`, `watch.rs:1456-1463`), so a note that lands afterwards takes a
-   greater stamp than the asking's and is picked up by the next refresh rather
-   than lost. A collector built from a second read of the journal reopens the
-   window between take and collect.
-2. **The exact cutoff.** The cutoff is per block and is the same `taken` the walk
-   uses: `max(copied.pages[block], ranged)` (`shadow.rs:5611-5613`). `ranged`
-   alone over-collects (safe, slower); `copied.pages` alone misses a range taken
-   whole (unsafe). Test both directions on a copy with a range note.
+1. **Cutoff ownership and one journal acquisition.** `writes()` currently gets
+   only addresses and cannot see `copied.pages`; dropping that cutoff, or
+   collecting from a second journal read after `writes()` returns, is not an
+   implementation of this design. T006 uses a pre-taken snapshot: `update_gap`
+   reads the requested span's `copied.pages` slice and its `ranged` cutoff under
+   the copy-notes lock, releases that lock, and passes both through the asking.
+   The asking's `next_asking()`, any notes and collector construction then share
+   one journal acquisition (`writes`, `watch.rs:1364-1470`): the existing read
+   guard on ahead, published and empty answers, or `journal_mut()` when notes
+   are raised. No return path bypasses the collector with the raw list, and no
+   path collects from a second journal read. A note that lands afterwards takes
+   a greater stamp than the asking's and is
+   picked up by the next refresh rather than lost. Copy notes only advance, and
+   `walk_stale` rechecks its live notes, so an older snapshot can only add a
+   candidate, never lose a write. Do not hold copy notes across the journal ask
+   or take the locks in the opposite order without a separate lock-order review.
+   Snapshot construction is temporary read-side work, not new persistent state;
+   §7.6's local benchmark includes it in the enumeration budget.
+2. **The exact cutoff.** The collector's cutoff is per block and is the same
+   `taken` the walk uses: `max(snapshot.pages[block], snapshot.ranged)`, the
+   pre-taken equivalent of `max(copied.pages[block], ranged)`
+   (`shadow.rs:5611-5613`). `ranged` alone over-collects (safe, slower);
+   `copied.pages` alone misses a range taken whole (unsafe). `min`, and dropping
+   the never-taken term, are both forbidden. Test both directions on a copy with
+   a range note, and test that a later live-note advance can only over-collect.
 3. **`again_at` only what was copied.** `parts_written(&again_at)` and
    `by_parts` (`shadow.rs:5690-5692`) must keep being driven by the pages the
    walk actually took — the collector deciding not to visit a page must keep it
@@ -398,9 +417,10 @@ quietly wrong:
    and never copies nothing for a stale block.
 6. **Replay (local benchmark).** Replay the measured shape — 2,784 blocks, 985
    ever-noted, 7 dirty per refresh, 23.8 refreshes — through the collector and
-   through today's `written.range` path, and report ns/refresh for both. The GO
-   holds only if the collector's per-refresh time is at or below the copy floor
-   (2.3-5.7 ms/frame, §2) plus ≤ 0.3 ms/frame of enumeration.
+   through today's `written.range` path, and report ns/refresh for both. Include
+   the §7.1 span-stamp snapshot as well as collection in the candidate's time.
+   The GO holds only if the collector's per-refresh time is at or below the copy
+   floor (2.3-5.7 ms/frame, §2) plus ≤ 0.3 ms/frame of snapshot and enumeration.
 7. **One A/B run (owner's green light, T017's protocol).** The visit counter
    must fall from 22,007 to ~170 per frame and the per-range ms from 9.0 to the
    copy floor. Anything less falsifies the model in §4.1, not the design.
