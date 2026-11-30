@@ -34,9 +34,13 @@ pub(crate) enum C {
     /// Bytes of watched ranges checked, and of those found unchanged.
     Checked,
     Unchanged,
-    /// Blocks a refresh's walk looked at, and the blocks of those spans the
-    /// journal said were written (`VICTORY_SPARSE_WALK`): the walk's ratio.
+    /// Blocks a refresh's walk looked at, and the blocks its list named
+    /// written (`VICTORY_SPARSE_WALK`): the walk's ratio.
     BlocksWalked,
+    /// The blocks the walk was handed as written in the span: with
+    /// `VICTORY_GENERATION_WALK` those written after the copy took them (the
+    /// collector's list), and on its fallback the journal's whole list for the
+    /// span — not every block the journal has ever said was written.
     BlocksWritten,
     /// Copies that met an unmapped page.
     Fallbacks,

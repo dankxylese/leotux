@@ -5364,6 +5364,11 @@ impl Shadow {
 struct Walked {
     bytes: usize,
     blocks: u64,
+    /// The blocks the list the walk was handed names in the span: with
+    /// `VICTORY_GENERATION_WALK` those the journal found written after the copy
+    /// took them, and on its fallback every block of the span the journal has a
+    /// note of — not every block the journal has ever said was written
+    /// (`C::BlocksWritten`).
     named: u64,
     /// The blocks the walk decided to copy, one per block, however many runs
     /// (`by_parts`) the block is cut into.
@@ -5904,6 +5909,12 @@ mod sparse_walk_tests {
             !std::env::var_os("VICTORY_GENERATION_WALK").is_some_and(|v| v == "0"),
             "this test measures the walk VICTORY_GENERATION_WALK=0 turns off"
         );
+        assert!(
+            crate::watch::light(),
+            "the range's asking is read only with VICTORY_LIGHT_REFRESH on: the cases below weigh a \
+             range note against a block's own, and with it off both sides are 0 — the test would \
+             pass without weighing anything"
+        );
         const SPAN: usize = 8;
         let first_page = crate::watch::unused_span(2 * SPAN);
         let (thin, _thin_room) = copy_span(first_page * PAGE, SPAN);
@@ -6218,6 +6229,39 @@ mod sparse_walk_tests {
         let (runs, walked) = walk_written(&copy, 0, 3, 20, &written, true);
         assert_eq!(runs, vec![(2 * PAGE, 3 * PAGE, true)], "the stale block, whole");
         assert_eq!((walked.blocks, walked.named, walked.copied), (2, 2, 1), "two named, one copied");
+    }
+
+    /// A piece is weighed by its least taken page, not by its latest: the
+    /// snapshot's `since` for a piece is the minimum of its pages' takes (t021
+    /// 7.6), and the piece is skipped only when nothing in it was written after
+    /// every one of them was taken. One whole piece, sixty-three pages taken at
+    /// 10 and one at 20; the journal names a page taken at 10 and written at 15,
+    /// and the page taken at 20 written at its own take. Weighed by the least
+    /// take (10) the piece is descended and the page written at 15 is collected;
+    /// by the latest take (20) it would be skipped whole, and the answer would
+    /// be empty.
+    #[test]
+    fn a_piece_is_weighed_by_its_least_taken_page() {
+        let _armed = crate::watch::armed_asks_in(Vec::new(), true, true);
+        const PIECE: usize = 64;
+        // (The page taken later, and the one written between the two takes.)
+        const LATE: usize = 40;
+        const STALE: usize = 8;
+        let base = crate::watch::unused_span(PIECE);
+        let (copy, _room) = copy_span(base * PAGE, PIECE);
+        let mut notes: Vec<(usize, u64)> = (0..PIECE).map(|block| (block, 10)).collect();
+        notes[LATE].1 = 20;
+        notes_of(&copy, &notes, None);
+        let from = copy.start as usize;
+        let taken = copy.taken(from, from + PIECE * PAGE);
+        let replay = crate::watch::Replay::new(&[(base + STALE, 15), (base + LATE, 20)]);
+        let list = replay.collect(base, base + PIECE, Some(&taken));
+        assert_eq!(list, vec![(base + STALE, 15)], "the page written after its own take, and no other");
+        // (And the walk it is handed to copies that page.)
+        let written: Vec<(usize, u64)> = list.iter().map(|&(page, at)| (page - base, at)).collect();
+        let (runs, walked) = walk_written(&copy, 0, PIECE - 1, 21, &written, true);
+        assert_eq!(runs, vec![(STALE * PAGE, (STALE + 1) * PAGE, true)], "the stale page, whole");
+        assert_eq!((walked.blocks, walked.named, walked.copied), (1, 1, 1), "one named, one copied");
     }
 }
 
@@ -8355,10 +8399,9 @@ mod dirty_at_tests {
 /// asking: the journal is the test's own and the copy's notes are the census's
 /// shape (`docs/knowledge-base/t021-dirty-index-decision.md` 1, 6.1, 7.6).
 ///
-/// Ignored, so the ordinary suite keeps to the fixtures: `-- --ignored --exact`
-/// runs it. The fallback sweep it prints is T005's caveat made a number (§9):
-/// the collector's cost is the whole of the 9.035 ms a frame only while nothing
-/// falls back.
+/// Ignored, so the ordinary suite keeps to the fixtures: the test's own note has
+/// the exact invocation, optimized (`--profile diag`), and why a dev build's
+/// numbers are not the gate's.
 #[cfg(test)]
 mod replay_tests {
     use super::{PAGE, Shadow};
@@ -8388,8 +8431,31 @@ mod replay_tests {
     const BATCHES: usize = 9;
     const REFRESHES: usize = 200;
 
+    /// t021 §7.6's replay. Ignored, and run optimized — a dev build's numbers
+    /// are not this gate's:
+    ///
+    /// ```text
+    /// cargo test --profile diag -p victory-gpu --lib --features diagnostics \
+    ///   --target x86_64-pc-windows-msvc \
+    ///   shadow::replay_tests::a_replay_of_the_heaps_refreshes_measures_the_collector_against_the_list_it_replaces \
+    ///   -- --ignored --exact --nocapture --test-threads=1
+    /// ```
+    ///
+    /// (Measured at 2,136/1,830 ns a refresh — baseline/candidate — 43.6 µs a
+    /// frame at 23.80 refreshes, 1.17×. The `diag` profile is the optimized one
+    /// the gate is read at; `cargo test` without it is a debug build, and its
+    /// numbers are not comparable.)
+    ///
+    /// The sweep is not §4.1's curve of a whole span gone dirty: it is the
+    /// fraction of a run's refreshes that fall back to the journal's list (the
+    /// summaries not kept, or a `writes` that cannot answer), so it prices the
+    /// collection at a fallback rate and says nothing of what a span with more of
+    /// it written costs the walk. Its absolute numbers also drift between runs —
+    /// the all-raw endpoint read ~4.2 µs a refresh against the 2.14 µs baseline
+    /// line of the same run — so the paired baseline/candidate ratio (`speedup`)
+    /// is the measurement to read, not an absolute ns.
     #[test]
-    #[ignore = "a replay benchmark: run it with --ignored --exact (t021 §7.6)"]
+    #[ignore = "a replay benchmark, optimized: cargo test --profile diag -p victory-gpu --lib --features diagnostics --target x86_64-pc-windows-msvc shadow::replay_tests::a_replay_of_the_heaps_refreshes_measures_the_collector_against_the_list_it_replaces -- --ignored --exact --nocapture --test-threads=1 (a dev build's numbers are not valid for the gate)"]
     fn a_replay_of_the_heaps_refreshes_measures_the_collector_against_the_list_it_replaces() {
         // The summaries and the switch, armed for this thread: `Journal::note`
         // raises the summaries of the journal below, and the collector answers
