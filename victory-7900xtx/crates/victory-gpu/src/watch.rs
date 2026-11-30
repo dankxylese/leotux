@@ -10091,6 +10091,198 @@ mod tests {
         assert!(writable(view));
     }
 
+    /// A block the guards made read-only in one region, and whose protection
+    /// the title splits afterwards (its second 4 KiB page `PAGE_NOACCESS`, a
+    /// protection of its own): the give-back may not take the block's first
+    /// page's protection for the whole of it. The `PROTECTED` bit says the
+    /// block was guarded; it does not say the block is still one protection,
+    /// and a whole-block `VirtualProtect(PAGE_READWRITE)` on its word makes
+    /// the title's page writable — the region-wise path refuses it, and that
+    /// refusal is what this pins.
+    #[test]
+    fn a_split_protection_in_a_protected_block_is_not_made_writable() {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(guard(view, view + BLOCK).is_some(), "the block, read-only by our hand");
+        assert!(PROTECTED.all(block, block + 1), "the bit that stands for the block");
+        // (The title protects the block's second page itself: one call over
+        // that page alone, its protection, not the block's.)
+        let mut old = 0;
+        assert_ne!(
+            unsafe { VirtualProtect((view + KERNEL_PAGE) as *const _, KERNEL_PAGE, PAGE_NOACCESS, &mut old) },
+            0,
+            "the title's own protection of the block's second page"
+        );
+        // (The precondition that makes the block's answer ambiguous: two
+        // protections in one block, the first ours.)
+        assert_eq!(protection_of(view), PAGE_READONLY, "the first page, read-only by our hand");
+        assert_eq!(protection_of(view + KERNEL_PAGE), PAGE_NOACCESS, "the second page, the title's");
+        let back = writable_one(block);
+        assert!(
+            !back,
+            "the give-back of a block split under it came back \"given back\" on its first page's \
+             protection ({:#x} is {:#x} now): the title's own protection of the second page was made \
+             writable with it",
+            view + KERNEL_PAGE,
+            protection_of(view + KERNEL_PAGE)
+        );
+        assert_eq!(
+            protection_of(view + KERNEL_PAGE),
+            PAGE_NOACCESS,
+            "the title's own protection of the block's second page was made writable by the give-back"
+        );
+    }
+
+    /// The same split in a run of two guarded blocks, through the production
+    /// fault path: one `VirtualProtect` over the whole run on the strength of
+    /// its `PROTECTED` bits takes the second block's `PAGE_NOACCESS` tail with
+    /// it. The run's call is refused, the block that is ours comes back a block
+    /// at a time, and the block left read-only keeps the record its next fault
+    /// is taken by.
+    #[test]
+    fn a_split_protection_in_a_protected_run_is_not_made_writable() {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+        const TWO: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(TWO);
+        let _views = Views::take(section, &[(view, TWO)]);
+        let (first, second) = (view / BLOCK, view / BLOCK + 1);
+        assert!(guard(view, view + TWO).is_some(), "both blocks, read-only by our hand");
+        assert!(PROTECTED.all(first, second + 1), "the bits that stand for the run");
+        // (The title protects the run's last page itself: the run is no one
+        // protection and the second block is two regions.)
+        let tail = view + TWO - KERNEL_PAGE;
+        let mut old = 0;
+        assert_ne!(
+            unsafe { VirtualProtect(tail as *const _, KERNEL_PAGE, PAGE_NOACCESS, &mut old) },
+            0,
+            "the title's own protection of the run's last page"
+        );
+        assert_eq!(protection_of(view), PAGE_READONLY, "the run's first page, read-only by our hand");
+        assert_eq!(protection_of(tail), PAGE_NOACCESS, "its last page, the title's");
+        let (opened, _, _, refused) = open_fault(view, view + TWO, Some(second), false);
+        assert!(
+            refused,
+            "the give-back over a split run was not refused: one call took both blocks' bits for one \
+             protection and made the title's PAGE_NOACCESS page writable ({tail:#x} is {:#x} now)",
+            protection_of(tail)
+        );
+        assert_eq!(
+            protection_of(tail),
+            PAGE_NOACCESS,
+            "the title's own protection of the run's last page was made writable by the run's give-back"
+        );
+        assert!(
+            writable(view),
+            "the block that is ours did not come back a block at a time ({opened} opened)"
+        );
+        assert!(
+            guarded(second, |g| g.desynced.contains(&second)),
+            "the block the run's give-back did not reach is not recorded ({:#x}): its next fault is declined",
+            second * BLOCK
+        );
+        assert!(
+            !guarded(first, |g| g.desynced.contains(&first)),
+            "the block the give-back came back for is recorded as one left read-only"
+        );
+    }
+
+    /// A block at the top of the address space — `0x7fff_ffff_0000`, past the
+    /// user range, so one Windows will not describe and the last the guards'
+    /// 128 TiB of bits still reach — forgotten however the test ends: no
+    /// record, bit or mark of it reaches the next test on the thread.
+    struct UnmappedTop(usize);
+
+    impl Drop for UnmappedTop {
+        fn drop(&mut self) {
+            forget_guard_state(self.0, self.0 + 1);
+        }
+    }
+
+    /// The region walk's third answer — the query failed, or did not advance —
+    /// is not the absent one. A block it could not look at keeps the refusal
+    /// record the all-view give-back left, so the next title fault there is the
+    /// handler's to take; read as absent, the record is dropped by the mapping
+    /// change's own cleanup and that fault is declined.
+    #[test]
+    fn a_refused_give_back_over_a_walk_that_could_not_answer_keeps_its_record() {
+        /// The address space's last 64 KiB block: `0x7fff_ffff_0000`.
+        const LAST: usize = 0x7FFF_FFFF;
+        let _seams = seams::armed();
+        assert!(
+            allocation_at(LAST * BLOCK).is_none(),
+            "the fixture's premise: {:#x} is an address VirtualQuery cannot answer for",
+            LAST * BLOCK
+        );
+        let _top = UnmappedTop(LAST);
+        // (The bit of a block the guards made read-only, and no entry of theirs:
+        // the state a refused regroup or a `Held` in its drop interval leaves,
+        // which the mapping change's recovery is for.)
+        {
+            let mut g = Guards::lock(shard_of(LAST));
+            g.protected.remove(LAST);
+            g.desynced.remove(&LAST);
+        }
+        PROTECTED.set(LAST);
+        assert!(PROTECTED.all(LAST, LAST + 1), "the bit of a block we made read-only");
+        // (The runtime's own notification — `title_memory_remapped` reaches
+        // this — and its recovery: the give-back is tried, the walk cannot
+        // answer for the block, and the record a refused give-back leaves is
+        // what the block's own next fault is taken by.)
+        title_memory_changed(LAST * BLOCK, BLOCK);
+        assert!(
+            guarded(LAST, |g| g.desynced.contains(&LAST)),
+            "the refusal record at {:#x} was dropped: the region walk's unknown answer was read as an \
+             absent block, and the next title fault there is declined",
+            LAST * BLOCK
+        );
+    }
+
+    /// The two facts a region walk gives are not the only states there are: a
+    /// walk that could not look must fail closed, where a block with no
+    /// committed title region — a repeat's hole, a view the host has unmapped —
+    /// is an absent one and no refused give-back. The unknown answer is what an
+    /// all-view open reads to admit a store onto memory it could not look at,
+    /// and what a mapping change's refusal filter reads to drop a record.
+    #[test]
+    fn a_region_walk_that_could_not_answer_is_not_an_absent_block() {
+        /// The address space's last 64 KiB block: `0x7fff_ffff_0000`.
+        const LAST: usize = 0x7FFF_FFFF;
+        let _seams = seams::armed();
+        let _top = UnmappedTop(LAST);
+        assert!(
+            allocation_at(LAST * BLOCK).is_none(),
+            "the fixture's premise: {:#x} is an address VirtualQuery cannot answer for",
+            LAST * BLOCK
+        );
+        assert!(
+            !regions_writable(LAST),
+            "a walk that could not answer is no block of writable regions"
+        );
+        assert!(
+            !regions_absent_or_writable(LAST),
+            "the walk's unknown answer at {:#x} reads as an absent block: a refusal record there is \
+             dropped and an all-view open admits a store onto memory it could not look at",
+            LAST * BLOCK
+        );
+        // (The absent answer a gone view gives stays a success: the walk reaches
+        // the end of a block with nothing committed of the title's there.)
+        let hole = placeholder(1);
+        let absent = hole / BLOCK;
+        let answer = regions_absent_or_writable(absent);
+        // SAFETY: our placeholder, as `placeholder` reserved it.
+        unsafe { VirtualFree(hole as *mut _, 0, MEM_RELEASE) };
+        forget_guard_state(absent, absent + 1);
+        assert!(
+            answer,
+            "a block with no committed title region became a refused give-back: a view the host has \
+             unmapped is skipped by an all-view open, not declined"
+        );
+    }
+
     /// A partial cut whose give-back is refused keeps its recovery record after
     /// the mapping change has finished. The change clears guard state for the
     /// cut range, but must not erase the only provenance for the surviving
