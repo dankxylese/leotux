@@ -5348,7 +5348,7 @@ fn never_taken(pages: &[u64], base: usize, first: usize, last: usize) -> Vec<usi
 
 #[cfg(test)]
 mod sparse_walk_tests {
-    use super::{Later, PAGE, Shadow, Walked, sparse_walk};
+    use super::{Later, PAGE, Ranged, Shadow, Walked, sparse_walk};
     use std::sync::Arc;
 
     /// The blocks of a copy here.
@@ -5397,6 +5397,28 @@ mod sparse_walk_tests {
 
     /// A title address low enough for the journal's summaries: 16 MiB.
     const TITLE: usize = 0x0100_0000;
+
+    /// The copy's own notes of its span, as the two sides of the collector's
+    /// cutoff need them: `pages` are (block, the asking it was last copied at),
+    /// and `ranged` the asking a range holding the whole span was taken at
+    /// (`None`: no range note). A fixture sets them by hand to put the two
+    /// stamps on either side of a note; a run's come from its takes.
+    fn notes_of(copy: &Shadow, pages: &[(usize, u64)], ranged: Option<u64>) {
+        let (at, end) = (copy.start as usize, (copy.start + copy.len) as usize);
+        let mut notes = copy.copied.lock().unwrap_or_else(|e| e.into_inner());
+        notes.ranges = Ranged::default();
+        for &(block, stamp) in pages {
+            notes.pages[block] = stamp;
+        }
+        if let Some(taken) = ranged {
+            notes.ranges.add(at, end, taken);
+        }
+    }
+
+    /// The asking the copy took `block` at (0: never).
+    fn stamp_of(copy: &Shadow, block: usize) -> u64 {
+        copy.copied.lock().unwrap_or_else(|e| e.into_inner()).pages[block]
+    }
 
     /// [`copy_at`] of `blocks` blocks: a copy whose span is `blocks` 64 KiB
     /// blocks of "title memory" at `start`, and the room its CPU side is in.
@@ -5733,6 +5755,123 @@ mod sparse_walk_tests {
             examined <= 2,
             "the collector looked at {examined} entries of the journal's `written` for the span: the \
              two the fourth piece's notes name, not the 192 the three clean pieces hold"
+        );
+    }
+
+    /// The two sides of the collector's cutoff, one refresh each: a block whose
+    /// own stamp is newer than a range's, with the note between them; a block
+    /// whose range's stamp is newer than its own, the note between; and a block
+    /// never taken on its own (stamp 0) that the range's take holds. None of the
+    /// three is visited — each note is a write the copy already holds — and a
+    /// fourth block, written after the copy took it, is copied in the first. A
+    /// collector that weighed the range alone, the page alone, or their least
+    /// visits at least one of the three: `max` of the two is the whole test.
+    ///
+    /// The copy's notes are set by hand between the refreshes ([`notes_of`]),
+    /// against the asking the journal itself gave the take: the sides are put
+    /// relative to it, never guessed.
+    #[test]
+    fn a_refresh_through_the_journal_takes_the_greater_of_a_blocks_stamp_and_the_ranges() {
+        assert!(sparse_walk(), "the refresh walks sparsely unless VICTORY_SPARSE_WALK=0");
+        assert!(
+            !std::env::var_os("VICTORY_GENERATION_WALK").is_some_and(|v| v == "0"),
+            "this test measures the walk VICTORY_GENERATION_WALK=0 turns off"
+        );
+        const SPAN: usize = 8;
+        let first_page = crate::watch::unused_span(2 * SPAN);
+        let (thin, _thin_room) = copy_span(first_page * PAGE, SPAN);
+        let (full, _full_room) = copy_span((first_page + SPAN) * PAGE, SPAN);
+        let (at, base) = (thin.start as usize, thin.start as usize / PAGE);
+        let pages = |blocks: &[usize]| -> Vec<(usize, u16)> { blocks.iter().map(|&block| (base + block, u16::MAX)).collect() };
+        let span = (base, base + SPAN);
+        assert!(
+            crate::watch::no_notes(span.0, span.1),
+            "a note of another fixture is in the span before its first refresh"
+        );
+
+        // The take that gives all eight blocks a stamp of their own, at one
+        // asking, nothing written: the askings below are put against it.
+        let (taken, taken_runs) = {
+            let _armed = crate::watch::armed_asks(vec![(span.0, span.1, Vec::new())]);
+            let mut later = Later::default();
+            let taken = thin.update_gap(at, at + SPAN * PAGE, Some(&mut later));
+            (taken, shifted(&later.runs, at))
+        };
+        assert_eq!((taken.1, taken.2), (SPAN as u64, SPAN as u64), "the first refresh takes what it visits");
+        assert_eq!(taken_runs, vec![(0, SPAN * PAGE, false)]);
+        let asking = stamp_of(&thin, 0);
+        assert!(asking != 0, "the copy's blocks carry the asking they were taken at");
+        // (An asking past any the journal reaches here, so a stamp set to it is
+        // newer than every note of this fixture.)
+        let newer = asking + 1_000_000;
+
+        // A case's notes: every block at the take's asking, but those named.
+        let notes = |over: &[(usize, u64)]| -> Vec<(usize, u64)> {
+            let mut all: Vec<(usize, u64)> = (0..SPAN).map(|block| (block, asking)).collect();
+            for &(block, stamp) in over {
+                all[block] = (block, stamp);
+            }
+            all
+        };
+        // One refresh with those notes on the copy, the journal told of the
+        // blocks `written` names, and the runs it left.
+        let refresh = |written: &[usize], of: &[(usize, u64)], ranged: Option<u64>| {
+            notes_of(&thin, of, ranged);
+            let _armed = crate::watch::armed_asks(vec![(span.0, span.1, pages(written))]);
+            let mut later = Later::default();
+            let walked = thin.update_gap(at, at + SPAN * PAGE, Some(&mut later));
+            (walked, shifted(&later.runs, at))
+        };
+
+        // (a) Block 1's own stamp is `newer`, the range's `asking`, and the note
+        // falls between them: the range alone would visit it. Block 2 was taken
+        // at `asking` and written after: it is copied.
+        let case = notes(&[(1, newer), (2, asking)]);
+        let (first, first_runs) = refresh(&[1, 2], case.as_slice(), Some(asking));
+        notes_of(&full, case.as_slice(), Some(asking));
+        let (oracle_runs, oracle) = walk_written(&full, 0, SPAN - 1, 1, &[(1, 1), (2, u64::MAX)], false);
+        assert_eq!(first_runs, oracle_runs, "the refresh copies the walk's runs");
+        assert_eq!(first.0, oracle.bytes, "and the same bytes");
+        assert_eq!(first.2, oracle.copied, "and the same blocks");
+        assert_eq!(first_runs, vec![(2 * PAGE, 3 * PAGE, true)], "block 2, and only block 2");
+        assert_eq!(
+            (first.1, first.2),
+            (1, 1),
+            "one block visited and copied: block 1's own stamp (`newer`) is past its note, though the \
+             range's `asking` is not — a collector weighing the range alone visits it too"
+        );
+
+        // (b) Block 3's own stamp is `asking`, the range's `newer`, and the note
+        // falls between them: the page alone would visit it.
+        let case = notes(&[(1, newer), (2, asking), (3, asking)]);
+        let (second, second_runs) = refresh(&[3], case.as_slice(), Some(newer));
+        notes_of(&full, case.as_slice(), Some(newer));
+        let (oracle_runs, oracle) = walk_written(&full, 0, SPAN - 1, 1, &[(1, 1), (2, 1), (3, 1)], false);
+        assert_eq!(second_runs, oracle_runs, "the refresh copies the walk's runs");
+        assert_eq!(second.0, oracle.bytes, "and the same bytes");
+        assert_eq!(second.2, oracle.copied, "and the same blocks");
+        assert_eq!(
+            (second.1, second.2, second.0),
+            (0, 0, 0),
+            "nothing visited, nothing copied: the range's `newer` holds block 3, though its own stamp \
+             (`asking`) does not — a collector weighing the page alone visits it"
+        );
+
+        // (c) Block 4 was never taken on its own (stamp 0) and the range's
+        // `newer` holds it: dropping the range leaves 0, which every write is
+        // after.
+        let case = notes(&[(1, newer), (2, asking), (3, asking), (4, 0)]);
+        let (third, third_runs) = refresh(&[4], case.as_slice(), Some(newer));
+        notes_of(&full, case.as_slice(), Some(newer));
+        let (oracle_runs, oracle) = walk_written(&full, 0, SPAN - 1, 1, &[(1, 1), (2, 1), (3, 1), (4, 1)], false);
+        assert_eq!(third_runs, oracle_runs, "the refresh copies the walk's runs");
+        assert_eq!(third.0, oracle.bytes, "and the same bytes");
+        assert_eq!(third.2, oracle.copied, "and the same blocks");
+        assert_eq!(
+            (third.1, third.2, third.0),
+            (0, 0, 0),
+            "nothing visited: block 4's stamp of 0 is a block the range's `newer` has taken, not one \
+             never taken — dropping the ranged term visits it"
         );
     }
 }
