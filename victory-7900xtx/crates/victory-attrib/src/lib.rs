@@ -9,8 +9,8 @@
 //! says it ran.
 //!
 //! This crate is that part and only that part — the plan (which probe goes
-//! where, and where the calls then cut), the pool of probes with the fence rule
-//! that says when one may be used again, and the arithmetic from ticks to time
+//! where, and where the calls then cut), the pool of probes, which a submission
+//! owns until its numbers have been read, and the arithmetic from ticks to time
 //! by [`Role`]. There is no D3D12 here and no submission: `victory-gpu` records
 //! the probe lists and calls these under its own submission lock. Keeping them
 //! out of it is what lets the arithmetic be checked on a machine with no GPU,
@@ -269,7 +269,8 @@ pub struct Offer {
     pub enabled: bool,
     /// `VICTORY_CARD_SPANS` is on (the two are mutually exclusive).
     pub card_spans: bool,
-    /// Free probes the pool can give this submission's final fence target.
+    /// Free probes the pool has for this submission: never used, or read and
+    /// given back.
     pub budget: usize,
 }
 
@@ -545,12 +546,16 @@ pub fn fenced(completed: u64, target: u64) -> bool {
 /// The fence of each pre-recorded probe list: the submission it was last
 /// handed to, 0 if none.
 ///
-/// A slot is only handed out again once the layer's own fence says the
-/// submission that used it has run (`spans.rs`'s rule, kept verbatim), and
-/// never while the device is gone. Taking is all or nothing: a plan of five
-/// probes that finds four leaves the pool exactly as it was, so no submission
-/// ever sends a probe it did not reserve or re-stamps a slot another
-/// submission's results are still coming to.
+/// A probe is free only while it has never been used or after its results were
+/// read and given back ([`Pool::give_back`]); a fence that has passed is not a
+/// release. `spans.rs` may take a slot again as soon as the fence passes
+/// because it reads that slot's results in the same call that takes it; a
+/// reading made at landing, as `VICTORY_GPU_ATTRIB`'s is, has no such pairing,
+/// and a slot handed out again between its fence and its read would give the
+/// older submission the newer one's ticks. Nothing is handed out while the
+/// device is gone, and taking is all or nothing: a plan of five probes that
+/// finds four leaves the pool exactly as it was, so no submission ever sends a
+/// probe it did not reserve or takes one another submission still owns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool {
     last_fence: Vec<u64>,
@@ -574,13 +579,16 @@ impl Pool {
         self.last_fence.is_empty()
     }
 
-    /// The submission `slot` was last handed to; 0 if it never was.
+    /// The submission `slot` is owned by; 0 when it is free (never used, or
+    /// given back after its results were read).
     pub fn fence(&self, slot: usize) -> u64 {
         self.last_fence[slot]
     }
 
-    /// How many probes could be taken for `target` now, without taking them:
-    /// what a caller asks before it plans.
+    /// How many probes are free for `target` now, without taking them: never
+    /// used, or read and given back. What a caller asks before it plans;
+    /// `completed` and `target` still have to be real, so a lost device frees
+    /// nothing.
     pub fn budget(&self, completed: u64, target: u64) -> usize {
         if !fenced(completed, target) {
             return 0;
@@ -591,9 +599,10 @@ impl Pool {
             .count()
     }
 
-    /// Exactly `n` probes, or none and no change: the slots of this
+    /// Exactly `n` free probes, or none and no change: the slots of this
     /// submission, in order, each stamped with the fence their results come
-    /// after.
+    /// after. A probe another submission has not read is not free, whatever
+    /// its fence says.
     pub fn take(&mut self, n: usize, completed: u64, target: u64) -> Result<Vec<usize>, Refusal> {
         if completed == u64::MAX {
             return Err(Refusal::DeviceLost);
@@ -621,8 +630,9 @@ impl Pool {
         Ok(free)
     }
 
-    /// Puts probes back after their results were read: free at once, since
-    /// the fence that had to pass before the read has passed.
+    /// Puts probes back after their results were read: the one release.
+    /// Nothing else frees a probe, so the caller that reads is the caller that
+    /// gives back.
     pub fn give_back(&mut self, probes: &[usize]) {
         for &slot in probes {
             if let Some(fence) = self.last_fence.get_mut(slot) {
@@ -682,7 +692,7 @@ impl Reserved {
 
     /// Reads the ticks the probes wrote, in probe order, once the fence says
     /// the submission ran, and adds them to `book`. Returns the slots to give
-    /// back to the pool.
+    /// back to the pool — the only thing that makes them free again.
     ///
     /// Refused — and consuming nothing — while the fence is short of the
     /// target (`Pending`), on a lost device, on a second read (`AlreadyRead`,
@@ -1207,24 +1217,31 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_is_never_reused_before_its_fence() {
+    fn a_probe_is_only_free_after_its_results_are_read() {
+        // The card's fence passing is not the release. Until the
+        // submission's numbers have been read it still owns its probe, and
+        // handing that probe to another submission would make the first read
+        // the second's ticks — a wrong number, not a lost one.
         let mut pool = Pool::new(1);
         assert_eq!(pool.take(1, 0, 10), Ok(vec![0]));
         assert_eq!(pool.fence(0), 10);
-        for completed in [0, 8, 9] {
+        for completed in [0, 8, 9, 10, 11, u64::MAX - 1] {
             assert_eq!(
-                pool.take(1, completed, 11),
+                pool.take(1, completed, 12),
                 Err(Refusal::Unfunded),
                 "completed {completed}"
             );
-            assert_eq!(pool.fence(0), 10, "a pending slot keeps its fence");
+            assert_eq!(
+                pool.budget(completed, 12),
+                0,
+                "an unread probe is not free at completed {completed}"
+            );
+            assert_eq!(pool.fence(0), 10, "an unread slot keeps its fence");
         }
-        // Exactly the old fence frees it; the new use is pending again.
-        assert_eq!(pool.take(1, 10, 11), Ok(vec![0]));
-        assert_eq!(pool.fence(0), 11);
-        // Read and given back: free at once.
+        // Read, then given back: free at once, and nothing else was.
         pool.give_back(&[0]);
         assert_eq!(pool.fence(0), 0);
+        assert_eq!(pool.budget(0, 12), 1);
         assert_eq!(pool.take(1, 0, 12), Ok(vec![0]));
     }
 
@@ -1260,22 +1277,35 @@ mod tests {
     }
 
     #[test]
-    fn submissions_of_different_group_counts_do_not_share_a_probe() {
+    fn an_unread_probe_stays_owned_whatever_the_fence_says() {
+        // Two submissions sent at ten, the first signalled at 11 and the
+        // second, of three calls, at 13. Neither probe is free once its fence
+        // passes: each is still its submission's until that submission has
+        // read it.
         let mut pool = Pool::new(2);
         let one = final_target(10, 1).expect("late");
         let three = final_target(10, 3).expect("sync");
         assert_eq!((one, three), (11, 13));
         assert_eq!(pool.take(1, 10, one), Ok(vec![0]));
         assert_eq!(pool.take(1, 10, three), Ok(vec![1]));
-        // The card finished the first submission only: its probe is free, the
-        // three-group one's is not, though both were sent at ten.
-        assert_eq!(pool.budget(one, 12), 1);
-        assert_eq!(pool.take(1, one, 12), Ok(vec![0]));
-        assert_eq!(pool.take(1, one, 13), Err(Refusal::Unfunded));
+        for completed in [10, one, 12, three, 14, u64::MAX - 1] {
+            assert_eq!(pool.budget(completed, 15), 0, "completed {completed}");
+            assert_eq!(
+                pool.take(2, completed, 15),
+                Err(Refusal::Unfunded),
+                "completed {completed}"
+            );
+        }
+        // One of them read and given back: exactly that one comes back, and
+        // the other stays where its submission left it.
+        pool.give_back(&[0]);
+        assert_eq!(pool.budget(14, 15), 1);
+        assert_eq!(pool.take(1, 14, 15), Ok(vec![0]));
+        assert_eq!(pool.take(1, 14, 16), Err(Refusal::Unfunded));
         assert_eq!(
-            pool.budget(three, 14),
-            1,
-            "at thirteen the second is free too"
+            pool.fence(1),
+            three,
+            "the unread probe is still the second submission's"
         );
     }
 
