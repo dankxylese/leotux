@@ -358,6 +358,36 @@ pub(crate) fn no_notes(first: usize, last: usize) -> bool {
     journal().written.range(first..last).next().is_none()
 }
 
+/// Test only: the pages [`Journal::written_since`] hands a walk over
+/// `[first, last)` for a copy whose notes are `taken`, on a journal of the notes
+/// `written` (`(page, the asking that last found it written)`, in page order) —
+/// the collector asked over a journal the test built, in the state a run asks it
+/// in, without the process's journal and a kernel asking per refresh.
+///
+/// The notes are made by [`Journal::note`] with the summaries armed
+/// ([`armed_asks_in`]), so the summaries are the ones a run's notes raise: a
+/// journal whose summaries were not raised answers with the whole list rather
+/// than the collector's, which the assertion below refuses — a test that forgot
+/// to arm them would otherwise compare the journal's list with itself.
+#[cfg(test)]
+pub(crate) fn collected(written: &[(usize, u64)], first: usize, last: usize, taken: Option<&Taken>) -> Vec<(usize, u64)> {
+    assert!(summarised(), "a collected journal is summarized: arm the summaries before its notes");
+    let mut j = Journal {
+        written: BTreeMap::new(),
+        parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        ahead: Vec::new(),
+        ahead_asked: 0,
+        kept: false,
+        region_last: Vec::new(),
+        piece_last: Vec::new(),
+        block_last: Vec::new(),
+    };
+    for &(page, now) in written {
+        j.note(page, WHOLE, now);
+    }
+    j.written_since(first, last, taken)
+}
+
 /// Grows a summary to hold `at` and raises it to `now`: in steps of
 /// [`SUMMARY_STEP`], to `max` at most ([`REGIONS_MAX`], [`BLOCKS_MAX`]). An
 /// entry beyond `max` is not made, and a span that reaches it is never

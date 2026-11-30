@@ -5541,13 +5541,39 @@ mod sparse_walk_tests {
     }
 
     /// Four hundred refreshes of random parts of the copy, the journal naming
-    /// random blocks of them written: the two walks find the same runs, and the
-    /// sparse one never looks at more blocks than the other. (The sequence is
-    /// fixed: `written` is in page order, as `crate::watch::writes` gives it.)
+    /// random blocks of them written: the three walks find the same runs, the
+    /// sparse one never looks at more blocks than the full one, and the
+    /// collector's never more than the sparse walk over the same journal. (The
+    /// sequence is fixed: `written` is in page order, as `crate::watch::writes`
+    /// gives it.)
+    ///
+    /// The third arm is the collector's: a copy at a title address its summaries
+    /// reach, walked with the pages [`crate::watch::Journal::written_since`]
+    /// hands its take ([`crate::watch::collected`]) out of a journal kept across
+    /// the whole sequence — every block any step found written, with the asking
+    /// that last found it written — and a second copy walked sparsely over that
+    /// journal's whole list, which is what the collector is read against. A step
+    /// writes a block and copies it in the same refresh, so that list is the
+    /// step's writes and the history the copy has since taken: the collector
+    /// looks at the first and not the second, and strictly fewer blocks than the
+    /// sparse walk of the whole list at least once.
     #[test]
     fn every_refresh_of_a_random_sequence_finds_the_same_blocks() {
         let (full, _full_room) = copy_of();
         let (sparse, _sparse_room) = copy_of();
+        // The generation arms, at a title address the summaries reach (a heap
+        // address of this process is past them, where the collector answers with
+        // the whole list), with the summaries and the switch armed for the
+        // thread: `Journal::note` raises the summaries on the journal `collected`
+        // builds, and the collector answers only with both on.
+        let _armed = crate::watch::armed_asks_in(Vec::new(), true, true);
+        let base = crate::watch::unused_span(2 * BLOCKS);
+        let (generation, _generation_room) = copy_at(base * PAGE);
+        let (sparse_journal, _sparse_journal_room) = copy_at((base + BLOCKS) * PAGE);
+        // The journal's history across the sequence: every block found written,
+        // with the asking that last found it written (`Journal::note`'s record,
+        // monotone — a page keeps the asking of its last write).
+        let mut history: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = |n: usize| {
             seed ^= seed << 13;
@@ -5556,6 +5582,7 @@ mod sparse_walk_tests {
             (seed % n as u64) as usize
         };
         let mut fewer = false;
+        let mut fewer_generation = false;
         for step in 0..400u64 {
             let (x, y) = (next(BLOCKS), next(BLOCKS));
             let (a, b) = (x.min(y), x.max(y));
@@ -5574,8 +5601,46 @@ mod sparse_walk_tests {
             assert_eq!(full_walked.named, sparse_walked.named, "step {step}");
             assert!(sparse_walked.blocks <= full_walked.blocks, "step {step}");
             fewer |= sparse_walked.blocks < full_walked.blocks;
+
+            // The third arm: this step's notes into the history, the copy's take
+            // as it stands, the collector's list for the span, and the same walk
+            // of it — beside the sparse walk of the journal's whole list.
+            for &block in &written {
+                history.insert(base + block, now);
+            }
+            let (from, to) = (generation.start as usize + a * PAGE, generation.start as usize + (b + 1) * PAGE);
+            let taken = generation.taken(from, to);
+            let pages: Vec<(usize, u64)> = history.iter().map(|(&page, &at)| (page, at)).collect();
+            let collected: Vec<(usize, u64)> = crate::watch::collected(&pages, from / PAGE, to.div_ceil(PAGE), Some(&taken))
+                .iter()
+                .map(|&(page, at)| (page - base, at))
+                .collect();
+            let whole: Vec<(usize, u64)> = pages.iter().map(|&(page, at)| (page - base, at)).collect();
+            let (generation_runs, generation_walked) = walk_written(&generation, a, b, now, &collected, true);
+            let (_, sparse_journal_walked) = walk_written(&sparse_journal, a, b, now, &whole, true);
+            assert_eq!(
+                generation_runs, full_runs,
+                "step {step}: the collector's blocks are the ones written since the take"
+            );
+            assert_eq!(generation_walked.bytes, full_walked.bytes, "step {step}");
+            assert_eq!(generation_walked.copied, full_walked.copied, "step {step}");
+            assert_eq!(generation_walked.named, collected.len() as u64, "step {step}: the collector's own list");
+            assert!(generation_walked.named <= sparse_journal_walked.named, "step {step}");
+            assert!(
+                generation_walked.blocks <= sparse_walked.blocks,
+                "step {step}: the collector looks at no more blocks than the journal's list"
+            );
+            assert!(
+                generation_walked.blocks <= sparse_journal_walked.blocks,
+                "step {step}: and no more than the sparse walk of the journal it was collected from"
+            );
+            fewer_generation |= generation_walked.blocks < sparse_journal_walked.blocks;
         }
         assert!(fewer, "the sparse walk looked at fewer blocks at least once");
+        assert!(
+            fewer_generation,
+            "the collector looked at fewer blocks than the journal's list at least once"
+        );
     }
 
     /// The blocks a refresh copies are the blocks of the runs it leaves, not
