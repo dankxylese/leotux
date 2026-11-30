@@ -65,6 +65,88 @@ The main effort must move to two structural programs:
 Small patches remain worthwhile when cheap and independently verified, but
 must be time-boxed and treated as supporting work rather than the strategy.
 
+## The problem in plain terms
+
+A useful way to describe the current problem is that the Xbox CPU and GPU share
+one pool of memory, while the PC has system RAM and separate graphics-card
+memory. The title continues behaving as though data is available coherently to
+both processors. Our layer must reconcile title memory, CPU-side host copies,
+and GPU resources without changing the title's own engine.
+
+That model is broadly correct, and so is the relay-race analogy for genuine
+dependencies: the title writes data, the GPU consumes it, the title may read a
+result, and later work depends on that result. Additional threads can hash,
+detile, copy, and prepare resources, but they cannot execute those dependent
+steps out of order. The run84 frame-time range of roughly 68-80 ms and 12-15
+FPS is exactly the regime this explanation describes.
+
+The exact block and byte counts are scene-dependent, and not every resource is
+duplicated in the same way. The important point is the discovery, movement,
+and ordering work around the copies, not a fixed figure such as 10,000 blocks
+or 100 MB in every frame.
+
+### Two qualifications to the simple explanation
+
+First, "the graphics card is not the bottleneck" is only a description of the
+present 70-80 ms frame, not of the 30 FPS target. The submitting thread
+currently paces many frames and leaves the card idle behind it. But run84 also
+measured about 35 ms of GPU-busy time in its median paired sample and 41.5 ms
+in later samples. Once CPU time falls toward 33.3 ms, the GPU is already a
+second wall. Resolution reduction therefore does little now, while perfect CPU
+optimization alone would still not establish stable native 30 FPS.
+
+Second, not every wait is an unavoidable title dependency. The title's real
+read-after-write chain is fixed, but our implementation adds coarser waits:
+whole refresh groups, broad heap-record operations, protection cycles over
+large regions, and whole-declaration comparisons. Those are implementation
+choices that can be redesigned without reordering the title's actual work.
+
+### Our answer in the same terms
+
+Think of RAM and VRAM as two warehouses whose contents must agree. Too much of
+the current process consists of searching large parts of a warehouse for
+changes, moving the resulting parcels, and making a dispatcher wait for a whole
+delivery round before using the few parcels it needs.
+
+Our answer is not to send the next frame's runners onto the track before the
+current frame is safe. It is to remove unnecessary relay legs inside the
+current frame:
+
+1. **Keep a ledger instead of searching the warehouse.** CPU-side allocation
+   policies or exact store instrumentation record changes where practical,
+   with complete guard coverage retained as fallback. On the GPU, a write
+   journal records UAV stores so comparison can visit changed regions rather
+   than whole declared buffers.
+2. **Give each delivery its own ticket.** A submission waits for the particular
+   ranges it consumes rather than for unrelated entries in a whole refresh
+   group. Independent work proceeds, while every genuine title dependency
+   stays in order.
+3. **Use fewer GPU resources on our own bookkeeping.** Compare fewer unchanged
+   bytes, batch tiny fills, and remove unnecessary layer-owned commands. Then
+   measure the title's own GPU floor independently.
+
+This is not making relay runners overtake one another. It is removing
+unnecessary checkpoints and preventing every runner from waiting for everybody
+else's parcel.
+
+### Why next-frame speculation is not the first answer
+
+Overlapping frames does not reduce the work itself and does not solve a GPU
+floor above 33.3 ms. Starting the next frame before the current one's required
+results are available also introduces exactly the stale-data and ordering
+risks the current architecture already has to control.
+
+Cross-frame scheduling may be evaluated after the current frame's avoidable
+discovery, comparison, copying, and waiting are gone. It is not a substitute
+for those reductions.
+
+The simple shared-memory explanation therefore tells us why we are at 12-15
+FPS, but not why speculative next-frame execution is the only remaining path.
+Our immediate path is less discovery, less comparison and copying, and waiting
+only on genuine dependencies. If the title's own GPU work still exceeds 33.3
+ms after our layer's overhead is removed, that is a separate hardware/fidelity
+boundary that must be stated plainly.
+
 ## Program A: measurement and attribution
 
 A common measurement layer is required before expensive restructuring.
