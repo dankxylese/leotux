@@ -417,23 +417,108 @@ impl Decision {
 /// Off, unfunded, or beside card spans, the plan is the identity: what the
 /// submission sends is exactly what it sends today.
 pub fn plan(shape: &Shape, offer: Offer) -> Decision {
-    // T002 phase B. The rules the tests below pin, in the order they apply:
-    //   !offer.enabled                     -> Off, identity;
-    //   offer.card_spans                   -> CardSpans, identity (spans.rs
-    //                                         shifts `firsts` without a mark);
-    //   lists == 0                         -> Empty, identity;
-    //   segments empty, or [0].at != 0     -> Uncovered, identity;
-    //   starts not rising, or past `lists`,
-    //   or a `first` past `lists`          -> Malformed, identity;
-    //   S + 1 > offer.budget               -> Unfunded, identity;
-    //   otherwise: front probe, one probe before each nonempty segment start
-    //   (bar the first) and one at the end; `firsts'[n]` = the planned index of
-    //   old `firsts[n]`; `cuts'[n]` the same, except a cut of 0 stays 0 so an
-    //   empty first call stays empty.
-    let _ = (shape, offer);
-    todo!(
-        "T002 phase B: insert the shared probes, shift firsts and cuts, and keep the real lists' order"
-    )
+    let identity = |why: Refusal| Decision {
+        plan: Plan::identity(shape.lists, shape.firsts, cuts_of(shape)),
+        refusal: Some(why),
+    };
+
+    if !offer.enabled {
+        return identity(Refusal::Off);
+    }
+    if offer.card_spans {
+        return identity(Refusal::CardSpans);
+    }
+    if shape.lists == 0 {
+        return identity(Refusal::Empty);
+    }
+    let Some(first) = shape.segments.first() else {
+        return identity(Refusal::Uncovered);
+    };
+    // Marks that do not describe the array (or runs that begin in no
+    // particular order) would put a probe in a place whose lists it does not
+    // time: nothing is measured rather than something misattributed. A broken
+    // mark list is reported as broken before it is reported as uncovered.
+    if shape
+        .segments
+        .windows(2)
+        .any(|pair| pair[0].at > pair[1].at)
+        || shape
+            .segments
+            .iter()
+            .any(|segment| segment.at > shape.lists)
+        || shape.firsts.windows(2).any(|pair| pair[0] > pair[1])
+        || shape.firsts.iter().any(|&first| first > shape.lists)
+    {
+        return identity(Refusal::Malformed);
+    }
+    if first.at != 0 {
+        return identity(Refusal::Uncovered);
+    }
+
+    // The segments that hold at least one list, in order. A segment of no
+    // lists gets no interval, so it is not counted and claims no time.
+    let mut runs: Vec<(usize, Role)> = Vec::with_capacity(shape.segments.len());
+    for (i, segment) in shape.segments.iter().enumerate() {
+        let end = shape
+            .segments
+            .get(i + 1)
+            .map_or(shape.lists, |next| next.at);
+        if segment.at < end {
+            runs.push((segment.at, segment.role));
+        }
+    }
+    if runs.is_empty() {
+        return identity(Refusal::Uncovered);
+    }
+    if runs.len() + 1 > offer.budget {
+        return identity(Refusal::Unfunded);
+    }
+
+    let mut slots = Vec::with_capacity(shape.lists + runs.len() + 1);
+    let mut before = Vec::with_capacity(runs.len() + 1);
+    let mut roles = Vec::with_capacity(runs.len());
+    // Where each old list lands; `shift[lists]` is where the end is.
+    let mut shift = vec![0usize; shape.lists + 1];
+
+    // The submission's start stamp, before everything it sends.
+    slots.push(Slot::Probe);
+    before.push(0);
+    shift[0] = 1;
+    let mut next = 1;
+    for old in 0..shape.lists {
+        // The boundary between the segment that ends here and the one that
+        // begins: one probe, shared by both.
+        if next < runs.len() && runs[next].0 == old {
+            slots.push(Slot::Probe);
+            before.push(old);
+            roles.push(runs[next - 1].1);
+            next += 1;
+        }
+        shift[old] = slots.len();
+        slots.push(Slot::Real(old));
+    }
+    // And the last segment's end.
+    slots.push(Slot::Probe);
+    before.push(shape.lists);
+    roles.push(runs[runs.len() - 1].1);
+    shift[shape.lists] = slots.len();
+
+    let firsts: Vec<usize> = shape.firsts.iter().map(|&first| shift[first]).collect();
+    // A cut of 0 stays 0: the first call is empty today and stays so.
+    let cuts: Vec<usize> = cuts_of(shape)
+        .into_iter()
+        .map(|cut| if cut == 0 { 0 } else { shift[cut] })
+        .collect();
+    Decision {
+        plan: Plan {
+            slots,
+            before,
+            roles,
+            firsts,
+            cuts,
+        },
+        refusal: None,
+    }
 }
 
 /// The fence value a submission's last signal will carry. The late path
@@ -444,10 +529,11 @@ pub fn plan(shape: &Shape, offer: Offer) -> Decision {
 /// `None` when there is no signal to read after: no groups, or a value that
 /// would leave the fence's own range (0 and `u64::MAX` are not targets).
 pub fn final_target(submitted: u64, signals: u64) -> Option<u64> {
-    // T002 phase B: `submitted.checked_add(signals)`, filtered to a real
-    // fence value (not 0, not the device-lost value), and `None` for no group.
-    let _ = (submitted, signals);
-    todo!("T002 phase B: the submission's last signal, not its first")
+    if signals == 0 {
+        return None;
+    }
+    let target = submitted.checked_add(signals)?;
+    (target != 0 && target != u64::MAX).then_some(target)
 }
 
 /// Whether a target can be reserved at all: a real fence value (not 0, not the
@@ -509,12 +595,30 @@ impl Pool {
     /// submission, in order, each stamped with the fence their results come
     /// after.
     pub fn take(&mut self, n: usize, completed: u64, target: u64) -> Result<Vec<usize>, Refusal> {
-        // T002 phase B: refuse DeviceLost when the device is gone, NoFence for
-        // a target that is not one, Unfunded when fewer than `n` are free
-        // (and no slot stamped in that case), otherwise stamp and return the
-        // lowest `n` free slots in order.
-        let _ = (n, completed, target);
-        todo!("T002 phase B: all-or-nothing take from the fenced pool")
+        if completed == u64::MAX {
+            return Err(Refusal::DeviceLost);
+        }
+        if target == 0 || target == u64::MAX {
+            return Err(Refusal::NoFence);
+        }
+        // The free slots, in order, found before any of them is stamped: a
+        // plan that cannot be covered takes nothing at all.
+        let mut free = Vec::with_capacity(n);
+        for (slot, &fence) in self.last_fence.iter().enumerate() {
+            if free.len() == n {
+                break;
+            }
+            if fence == 0 || completed >= fence {
+                free.push(slot);
+            }
+        }
+        if free.len() < n {
+            return Err(Refusal::Unfunded);
+        }
+        for &slot in &free {
+            self.last_fence[slot] = target;
+        }
+        Ok(free)
     }
 
     /// Puts probes back after their results were read: free at once, since
@@ -589,11 +693,21 @@ impl Reserved {
         ticks: &[u64],
         book: &mut Book,
     ) -> Result<&'a [usize], Why> {
-        // T002 phase B: the checks above, in that order, then
-        // `book.totals.add(&self.roles, ticks)`, `self.taken = true`, and
-        // `Ok(&self.probes)`.
-        let _ = (completed, ticks, book);
-        todo!("T002 phase B: read a submission's probes exactly once, after its own fence")
+        if self.taken {
+            return Err(Why::AlreadyRead);
+        }
+        if completed == u64::MAX {
+            return Err(Why::DeviceLost);
+        }
+        if completed < self.target {
+            return Err(Why::Pending);
+        }
+        if ticks.len() != self.probes.len() {
+            return Err(Why::Short);
+        }
+        book.totals.add(&self.roles, ticks)?;
+        self.taken = true;
+        Ok(&self.probes)
     }
 }
 
@@ -661,12 +775,39 @@ impl Totals {
     /// nothing to its role. A submission whose ticks do not belong to its roles
     /// (`roles.len() + 1 != ticks.len()`) changes nothing at all.
     pub fn add(&mut self, roles: &[Role], ticks: &[u64]) -> Result<(), Why> {
-        // T002 phase B: Mismatch for the lengths; per interval, `lost` for a
-        // zero end or a start after it, else `ticks[role] += end - start` and
-        // `segments[role] += 1`; `measured += 1`; then `whole`/`between` from
-        // the first and last non-zero stamps, clamped to `last_end`.
-        let _ = (roles, ticks);
-        todo!("T002 phase B: ticks to time by role, with losses counted and not zeroed")
+        if roles.len() + 1 != ticks.len() {
+            return Err(Why::Mismatch);
+        }
+        self.measured += 1;
+        for (role, pair) in roles.iter().zip(ticks.windows(2)) {
+            let (start, end) = (pair[0], pair[1]);
+            // 0 is "not written" (D3D12 has no availability flag), and a pair
+            // that goes backwards cannot be a duration: both are losses, and
+            // neither is a role's zero.
+            if start == 0 || end == 0 || end < start {
+                self.lost += 1;
+                continue;
+            }
+            let role = role.index();
+            self.ticks[role] += end - start;
+            self.segments[role] += 1;
+        }
+        // The submission's own span: from its first written stamp to its last,
+        // of which the part before the last one's end is the last one's.
+        let first = ticks.iter().position(|&tick| tick != 0);
+        let last = ticks.iter().rposition(|&tick| tick != 0);
+        if let (Some(first), Some(last)) = (first, last) {
+            let (start, end) = (ticks[first], ticks[last]);
+            if start < end {
+                let start = start.max(self.last_end);
+                self.whole += end - start;
+                if self.last_end != 0 {
+                    self.between += start - self.last_end;
+                }
+                self.last_end = end;
+            }
+        }
+        Ok(())
     }
 }
 
