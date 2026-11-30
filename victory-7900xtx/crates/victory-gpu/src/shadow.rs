@@ -3470,6 +3470,7 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 /// The 64 KiB blocks `runs` copy (from [`by_parts`]): a block counted once
 /// however many pieces of it the runs are cut into, and none for a run with no
 /// bytes. What the per-range line calls blocks copied.
+#[cfg(any(test, feature = "diagnostics"))]
 fn blocks_in(runs: &[(usize, usize, bool)]) -> u64 {
     let mut blocks = 0u64;
     // The page after the last one counted: the runs lie apart and in order,
@@ -3487,6 +3488,29 @@ fn blocks_in(runs: &[(usize, usize, bool)]) -> u64 {
         }
     }
     blocks
+}
+
+#[cfg(test)]
+mod blocks_in_tests {
+    use super::{PAGE, blocks_in};
+
+    #[test]
+    fn pieces_of_one_block_count_once_and_neighbouring_blocks_do_not_merge() {
+        const PART: usize = 4096;
+        assert_eq!(blocks_in(&[]), 0);
+        assert_eq!(blocks_in(&[(0, 0, true), (PART, PART, true)]), 0);
+        assert_eq!(
+            blocks_in(&[(0, PART, true), (PART, 2 * PART, true), (2 * PART, 3 * PART, true)]),
+            1,
+            "three pieces of one block are one copied block"
+        );
+        assert_eq!(
+            blocks_in(&[(0, PART, true), (PAGE, PAGE + PART, true), (PAGE + PART, PAGE + 2 * PART, true)]),
+            2,
+            "a piece in the next block adds exactly one"
+        );
+        assert_eq!(blocks_in(&[(0, PAGE, true), (PAGE, 2 * PAGE, true)]), 2);
+    }
 }
 
 #[cfg(test)]
@@ -5666,7 +5690,10 @@ impl Shadow {
             runs.push(((first * PAGE).max(from), (run_end * PAGE).min(to), known));
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        walked.copied = blocks_in(&runs);
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            walked.copied = blocks_in(&runs);
+        }
         let bytes = match later {
             Some(later) => {
                 // The pages are noted as taken, as they are below before a byte
