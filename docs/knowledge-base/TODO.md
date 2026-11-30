@@ -12,7 +12,6 @@ still-relevant ticket; its former position carries no priority.
 
 Open tickets currently selected for implementation, one ID per entry:
 
-- T001
 - T002
 - T003
 - T005
@@ -37,25 +36,25 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 75 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 83 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 92 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 101 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 111 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 122 |
-| T006 | Implement an exact dirty journal for the selected allocation | 10 | 8 | 132 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 143 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 152 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 163 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 172 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 181 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 190 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 199 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 208 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 217 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 226 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 235 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 246 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 74 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 82 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 91 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 100 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 110 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 121 |
+| T006 | Implement an exact dirty journal for the selected allocation | 10 | 8 | 131 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 142 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 151 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 162 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 171 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 180 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 189 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 198 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 207 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 216 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 225 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 234 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 245 |
 
 ## Ticket rules
 
@@ -80,7 +79,7 @@ shared-memory explanation, 20/25/30 FPS milestones, and decision gates.
 Evidence: root `strategy.md`; run84 closed normally with exit status 0 at the
 established stopping point. Closed by commits e20525c and b1d6c1b.
 
-## [ ] T001 — Automate the matched-run frame-budget report
+## [x] T001 — Automate the matched-run frame-budget report
 
 Session outcome: add a small parser/report for median and p90 frame time,
 workload controls, submit-side terms, paired GPU-busy milliseconds, protection

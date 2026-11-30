@@ -13,8 +13,8 @@ CLI contract under test (single source of truth for the implementation)
   python -I scripts/frame_budget.py OLD NEW --json
   python -I scripts/frame_budget.py TRACE [--world-draws N] [--require-world]
   exit 0  report produced
-  exit 2  unusable input: no frame samples at all, or --require-world on a
-          menu-only trace (no sample reaches the draws floor)
+  exit 2  unusable input: no recognized frame or telemetry samples at all, or
+          --require-world on a menu-only trace (no sample reaches the draws floor)
 
 Single-trace JSON: {"trace": {...}, "metrics": {"<name>[<scope>]": {...}}}
   trace:  {"path", "sha256", "fps_samples", "clock_samples",

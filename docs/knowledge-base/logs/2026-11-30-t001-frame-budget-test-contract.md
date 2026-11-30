@@ -45,7 +45,9 @@ The report must keep sample scopes explicit rather than silently mixing them:
   pieces/MB. No other telemetry series is needed for this ticket.
 - Menu-only run85 has zero world samples and must not be reported as an A/B.
   Missing series produce null/zero-count coverage, never fabricated zero-valued
-  metrics. No FPS samples or `--require-world` on a menu-only trace is an error.
+  metrics. A trace with neither FPS samples nor recognized telemetry is an error;
+  telemetry-only traces remain reportable with null frame metrics.
+  `--require-world` on a menu-only trace is also an error.
 - Two-trace comparison reports deltas and workload ratios. `matched-workload`
   requires at least five world samples per side and world draws, submissions,
   title copies, and checked-MB ratios within 0.8..1.25 inclusive; otherwise it is
