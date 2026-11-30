@@ -59,5 +59,11 @@ ordinary no-query give-back.
 - Diagnostics `victory` build: green.
 - Run83 artifacts: `run-dirs/leotux-run83/` in the parent project.
 
-Independent review and runtime validation are still required. No new run is
-launched without the user's green light.
+Independent re-review passed `d89b849f` with no blockers. Its remaining
+hardening suggestions are in `72dce458`: no panic-shaped `expect`, no global
+step for a census containing only the fault view, and no double open/count if a
+future caller supplies a multi-segment fault range. The full gate and
+diagnostics build were rerun after those changes.
+
+Runtime validation is still required. No new run is launched without the
+user's green light.
