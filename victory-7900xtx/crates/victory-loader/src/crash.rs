@@ -3472,6 +3472,19 @@ mod tests {
     }
 
     #[test]
+    fn a_count_read_cut_off_by_the_code_page_is_refused_without_a_panic() {
+        // Four bytes left in the registered page: the five-byte count read is
+        // incomplete. Refuse it without indexing past the bytes read.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = (loop_page() + 0x1000 - 4) as u64;
+        context.R13 = 0;
+        context.Rdi = 0;
+        let record = access_violation(0x18, 0);
+        assert!(skip_null_scan(&mut context, &record).is_none());
+        assert_eq!(context.Rip as usize, loop_page() + 0x1000 - 4);
+    }
+
+    #[test]
     fn the_scan_and_the_chain_guard_keep_their_own_switch() {
         // As [`loop_skip`], with the two switch answers given rather than read
         // off the statics: a test must not move a global the other tests' guards
