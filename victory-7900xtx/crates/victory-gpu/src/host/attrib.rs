@@ -113,6 +113,11 @@ impl Held {
     pub(super) fn is_some(&self) -> bool {
         self.0.is_some()
     }
+
+    /// The submission fence its probes wait for, if it has any.
+    pub(super) fn target(&self) -> Option<u64> {
+        self.0.as_ref().map(|reserved| reserved.target())
+    }
 }
 
 impl Drop for Held {
@@ -234,6 +239,11 @@ pub(super) fn attribute(
 /// gone, too few ticks) consume nothing, so the submission is counted as
 /// unread rather than as measured.
 pub(super) fn read(held: &mut Held, completed: u64) {
+    // A pending read neither takes the token nor touches the mapping: its
+    // probes remain owned by this submission for a later landing attempt.
+    if held.target().is_some_and(|target| completed != u64::MAX && completed < target) {
+        return;
+    }
     let Some(mut reserved) = held.take() else {
         return;
     };
@@ -246,26 +256,25 @@ pub(super) fn read(held: &mut Held, completed: u64) {
     if attrib.scratch.len() < n {
         attrib.scratch.resize(n, 0);
     }
-    // SAFETY: both the words and the recorded submission fence are inside the
-    // mapping and behind the fence the caller observed, which proves the
-    // resolves ran. The CPU never writes the readback buffer, and each word is
-    // read once while the slot is owned (see `victory_attrib::Pool`).
-    unsafe {
-        let at = attrib.data as *const u64;
-        for (i, &probe) in reserved.probes().iter().enumerate() {
-            attrib.scratch[i] = at.add(probe).read_volatile();
+    if completed != u64::MAX {
+        // SAFETY: both the words and the recorded submission fence are inside
+        // the mapping. The target check above proves the resolves ran. The CPU
+        // never writes the readback buffer, and each word is read once while
+        // the slot is owned (see `victory_attrib::Pool`).
+        unsafe {
+            let at = attrib.data as *const u64;
+            for (i, &probe) in reserved.probes().iter().enumerate() {
+                attrib.scratch[i] = at.add(probe).read_volatile();
+            }
         }
     }
-    let n = reserved.probes().len();
     match reserved.read(completed, &attrib.scratch[..n], &mut attrib.book) {
         Ok(slots) => attrib.pool.give_back(slots),
         Err(_) => {
-            // Not readable in this window; nothing will read it now, so the
-            // slot goes back (the queue runs in order, so a later resolve of
-            // the same slot lands after this one) and the submission is
-            // counted as unread.
+            // A failed read never releases probes: in particular, a slot whose
+            // earlier resolve has not completed can never be re-stamped. The
+            // unread submission is counted instead of becoming a zero sample.
             UNREAD.fetch_add(1, Ordering::Relaxed);
-            attrib.pool.give_back(reserved.probes());
         }
     }
 }

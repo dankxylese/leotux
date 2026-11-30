@@ -5807,8 +5807,10 @@ impl Host {
                     {
                         // SAFETY: a plain query; the flights handed to this
                         // landing are the ones the fence had reached.
-                        let completed = unsafe { self.fence.GetCompletedValue() };
-                        attrib::read(&mut flight.probes, completed);
+                        if flight.probes.is_some() {
+                            let completed = unsafe { self.fence.GetCompletedValue() };
+                            attrib::read(&mut flight.probes, completed);
+                        }
                     }
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
@@ -6298,10 +6300,12 @@ impl Host {
                         last = flight.number;
                         #[cfg(feature = "diagnostics")]
                         {
-                            // SAFETY: a plain query; this flight is behind the
-                            // value just waited for.
-                            let completed = unsafe { self.fence.GetCompletedValue() };
-                            attrib::read(&mut flight.probes, completed);
+                            if flight.probes.is_some() {
+                                // SAFETY: a plain query; this flight is behind
+                                // the value just waited for.
+                                let completed = unsafe { self.fence.GetCompletedValue() };
+                                attrib::read(&mut flight.probes, completed);
+                            }
                         }
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
