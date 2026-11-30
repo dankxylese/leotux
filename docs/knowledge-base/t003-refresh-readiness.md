@@ -270,8 +270,9 @@ out of the design as well as out of the pool.
   bring up to date, and copying from a freed range would put zeros over bytes
   the card reads. For readiness a dead copy is a **completed and claimable**
   one: its runs are no-ops, `update` reads nothing, and there is nothing to
-  repair. Its `pending` is empty (no flight can be writing memory the title
-  released), so its `pending_epoch` cannot move and R2 never refuses it. A copy
+  repair. A flight may still have declared a range when the title released the
+  memory, so `pending_epoch` may still move; the conservative refusal is
+  harmless because the ordinary `update` also returns 0 for a dead copy. A copy
   marked dead *during* a plan is the same: its remaining runs complete as
   no-ops; a later refresh of the new view uses a different copy.
 - **In-place copies** (`place.is_some()`) refresh nothing (`shadow.rs:4840`) and
@@ -288,6 +289,7 @@ out of the design as well as out of the pool.
 | worker not started / spawn failed | `begin` runs the work inline before returning (`host/beside.rs:167`–`172`) | `spawn_plan` runs `plan.run()` inline and publishes `Done` before returning; zero waits |
 | another plan still outstanding when one is spawned | — | impossible by construction (submission lock + `resolve_all`); a `debug_assert` and, in release, `fail(..)`: a second plan would be a second `update` of one copy (§11.1) |
 | a `Shadow::update` panics on a wide worker | **not contained**: `wide`'s per-job wrapper decrements the outstanding count *after* `job()` (`shadow.rs:1925`–`1932`), so a panic on a pool worker skips the decrement and the joining thread waits at `shadow.rs:1952`–`1955` for ever; only a panic on the beside thread itself reaches `Cell::run`'s `catch_unwind` (`host/beside.rs:44`–`60`) | per-number `catch_unwind` inside `Plan::run`: the slot is published `Failed`, every waiter is woken, the submission calls `fail(..)` and the plan's panic resumes on the submitting thread. This guard is a **prerequisite**: without it the current code hangs |
+| the `victory-plan` worker dies outside a number's guard | the current `wide` panic leaves the joiner waiting | an outer `catch_unwind` around the whole `Plan::run` publishes `Failed` and wakes every waiter; a dead worker is restarted or the submission `fail`s. A popped plan is still outstanding and must never be treated as an empty queue |
 | plan abandoned while running (unwinding) | — | allowed only because the paths that abandon are the paths that end in `fail(..) -> !` (`host.rs:1141`): the process is gone before any other thread refreshes those copies. No non-fatal path may drop a plan without joining it (§11.2 step 9) |
 | copy/span not in the plan | `Batch::add` misses `ahead` and queues it in `refreshes`; the next `flush`/`flush_one` refreshes it (`host.rs:9770`, `host.rs:9788`) | unchanged |
 | copy in the plan, its slot joined, `pending_epoch` unchanged | impossible today (the barrier) | claim what `Runs::holds` covers; any span the plan never covered stays in `refreshes` and is updated now — it cannot overlap a plan run, the slot is joined |
@@ -310,11 +312,12 @@ from `C`, or `C`'s bytes being read by the card, **no run of `C` remains in the
 plan** — the copy's whole slot is joined, not merely the runs the caller needs —
 and its claim is then resolved.* Resolution is: join the slot; R2; claim the
 runs `Runs::holds` covers and leave the rest of the copy in `refreshes` for the
-caller to `update`. "Joined" means every run of that copy has finished, or the
-plan failed or was voided; either way nothing of that copy is in the air when
-the caller's `update` starts. The watermark covering the caller's span is **not**
-enough: the plan's next run of the same copy would then run beside the caller's
-`update`, which is run27's shape again.
+caller to `update`. "Joined" means every run of that copy has finished or
+failed. A voided plan counts only when the void was paired with a whole-plan
+join: voiding cannot cancel work already running. Either way nothing of that
+copy is in the air when the caller's `update` starts. The watermark covering
+the caller's span is **not** enough: the plan's next run of the same copy would
+then run beside the caller's `update`, which is run27's shape again.
 
 | site | what it does under R1 |
 | --- | --- |
@@ -364,6 +367,10 @@ plan time (§4). At resolution, after the slot is joined:
    such settle before `resolve_all` is the `6617`–`6618` branch, which §11.2
    step 4 joins. (`WHY_SYNC` and the sweep settle run before the plan exists;
    `WHY_MOST` at `6732` runs after `resolve_all`.)
+
+`writing` bumps the epoch for this submission's own declarations too, so a copy
+used more than once may conservatively refuse its claim. Those later spans were
+never inside the plan window; the refusal costs no additional plan pass.
 
 So the epoch is a *cheap detector of "this run no longer describes this copy"*,
 and the response is always the same: drop the claim, refresh plainly. The
@@ -446,7 +453,10 @@ struct Slot {
   at `host/beside.rs:71`–`119`, not a thread per submission). `spawn_plan` pushes
   and returns; the worker pops and calls `Plan::run`, which sets `Running`, calls
   `wide_each` over the slots (per number: runs in order, per-run `catch_unwind`,
-  watermark store, notify), then publishes `Done`/`Failed`. `began`/`ended`
+  watermark store, notify), then publishes `Done`/`Failed`. An outer
+  `catch_unwind` covers the whole `Plan::run` as well, publishing `Failed` and
+  waking waiters if its own bookkeeping panics; the dead worker is restarted or
+  the submission `fail`s rather than accepting another plan. `began`/`ended`
   timings move here, so `BESIDE[3]`/`[4]` keep their meaning.
   - Why not `KEPT`: `KEPT` serves the asking and, later, the snapshots
     (`host.rs:6710` → `snapping.end()` at `6764`). One thread serving both
@@ -455,20 +465,22 @@ struct Slot {
     to `6764`.
   - Ordering: `KEPT` and `victory-plan` never wait on each other; the only
     shared state is the wide pool and the per-copy locks. Both call `wide_each`
-    /`wide`, which are safe concurrently (each call has its own outstanding
-    counter, `shadow.rs:1910`, `1952`–`1955`, and no job blocks on a spread), so the
-    plan and the snapshots may overlap; a plan job executed by the snapshot's
-    thread is still one job per copy and is harmless.
+    /`wide`, each with its own outstanding counter (`shadow.rs:1910`,
+    `1952`–`1955`). A plan number can nest `take_parts`' spread; that is safe
+    because R1/R3 permit only one `update` per copy and the parts take no notes
+    lock, not because the plan never blocks. Per-number `catch_unwind` keeps a
+    plan job from killing a drainer, so plan and snapshots may overlap.
   - Why overlap cannot violate the per-copy rules: a copy is snapshotted only
     after it was declared at a `Step::GpuWrite`, and `flush_one` joins that
     copy's slot before `Shadow::writing` notes it (`host.rs:8675`–`8690`), so at
     `take_noted` time no run of a snapshotted copy is in flight. The plan's
     remaining work at that moment is on other copies.
-  - Backpressure: queue depth 1. `Host::submit` holds the submission lock and
-    `resolve_all` joins before it returns, so a second plan cannot be spawned
-    while the first is outstanding; `spawn_plan` `debug_assert`s the queue is
-    empty and calls `fail(..)` in release if it is not (a second plan would be a
-    second `update` of one copy).
+  - Backpressure: queue depth 1 and one plan outstanding, including the plan
+    the worker has popped and is running. `Host::submit` holds the submission
+    lock and `resolve_all` joins before it returns, so a second plan cannot be
+    spawned while the first is outstanding. `spawn_plan` asserts that no plan is
+    outstanding—not merely that the queue is empty—and calls `fail(..)` in
+    release if one is (a second plan would be a second `update` of one copy).
   - If the thread could not be spawned, `spawn_plan` runs `plan.run()` inline,
     as `begin` does today.
 - **Consequences.** No borrow of `Batch`, the lists or `own`; no lifetime
@@ -602,7 +614,10 @@ holds what title memory holds. Extend it; do not start a second bed.
 - **Refusal paths:** panicking run → slot `Failed`, all waiters woken,
   submission `fail`s and does not hang (this test currently hangs, §9); missing
   slot → inline refresh; no worker thread → inline, zero waits; in-place copy →
-  completed and claimed.
+  completed and claimed. Kill the worker outside a number's guard: the outer
+  guard publishes `Failed`, wakes waiters, and restart/fail prevents another
+  plan from being accepted. The backpressure test must include a popped,
+  currently running plan, not just one waiting in the queue.
 - **Mapping change during a run:** `title_memory_unmapping`/`title_memory_remapped`
   over a planned copy's memory while its slot runs. The run must complete as a
   no-op for a copy that went dead and the slot must still be claimable; a later
