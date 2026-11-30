@@ -29,9 +29,16 @@ keeps its existing behavior. Kernel/copy opens are unchanged, and no protected
 alias means no new open, preserving the title-owned and foreign read-only
 negative controls.
 
-Any `desynced` record on the page excludes this shortcut and leaves the fault
-to the established all-view recovery path. The first full gate caught two
+A `desynced` record on the fault block excludes this shortcut and leaves the
+fault to the established all-view recovery path. The first full gate caught two
 all-view regressions without that exclusion; both are green after it.
+
+Review then required proper alias serialization. `d89b849f` hoists the census
+before step selection, takes `ViewsStep` whenever the fault page has aliases,
+and reuses that census throughout the open. One-view proof requires a protected
+shard ENTRY, not the bit set before a protection call. Candidate/proof groups
+share one shard pass, and the in-range fault counts as opened for journaling
+and metrics. The regression now runs in both configured view modes.
 
 ## Regression and gates
 
@@ -39,9 +46,10 @@ The regression removes the fault view's entry, bit, journal, and alias
 bookkeeping while leaving its real protection read-only and another physical
 alias protected. Before the fix the fault is not noted or opened. After it:
 
-- the caller's protected-range open count remains zero;
+- the in-range fault's open count is one;
 - the fault is noted and its view becomes writable;
-- the protected alias remains read-only in one-view mode.
+- the protected alias remains read-only in one-view mode and is opened in
+  all-view mode.
 
 Negative controls cover title-owned read-only pages, no-view memory, two-view
 refusal, open-count semantics, kernel memory, foreign sections, and the
