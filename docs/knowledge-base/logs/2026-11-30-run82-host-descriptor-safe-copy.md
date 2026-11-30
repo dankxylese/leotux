@@ -25,17 +25,27 @@ unhandled exception in our own process.
 registered `safecopy::copy`. `put` now returns whether all bytes were copied, and
 `copy_simple` mirrors descriptors only on complete success. Overlapping ranges
 keep `memmove` semantics; the forward safe-copy assembly is not used for them.
-The experimental copy-beside path is unchanged.
+`d60cdd6c` closes the review's residual paths: exact range-overlap detection,
+safe temporary-buffer memmove for true overlaps, a WriteProcessMemory fallback
+when safe-copy is disabled, no raw-write exception for the title-import
+copy-beside switch, failure reporting through `watch::lost`, and the Windows-only
+mirror cfg gate. Same-page disjoint read-only and true-overlap content are covered
+by the regression, which also passes with `VICTORY_SAFE_COPY=0`.
 
 The regression first ran against the raw path with a read-only destination and a
 different 32-byte source. It reproduced the actual process crash (Wine exit 5 in
 `titlewrite::put`). With the safe-copy path it returns false without a crash;
 after the destination is made writable it returns true and copies every byte.
 
+The optional same-record comparison still requires readable ranges, as documented.
+A multi-page copy that fails after a writable prefix can leave that prefix in title
+memory; the observed 32-byte single-page crash could not partially write this way.
+
 ## Gates and remaining validation
 
 - `victory-gpu --lib`, serial: 516 passed, 0 failed, 41 ignored.
-- Diagnostics `victory` build: green.
+- The focused regression also passed with `VICTORY_SAFE_COPY=0`.
+- MSVC check and diagnostics `victory` build: green.
 - Run82 artifacts: `run-dirs/leotux-run82/` in the parent project.
 
 Independent review and runtime validation are still required. No subsequent run
