@@ -593,10 +593,11 @@ impl Pool {
         if !fenced(completed, target) {
             return 0;
         }
-        self.last_fence
-            .iter()
-            .filter(|&&fence| fence == 0 || completed >= fence)
-            .count()
+        // A slot is free when nothing owns it. A fence that has passed is not
+        // a release: the submission that used the probe may not have read it
+        // yet, and handing it on would give that reading another
+        // submission's ticks.
+        self.last_fence.iter().filter(|&&fence| fence == 0).count()
     }
 
     /// Exactly `n` free probes, or none and no change: the slots of this
@@ -611,13 +612,15 @@ impl Pool {
             return Err(Refusal::NoFence);
         }
         // The free slots, in order, found before any of them is stamped: a
-        // plan that cannot be covered takes nothing at all.
+        // plan that cannot be covered takes nothing at all. Only a slot
+        // nothing owns is free, so a probe whose fence has passed but whose
+        // results are still to be read is not taken.
         let mut free = Vec::with_capacity(n);
         for (slot, &fence) in self.last_fence.iter().enumerate() {
             if free.len() == n {
                 break;
             }
-            if fence == 0 || completed >= fence {
+            if fence == 0 {
                 free.push(slot);
             }
         }
