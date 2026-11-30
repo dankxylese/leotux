@@ -320,6 +320,44 @@ fn examined() {
     EXAMINED_IN_TEST.with(|n| n.set(n.get() + 1));
 }
 
+/// Where a fixture's span is first looked for ([`unused_span`]): 1 GiB up, past
+/// the title addresses the fixed fixtures of these tests use.
+#[cfg(test)]
+const FREE_FROM: usize = 1 << 30;
+
+/// Test only: the first page of a span of `pages` pages that no note of the
+/// journal touches — no `written` note, and so no part of one — 4 MiB aligned
+/// (a piece's start, so a descent sees whole pieces), and low enough in the
+/// address space that the summaries cover it.
+///
+/// Searched from [`FREE_FROM`] under the journal's lock, so a note another
+/// fixture made before this, in whatever order the harness ran them, is seen
+/// and the span moved past: the span a test is handed has no history. A
+/// fixture that needs two takes `2 * pages` and puts its oracle in the second
+/// half, which is as untouched as the first.
+#[cfg(test)]
+pub(crate) fn unused_span(pages: usize) -> usize {
+    let step = PIECE / PAGE;
+    let j = journal();
+    let mut first = (FREE_FROM / PAGE).div_ceil(step) * step;
+    loop {
+        let last = first + pages;
+        assert!(last <= BLOCKS_MAX, "no span of {pages} pages is left untouched below BLOCKS_MAX");
+        if j.written.range(first..last).next().is_none() {
+            return first;
+        }
+        first += step;
+    }
+}
+
+/// Test only: whether the journal has no note in the pages `[first, last)` —
+/// the state [`unused_span`] hands a fixture, asserted again where a test uses
+/// it, before the refresh whose counts say what came before it.
+#[cfg(test)]
+pub(crate) fn no_notes(first: usize, last: usize) -> bool {
+    journal().written.range(first..last).next().is_none()
+}
+
 /// Grows a summary to hold `at` and raises it to `now`: in steps of
 /// [`SUMMARY_STEP`], to `max` at most ([`REGIONS_MAX`], [`BLOCKS_MAX`]). An
 /// entry beyond `max` is not made, and a span that reaches it is never

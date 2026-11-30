@@ -5415,11 +5415,6 @@ mod sparse_walk_tests {
     /// four pieces, 256 blocks.
     const PIECES_SPAN: usize = 4 * PIECE_BLOCKS;
 
-    /// A title address of four whole pieces — 4 MiB aligned, so the copy's
-    /// blocks fall in four of the journal's pieces — and low enough for the
-    /// summaries: 64 MiB, in the second 64 MiB region.
-    const TITLE_PIECES: usize = 0x0400_0000;
-
     /// [`Shadow::walk_stale`] of the copy's blocks `[from, to]`, the journal
     /// naming `written` as (block, the asking that last found it written),
     /// `sparse` choosing between the journal's blocks and every block of the
@@ -5674,6 +5669,12 @@ mod sparse_walk_tests {
     /// entry of the span for a filter, the two the fourth piece names for a
     /// descent. The stamps of blocks, pieces and regions are not entries: a
     /// descent may read the 64 blocks of the one dirty piece.
+    ///
+    /// Its span is a fixture's own: [`crate::watch::unused_span`] hands out one
+    /// no note of the journal is in, and the oracle's copy is the half after it,
+    /// so what the two refreshes make is the span's whole history whatever the
+    /// harness ran before them — the fixed title addresses of these tests are
+    /// each other's neighbours.
     #[test]
     fn a_refresh_through_the_journal_does_not_look_at_a_clean_pieces_entries() {
         assert!(sparse_walk(), "the refresh walks sparsely unless VICTORY_SPARSE_WALK=0");
@@ -5681,11 +5682,18 @@ mod sparse_walk_tests {
             !std::env::var_os("VICTORY_GENERATION_WALK").is_some_and(|v| v == "0"),
             "this test measures the walk VICTORY_GENERATION_WALK=0 turns off"
         );
-        let (thin, _thin_room) = copy_span(TITLE_PIECES, PIECES_SPAN);
-        let (full, _full_room) = copy_span(TITLE_PIECES + PIECES_SPAN * PAGE, PIECES_SPAN);
+        // (A span no note is in yet, the oracle's half beside it: the two
+        // refreshes below are the span's whole history.)
+        let first_page = crate::watch::unused_span(2 * PIECES_SPAN);
+        let (thin, _thin_room) = copy_span(first_page * PAGE, PIECES_SPAN);
+        let (full, _full_room) = copy_span((first_page + PIECES_SPAN) * PAGE, PIECES_SPAN);
         let (at, base) = (thin.start as usize, thin.start as usize / PAGE);
         let pages = |blocks: &[usize]| -> Vec<(usize, u16)> { blocks.iter().map(|&block| (base + block, u16::MAX)).collect() };
         let span = (base, base + PIECES_SPAN);
+        assert!(
+            crate::watch::no_notes(span.0, span.1),
+            "a note of another fixture is in the span before its first refresh"
+        );
 
         // The first refresh: three pieces' notes, and all 256 blocks taken at
         // that asking (nothing had been).
