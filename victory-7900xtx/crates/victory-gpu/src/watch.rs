@@ -5194,19 +5194,18 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
         let g = Guards::lock(shard_of(block));
         !g.protected.contains(block) && !g.desynced.contains(&block)
     });
-    let fault_aliases = if alias_candidate {
-        crate::inplace::pages_of(fault.expect("title fault") * BLOCK)
-    } else {
-        Vec::new()
-    };
+    let fault_aliases = fault.filter(|_| alias_candidate).map_or_else(Vec::new, |block| {
+        crate::inplace::pages_of(block * BLOCK)
+    });
     // A census-proven alias needs the same serialization as a bookkeeping one:
     // cover_here must not mark an alias clean between our invalidation and the
-    // give-back. Reuse the census below instead of discovering it unlocked in
-    // the middle of the open.
-    let _views = if fault_aliases.is_empty() {
-        views_step_over(first, last)
-    } else {
+    // give-back. A census containing only the fault view itself needs no step:
+    // its block is off `protected`, so cover_here cannot protect an alias.
+    let fault_has_alias = fault.is_some_and(|block| fault_aliases.iter().any(|other| other / BLOCK != block));
+    let _views = if fault_has_alias {
         Some(ViewsStep::take())
+    } else {
+        views_step_over(first, last)
     };
     let mut here = 0;
     let mut faulted = false;
@@ -5228,7 +5227,10 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             }
             (mine, told)
         };
-        let alias_fault = fault.filter(|_| alias_candidate).filter(|block| !mine.contains(block));
+        // `mine` revalidates the early census decision against a protection
+        // that landed meanwhile. Restrict the fault to its own segment so a
+        // future multi-block fault range cannot open/count it more than once.
+        let alias_fault = fault.filter(|block| alias_candidate && (from..to).contains(block) && !mine.contains(block));
         if alias_fault.is_some() {
             told.extend(fault_aliases.iter().map(|other| other / BLOCK));
         }
@@ -9952,6 +9954,10 @@ mod tests {
             assert!(!refused, "the give-back was not refused");
             assert!(noted, "the protected alias did not bring the fault view back");
             assert!(writable(view));
+            assert!(!Guards::lock(shard_of(block)).desynced.contains(&block));
+            if one {
+                assert!(Guards::lock(shard_of(other / BLOCK)).protected.contains(other / BLOCK));
+            }
             assert_eq!(writable(other), !one, "the configured view mode was not preserved");
         }
     }
