@@ -3467,6 +3467,54 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
     out
 }
 
+// Test only: the pages a walk hands `parts_written` — `again_at`, the pages
+// taken before and copied again ([`RecordedAgain`]).
+#[cfg(test)]
+thread_local! {
+    static AGAIN_IN_TEST: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test only: the pages of the `again_at` a walk on this thread hands
+/// `parts_written`, recorded until the guard is dropped — the set `by_parts`
+/// cuts a run to, not one read back off the runs it returns
+/// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.3: only what was
+/// copied is cut by parts).
+#[cfg(test)]
+struct RecordedAgain(());
+
+#[cfg(test)]
+impl RecordedAgain {
+    /// The pages recorded since this was armed, in the order walked.
+    fn pages(&self) -> Vec<usize> {
+        AGAIN_IN_TEST.with(|again| again.borrow().clone().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+impl Drop for RecordedAgain {
+    fn drop(&mut self) {
+        AGAIN_IN_TEST.with(|again| *again.borrow_mut() = None);
+    }
+}
+
+/// Test only: [`RecordedAgain`] armed, its pages cleared.
+#[cfg(test)]
+fn recorded_again() -> RecordedAgain {
+    AGAIN_IN_TEST.with(|again| *again.borrow_mut() = Some(Vec::new()));
+    RecordedAgain(())
+}
+
+/// (Tests only) The pages of an `again_at` about to be handed to
+/// [`crate::watch::parts_written`], while [`RecordedAgain`] is armed.
+#[cfg(test)]
+fn again_recorded(again_at: &[(usize, u64)]) {
+    AGAIN_IN_TEST.with(|again| {
+        if let Some(pages) = again.borrow_mut().as_mut() {
+            pages.extend(again_at.iter().map(|&(page, _)| page));
+        }
+    });
+}
+
 /// The 64 KiB blocks `runs` copy (from [`by_parts`]): a block counted once
 /// however many pieces of it the runs are cut into, and none for a run with no
 /// bytes. What the per-range line calls blocks copied.
@@ -5356,7 +5404,7 @@ fn never_taken(pages: &[u64], base: usize, first: usize, last: usize) -> Vec<usi
 
 #[cfg(test)]
 mod sparse_walk_tests {
-    use super::{Later, PAGE, Ranged, Shadow, Walked, sparse_walk};
+    use super::{Later, PAGE, Ranged, Shadow, Walked, recorded_again, sparse_walk};
     use std::sync::Arc;
 
     /// The blocks of a copy here.
@@ -6028,6 +6076,77 @@ mod sparse_walk_tests {
         assert_eq!(bare.0, oracle.bytes, "and the same bytes");
         assert_eq!(bare.2, oracle.copied, "and the same blocks");
     }
+
+    /// The pages a refresh hands `parts_written` are the ones it copied again —
+    /// not the journal's old notes, and not the blocks it never took: a block
+    /// taken at one asking and written in one 4 KiB part at the next is the
+    /// walk's whole `again_at`, and the run it cuts is that part alone
+    /// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.3).
+    #[test]
+    fn a_refresh_hands_parts_written_only_the_pages_it_copied() {
+        assert!(sparse_walk(), "the refresh walks sparsely unless VICTORY_SPARSE_WALK=0");
+        assert!(
+            std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"),
+            "a page's parts are kept unless VICTORY_PAGE_PARTS=0"
+        );
+        const SPAN: usize = 8;
+        // (A page's 4 KiB part, and the one written: 8192..12288 of the page.)
+        const PART: usize = PAGE / 16;
+        const WRITTEN: u16 = 1 << 2;
+        let base = crate::watch::unused_span(SPAN);
+        assert!(
+            crate::watch::no_notes(base, base + SPAN),
+            "a note of another fixture is in the span before its first refresh"
+        );
+        // (The oracle is a second copy of the same title memory: the parts a run
+        // is cut by are the journal's notes of its pages.)
+        let (thin, _thin_room) = copy_span(base * PAGE, SPAN);
+        let (oracle, _oracle_room) = copy_span(base * PAGE, SPAN);
+        let at = thin.start as usize;
+
+        // The take at asking 10: blocks 1 and 3 written whole, blocks 0..=5
+        // taken, 6 and 7 never.
+        for copy in [&thin, &oracle] {
+            let _armed = crate::watch::armed_asks_in(
+                vec![(base, base + 6, vec![(base + 1, u16::MAX), (base + 3, u16::MAX)])],
+                true,
+                true,
+            );
+            let mut later = Later::default();
+            let (copied, visited, blocks) = copy.update_gap(at, at + 6 * PAGE, Some(&mut later));
+            assert_eq!((copied, visited, blocks), (6 * PAGE, 6, 6), "the take copies what it visits");
+        }
+
+        // The refresh at asking 11: block 5 written in one 4 KiB part. The
+        // collector drops the notes of 1 and 3 (taken at 10), so the walk copies
+        // block 5 in part, and 6 and 7 whole because they were never taken.
+        let (runs, again, counts) = {
+            let recorded = recorded_again();
+            let _armed = crate::watch::armed_asks_in(vec![(base, base + SPAN, vec![(base + 5, WRITTEN)])], true, true);
+            let mut later = Later::default();
+            let counts = thin.update_gap(at, at + SPAN * PAGE, Some(&mut later));
+            (shifted(&later.runs, at), recorded.pages(), counts)
+        };
+        // (The recorder is dropped with the block above: the oracle's walk
+        // records nothing, and the assertions below are made with it gone.)
+        assert_eq!(again, vec![base + 5], "the pages `parts_written` was handed: the copied one alone");
+        assert_eq!(
+            runs,
+            vec![
+                (5 * PAGE + 2 * PART, 5 * PAGE + 3 * PART, true),
+                (6 * PAGE, 8 * PAGE, false),
+            ],
+            "the part's run, and the never-taken blocks'"
+        );
+        assert_eq!(counts, (2 * PAGE + PART, 3, 3), "the bytes, the blocks visited and copied");
+
+        // The full walk over the same notes is the oracle: the same runs, bytes
+        // and blocks, cut to the same part.
+        let (oracle_runs, oracle_walked) = walk_written(&oracle, 0, SPAN - 1, 11, &[(5, 11)], false);
+        assert_eq!(runs, oracle_runs, "the refresh copies the walk's runs");
+        assert_eq!(counts.0, oracle_walked.bytes);
+        assert_eq!(counts.2, oracle_walked.copied);
+    }
 }
 
 impl Shadow {
@@ -6210,6 +6329,8 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), (run_end * PAGE).min(to), known));
         }
+        #[cfg(test)]
+        again_recorded(&again_at);
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         #[cfg(any(test, feature = "diagnostics"))]
         {
