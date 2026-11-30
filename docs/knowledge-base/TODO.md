@@ -12,7 +12,6 @@ still-relevant ticket; its former position carries no priority.
 
 Open tickets currently selected for implementation, one ID per entry:
 
-- T006
 - T007
 - T010
 - T020
@@ -35,28 +34,28 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 76 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 84 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 93 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 102 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 112 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 123 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 133 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 149 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 158 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 169 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 178 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 187 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 196 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 205 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 214 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 223 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 232 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 241 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 252 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 264 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 276 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 287 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 75 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 83 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 92 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 101 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 111 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 122 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 132 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 153 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 162 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 173 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 182 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 191 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 200 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 209 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 218 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 227 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 236 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 245 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 256 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 268 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 280 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 291 |
 
 ## Ticket rules
 
@@ -130,7 +129,7 @@ Done when: the report gives a go/no-go for an allocation-local dirty journal,
 including uncovered write classes and the complete fallback. Do not change
 tracking behavior in this ticket.
 
-## [ ] T006 — Implement an allocation-local dirty-block view
+## [x] T006 — Implement an allocation-local dirty-block view
 
 Depends on: T005 and T021; both returned the bounded generation-stamp GO.
 
@@ -145,6 +144,11 @@ summary-off/uncovered fallback, and a third random-refresh arm with identical
 runs/copies/bytes and strictly fewer visits at least once. A local replay
 includes snapshot and enumeration cost and beats the existing walk within the
 report's 0.3 ms/frame enumeration budget. Runtime A/B belongs to T017.
+
+Evidence: 8811dd32. Full serial gate 591 passed, 1 known census failure, 42
+ignored; diagnostics-off focused 12/12. Replay is 1.17x cheaper collection at
+43.5 us/frame, not an FPS claim. Three independent reviews passed; all findings
+were resolved. T017 awaits the user's separate runtime green light.
 
 ## [ ] T007 — Identify one hot heap's GPU UAV-store coverage
 
