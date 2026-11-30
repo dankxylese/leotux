@@ -4902,6 +4902,13 @@ fn writable_one_recorded(block: usize) -> bool {
 /// the block is one region; whether it came back (the call succeeded and what
 /// it replaced was ours or already writable).
 ///
+/// The region is asked every time, the `PROTECTED` bit notwithstanding: the
+/// bit says the block was guarded by us, not that its protection is still one
+/// region. A protection split after the guard — the title's own over one of
+/// the block's pages, or a cut of ours — leaves the first page's protection
+/// speaking for a tail that is not ours to make writable, and only the walk
+/// sees it ([`regions_of`], which refuses a region of another's).
+///
 /// A block is not always one region: a title unmaps a view in part, and what
 /// stays of the block is views of it and a hole between them — and a
 /// `VirtualProtect` over the whole of it is refused. Then it is given back a
@@ -4919,11 +4926,11 @@ fn writable_one(block: usize) -> bool {
     // SAFETY: blocks we made read-only; only their protection changes.
     let mut back = false;
     let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
-    // (The bit is proof this whole block was guarded by us. A cut clears it;
-    // only a record-only or externally changed block needs Wine's region
-    // walk. This keeps the server round trip off the ordinary fault path.)
-    let one_region = PROTECTED.all(block, block + 1)
-        || allocation_at(start).is_some_and(|(_, region_end)| region_end >= end);
+    // (One region, asked of the region the block begins in: the first page's
+    // protection is the whole block's only while that region reaches the
+    // block's end. The bit is no evidence of that — a split protection, by
+    // the title or by us, leaves it set — so it is not consulted here.)
+    let one_region = allocation_at(start).is_some_and(|(_, region_end)| region_end >= end);
     unsafe {
         if !one_region {
             // (More than one region or allocation: the first page's old
@@ -5014,6 +5021,13 @@ fn base_owner(start: usize, end: usize) -> Option<usize> {
 /// The two facts a region walk answers: every owned committed region has the
 /// requested state, and there was at least one such region. A block with no
 /// owned committed region is absent, not a refused give-back.
+///
+/// There is a third answer, and it is not that one: a walk that could not look
+/// at a region of the block — the query failed, or the region did not advance
+/// it — answers `any: true, all: false`, so that the block is *present and not
+/// proved writable* ([`writable`]) and never absent ([`absent_or_writable`]).
+/// Unknown fails closed: a record kept for such a block stays, and an all-view
+/// open does not admit a store onto memory it could not inspect.
 #[derive(Clone, Copy)]
 struct Regions {
     all: bool,
@@ -5025,6 +5039,10 @@ impl Regions {
         self.all && self.any
     }
 
+    /// Whether the block is one to skip — nothing of the title's committed
+    /// there — or one whose every owned region is writable already. A walk
+    /// that could not answer is neither: it is `any` without `all`, so it is
+    /// as present and unwritable as a region we may not change.
     fn absent_or_writable(self) -> bool {
         !self.any || self.all
     }
@@ -5048,11 +5066,16 @@ fn regions_of(block: usize, give: bool) -> Regions {
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
-            return Regions { all: false, any };
+            // (Could not look: present, and not proved writable — never absent.
+            // A block read as absent here is a refusal record dropped and an
+            // all-view open admitted onto memory nothing of it inspected.)
+            return Regions { all: false, any: true };
         }
         let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
         if region_end <= at {
-            return Regions { all: false, any };
+            // (A region that did not advance the walk: the same unknown, and
+            // the same answer to it — the walk would never end otherwise.)
+            return Regions { all: false, any: true };
         }
         if info.State == MEM_COMMIT {
             if owned_region(at, region_end, info.AllocationBase as usize, owner) {
@@ -5094,11 +5117,15 @@ fn regions_of(block: usize, give: bool) -> Regions {
 /// one (and every block of them is noted writable if so).
 ///
 /// The protection it reports is the run's first block's, and a run of blocks
-/// we guard is one protection: read-only by our hand, or writable where a
-/// write of ours through another view had it opened already. Anything else
-/// (code, a placeholder, memory the runtime gave another use) is not ours to
-/// give back, and the run is put back as it was for [`writable_one`] to ask
-/// for a block at a time.
+/// we guard is one protection only while one region reaches the run's end —
+/// which is asked of Windows every time. A protection split after the guard
+/// (the title's own over one page of the run, or a cut of ours) makes the run
+/// several protections while every `PROTECTED` bit of it still stands, and the
+/// first block's protection does not speak for the rest: such a run is refused
+/// before any call, and `make_writable` asks for it a block at a time.
+/// Anything else it would report (code, a placeholder, memory the runtime gave
+/// another use) is not ours to give back either, and the run is put back as it
+/// was for [`writable_one`] to ask for a block at a time.
 fn writable_run(from: usize, to: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     // (Tests only: a run's give-back refused over a block one of them is not
@@ -5115,10 +5142,10 @@ fn writable_run(from: usize, to: usize) -> bool {
         return writable_one(from);
     }
     let bytes = (to - from) * BLOCK;
-    if !PROTECTED.all(from, to)
-        && !allocation_at(from * BLOCK).is_some_and(|(_, region_end)| region_end >= to * BLOCK)
-    {
-        // (A run may cross regions or owners. The per-block path checks them;
+    if !allocation_at(from * BLOCK).is_some_and(|(_, region_end)| region_end >= to * BLOCK) {
+        // (A run may cross regions or owners, and the bits of it are no
+        // evidence that it does not: a protection split under a guarded run
+        // leaves them all set. The per-block path checks each block's regions;
         // one call over the run does not get to assume the first page speaks
         // for all of them.)
         return false;
@@ -10073,11 +10100,16 @@ mod tests {
         drop(mixed);
     }
 
-    /// The ordinary protected-block give-back needs no VirtualQuery: its
-    /// PROTECTED bit is the ownership and whole-block proof. The region walk
-    /// remains for record-only, cut and externally changed blocks.
+    /// The ordinary protected-block give-back asks the region walk once: the
+    /// block's first region reaching its end is the whole-block proof, and one
+    /// query buys the one `VirtualProtect`. The `PROTECTED` bit is no part of
+    /// that proof — it says the block was guarded, not that its protection is
+    /// still one region, and a protection split under it must be seen
+    /// (`a_split_protection_in_a_protected_block_is_not_made_writable`). The
+    /// record-only, cut and externally changed blocks keep the region-wise
+    /// path.
     #[test]
-    fn an_ordinary_protected_give_back_asks_no_region_query() {
+    fn an_ordinary_protected_give_back_asks_one_region_query() {
         let _seams = seams::armed();
         let (section, view) = one_view_one_shard(BLOCK);
         let _views = Views::take(section, &[(view, BLOCK)]);
@@ -10087,7 +10119,12 @@ mod tests {
         assert!(PROTECTED.all(block, block + 1));
         let _ = seams::take_queries();
         assert!(writable_one(block), "the protected view was not given back");
-        assert_eq!(seams::take_queries(), 0, "the PROTECTED-bit fast path queried Wine");
+        assert_eq!(
+            seams::take_queries(),
+            1,
+            "the ordinary give-back did not ask the region walk exactly once: one query is the \
+             one-region proof, and a whole block made writable on less is a split protection unlocked"
+        );
         assert!(writable(view));
     }
 
