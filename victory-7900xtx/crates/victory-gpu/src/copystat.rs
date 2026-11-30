@@ -193,8 +193,10 @@ pub(crate) fn mode() -> u8 {
     })
 }
 
-/// Per source range (start, length): copies, bytes, microseconds, memory type.
-type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
+/// Per source range (start, length): copies, bytes, microseconds, memory type,
+/// the blocks the refreshes' walks visited, and the blocks of those they
+/// copied.
+type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32, u64, u64)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 
 /// Per range copied whole because its memory is not watched (start,
@@ -347,16 +349,39 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
     e.1 += written as u64;
 }
 
-/// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
-pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+/// A copy of `len` bytes from `src` (memory type `kind`) took `us`, its walk
+/// visiting `visited` blocks of the range and copying `copied` of them: one
+/// refresh's share of a range's line.
+///
+/// The two block counts are the walk's, as [`C::BlocksWalked`] counts them
+/// for the whole frame: a copy taken whole, without a walk, adds none. They
+/// are counted per (start, length) and not per copy, so the line says how many
+/// blocks this range's walks look at for each block they copy.
+pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32, visited: u64, copied: u64) {
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
         .entry((src, len))
-        .or_insert((0, 0, 0, kind));
+        .or_insert((0, 0, 0, kind, 0, 0));
     e.0 += 1;
     e.1 += len as u64;
     e.2 += us;
+    e.4 += visited;
+    e.5 += copied;
+}
+
+/// The per-range table, drained: one row for each `(start, length)` a refresh
+/// was counted in, and none for a range no refresh touched.
+///
+/// What [`log`] reads, and what the tests read: the row type is the line's.
+pub(crate) fn ranges() -> Vec<((usize, usize), (u64, u64, u64, u32, u64, u64))> {
+    RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1737,17 +1762,16 @@ pub(crate) fn log(frames: f64) {
     log_memory();
     #[cfg(feature = "diagnostics")]
     crate::watch::alone_line(frames);
-    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
-    ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
+    let mut ranges = ranges();
+    ranges.sort_by_key(|&(_, (_, bytes, _, _, _, _))| std::cmp::Reverse(bytes));
     let named = top();
-    let all: u64 = ranges.iter().map(|(_, (_, bytes, _, _))| *bytes).sum();
+    let all: u64 = ranges.iter().map(|(_, (_, bytes, _, _, _, _))| *bytes).sum();
     tracing::info!(
         "  refreshes of copies and copies of copies, the {named} heaviest of {} ranges \
          (VICTORY_COPYSTAT_TOP): {:.1} MB/frame in all, {:.1} MB/frame in the rest",
         ranges.len(),
         all as f64 / 1e6 / frames,
-        (all - ranges.iter().take(named).map(|(_, (_, bytes, _, _))| *bytes).sum::<u64>()) as f64 / 1e6 / frames
+        (all - ranges.iter().take(named).map(|(_, (_, bytes, _, _, _, _))| *bytes).sum::<u64>()) as f64 / 1e6 / frames
     );
     // The kind of memory of each range, asked once per address: a question
     // walks the page tables to the end of the pages alike, up to 10 ms in
@@ -1755,7 +1779,7 @@ pub(crate) fn log(frames: f64) {
     // 10 ms on the submitting thread, when this ran there). A line may name
     // the kind an address had when first seen.
     static KINDS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
-    for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(named) {
+    for ((src, len), (n, bytes, us, _, visited, copied)) in ranges.into_iter().take(named) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         let known = KINDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&src).copied();
         let kind = known.unwrap_or_else(|| {
@@ -1767,10 +1791,13 @@ pub(crate) fn log(frames: f64) {
             info.Type
         });
         tracing::info!(
-            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
+            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, \
+             {:.2} ms/frame, {:.1} blocks/frame walked, {:.1} of them copied",
             n as f64 / frames,
             bytes as f64 / 1e6 / frames,
-            us as f64 / 1e3 / frames
+            us as f64 / 1e3 / frames,
+            visited as f64 / frames,
+            copied as f64 / frames
         );
     }
     // Where the refreshed volume is, 64 MiB at a time: the ranges above name

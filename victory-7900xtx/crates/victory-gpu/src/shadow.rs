@@ -3467,6 +3467,28 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
     out
 }
 
+/// The 64 KiB blocks `runs` copy (from [`by_parts`]): a block counted once
+/// however many pieces of it the runs are cut into, and none for a run with no
+/// bytes. What the per-range line calls blocks copied.
+fn blocks_in(runs: &[(usize, usize, bool)]) -> u64 {
+    let mut blocks = 0u64;
+    // The page after the last one counted: the runs lie apart and in order,
+    // so only a page a piece of the run before it already covered can repeat.
+    let mut after = 0usize;
+    for &(from, to, _) in runs {
+        if to <= from {
+            continue;
+        }
+        let (first, last) = (from / PAGE, (to - 1) / PAGE);
+        let first = first.max(after);
+        if first <= last {
+            blocks += (last - first + 1) as u64;
+            after = last + 1;
+        }
+    }
+    blocks
+}
+
 #[cfg(test)]
 mod landing_tests {
     use super::{KERNEL_PAGE, Shadow};
@@ -4833,30 +4855,32 @@ impl Shadow {
 
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
-    /// write-watched). Returns the bytes copied.
-    pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+    /// write-watched). Returns the bytes copied, and the blocks the walks of
+    /// the refresh visited and copied (none for a copy taken whole without a
+    /// walk), for the per-range line (`crate::copystat::range`).
+    pub(crate) fn update(&self, address: usize, len: usize) -> (usize, u64, u64) {
         let _census = crate::census::tag();
         // In place: the card reads title memory itself.
         if self.place.is_some() {
-            return 0;
+            return (0, 0, 0);
         }
         // The title's memory behind it is gone: what the copy holds is all
         // there is, and a copy from a freed range would put its zeros over
         // bytes the card reads ([`Shadow::is_dead`]).
         if self.is_dead() {
-            return 0;
+            return (0, 0, 0);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
-            return 0;
+            return (0, 0, 0);
         }
         // Provably untouched since the copy last took the span whole: nothing
         // to copy, and nothing to walk (`VICTORY_REFRESH_EPOCH=1`). The gaps
         // around shaders' writes would copy nothing either, so the busy
         // ranges below need not be looked for.
         if matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) && self.epoch_clean(from, to) {
-            return 0;
+            return (0, 0, 0);
         }
         let mut busy: Vec<(usize, usize)> = if self.no_pending() {
             Vec::new()
@@ -4891,19 +4915,26 @@ impl Shadow {
             // What the gaps have to take, taken together behind the last.
             let mut later = gaps_together().then(Later::default);
             let (mut at, mut bytes) = (from, 0);
+            let (mut visited, mut copied) = (0u64, 0u64);
             for (a, e) in busy {
                 if a > at {
-                    bytes += self.update_gap(at, a, later.as_mut());
+                    let (gap_bytes, gap_visited, gap_copied) = self.update_gap(at, a, later.as_mut());
+                    bytes += gap_bytes;
+                    visited += gap_visited;
+                    copied += gap_copied;
                 }
                 at = at.max(e);
             }
             if at < to {
-                bytes += self.update_gap(at, to, later.as_mut());
+                let (gap_bytes, gap_visited, gap_copied) = self.update_gap(at, to, later.as_mut());
+                bytes += gap_bytes;
+                visited += gap_visited;
+                copied += gap_copied;
             }
             if let Some(later) = later {
                 self.take_later(later);
             }
-            return bytes;
+            return (bytes, visited, copied);
         }
         self.update_free(from, to)
     }
@@ -5125,19 +5156,22 @@ impl Shadow {
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
-    fn update_free(&self, from: usize, to: usize) -> usize {
+    fn update_free(&self, from: usize, to: usize) -> (usize, u64, u64) {
         self.update_gap(from, to, None)
     }
 
     /// [`Shadow::update_free`]; with `later`, what it finds to take is left
-    /// there for [`Shadow::take_later`] ([`gaps_together`]).
-    fn update_gap(&self, from: usize, to: usize, mut later: Option<&mut Later>) -> usize {
+    /// there for [`Shadow::take_later`] ([`gaps_together`]). Returns the bytes
+    /// copied and the blocks the walk visited and copied; a copy taken whole
+    /// without a walk adds no blocks.
+    fn update_gap(&self, from: usize, to: usize, mut later: Option<&mut Later>) -> (usize, u64, u64) {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written, later.as_deref_mut());
+                let walked = self.copy_stale(from, to, now, &written, later.as_deref_mut());
+                let copied = walked.bytes;
                 match later {
                     Some(later) => later.checks.push((from, to)),
                     None => self.refresh_check(from, to),
@@ -5148,7 +5182,7 @@ impl Shadow {
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
-                return copied;
+                return (copied, walked.blocks, walked.copied);
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
@@ -5159,7 +5193,7 @@ impl Shadow {
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
-        to - from
+        (to - from, 0, 0)
     }
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
@@ -5222,13 +5256,17 @@ impl Shadow {
 }
 
 /// What [`Shadow::walk_stale`] looked at: the bytes it found to copy, the
-/// blocks it looked at, and of those the blocks the journal said were written
-/// (the pair the diagnostics log per frame, `C::BlocksWalked`).
+/// blocks it looked at, of those the blocks the journal said were written,
+/// and the blocks it copied (the counts the diagnostics log per frame,
+/// `C::BlocksWalked`, and per range, `crate::copystat::range`).
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 struct Walked {
     bytes: usize,
     blocks: u64,
     named: u64,
+    /// The blocks the walk decided to copy, one per block, however many runs
+    /// (`by_parts`) the block is cut into.
+    copied: u64,
 }
 
 /// Whether a refresh's walk looks only at the blocks it can find anything in,
@@ -5411,6 +5449,40 @@ mod sparse_walk_tests {
         }
         assert!(fewer, "the sparse walk looked at fewer blocks at least once");
     }
+
+    /// The blocks a refresh copies are the blocks of the runs it leaves, not
+    /// the blocks it looked at: a new copy copies every block it visits, a
+    /// partially stale one only those of its runs, and a refresh with nothing
+    /// to take copies none. (The count is per block however `by_parts` cuts a
+    /// run, so a run's pieces never count it twice.)
+    #[test]
+    fn a_refresh_counts_the_blocks_its_runs_copy() {
+        let (full, _full_room) = copy_of();
+        let (sparse, _sparse_room) = copy_of();
+
+        // The first refresh: no block has a note, so both walks copy all
+        // sixty-four of the sixty-four they visit.
+        let (_, wide) = walk(&full, 0, BLOCKS - 1, 2, &[], false);
+        let (_, thin) = walk(&sparse, 0, BLOCKS - 1, 2, &[], true);
+        assert_eq!((wide.blocks, wide.copied), (BLOCKS as u64, BLOCKS as u64), "a first refresh copies what it visits");
+        assert_eq!(thin.copied, wide.copied, "the sparse walk copies the same blocks");
+
+        // Three blocks written since they were taken: three copied, of the
+        // three the sparse walk looks at and the sixty-four the full one does.
+        let (full_runs, full_walked) = walk(&full, 0, BLOCKS - 1, 3, &[5, 31, 40], false);
+        let (sparse_runs, sparse_walked) = walk(&sparse, 0, BLOCKS - 1, 3, &[5, 31, 40], true);
+        assert_eq!(sparse_runs, full_runs);
+        assert_eq!((sparse_walked.copied, full_walked.copied), (3, 3), "three runs, three blocks");
+        assert_eq!(full_walked.blocks, BLOCKS as u64);
+        assert_eq!(sparse_walked.blocks, 3);
+        assert!(full_walked.copied <= full_walked.blocks);
+        assert!(sparse_walked.copied <= sparse_walked.blocks);
+
+        // Nothing written since, nothing to copy: no block counted.
+        let (runs, quiet) = walk(&sparse, 0, BLOCKS - 1, 4, &[], true);
+        assert!(runs.is_empty(), "no runs");
+        assert_eq!((quiet.blocks, quiet.copied), (0, 0), "nothing visited, nothing copied");
+    }
 }
 
 impl Shadow {
@@ -5422,7 +5494,10 @@ impl Shadow {
     /// 64 KiB block of the range ([`Shadow::walk_stale`]; `VICTORY_SPARSE_WALK=0`
     /// for the full scan): a frame walked 66,406 blocks of the big heap's 182 MB
     /// copies and copied 580 of them, 17.5 ms of its 31 ms of copies.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], later: Option<&mut Later>) -> usize {
+    ///
+    /// Returns the bytes it found to copy and the blocks it visited and
+    /// copied ([`Walked`]), the two counts the per-range line keeps.
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], later: Option<&mut Later>) -> Walked {
         let walked = self.walk_stale(from, to, now, written, later, sparse_walk());
         #[cfg(feature = "diagnostics")]
         {
@@ -5430,7 +5505,7 @@ impl Shadow {
             add(C::BlocksWalked, walked.blocks);
             add(C::BlocksWritten, walked.named);
         }
-        walked.bytes
+        walked
     }
 
 
@@ -5495,6 +5570,7 @@ impl Shadow {
             bytes: 0,
             blocks: 0,
             named: written.iter().filter(|&&(p, _)| (first..=last).contains(&p)).count() as u64,
+            copied: 0,
         };
         {
             // One block of the walk, in page order: `write` is the journal's
@@ -5590,6 +5666,7 @@ impl Shadow {
             runs.push(((first * PAGE).max(from), (run_end * PAGE).min(to), known));
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        walked.copied = blocks_in(&runs);
         let bytes = match later {
             Some(later) => {
                 // The pages are noted as taken, as they are below before a byte

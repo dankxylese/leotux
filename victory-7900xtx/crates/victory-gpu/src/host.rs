@@ -9835,15 +9835,18 @@ impl Batch {
         // (A block the title keeps writing is left open for it, and taken
         // at each refresh: `crate::watch::hot_frames`.)
         let _hot = crate::watch::hot_asker();
-        let copied = shadow.update(from, to - from);
+        let (copied, visited, copied_blocks) = shadow.update(from, to - from);
         crate::wc::up(from, copied as u64);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
-        crate::copystat::range(from, to - from, us, 0);
+        crate::copystat::range(from, to - from, us, 0, visited, copied_blocks);
         #[cfg(feature = "diagnostics")]
         crate::copystat::region(from, to - from, copied, us);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        // (The walk's counts are the diagnostics' alone: with them off
+        // nothing reads them, and `copystat` is not even compiled.)
+        let _ = (visited, copied_blocks);
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -12773,7 +12776,7 @@ mod refresh_tests {
                     }
                 }
                 assert_eq!(known, expected, "view {view}: {what}");
-                let copied = copy.update(at, len);
+                let copied = copy.update(at, len).0;
                 crate::watch::ask_once_end();
                 copied
             };
