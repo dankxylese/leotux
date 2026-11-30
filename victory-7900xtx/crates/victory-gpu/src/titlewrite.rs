@@ -174,23 +174,40 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
 
 /// Bytes of the title's that we put into its memory for it (a descriptor it
 /// has copied): as a copy of its own, but what is there already is never
-/// written (`VICTORY_SAME_RECORDS=0`: always).
+/// written (`VICTORY_SAME_RECORDS=0`: always). Returns whether all bytes were
+/// copied; a false answer means the caller must not mirror a partial record.
 ///
 /// # Safety
 /// `[from, from + n)` and `[to, to + n)` are the title's.
-pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
+pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) -> bool {
     // SAFETY: by the caller.
     unsafe {
         let there = || std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n);
         if crate::toggled!("VICTORY_SAME_RECORDS") && there() {
             add(8);
-            return;
+            return true;
         }
-        if n == 0 || !copies_on() || !crate::watch::guards_any(to as usize, n) || overlap(to as usize, from as usize, n) {
+        if n == 0 {
+            return true;
+        }
+        if !copies_on() {
+            // This is OUR host copy, not a title store. A raw std::ptr::copy
+            // faults in an unregistered memcpy and gets title-store fail-closed
+            // semantics; a partially opened descriptor copy then crashes the
+            // process (run82). The registered copy takes its failing exit and
+            // reports false instead. Overlapping copies still need memmove.
+            if !overlap(to as usize, from as usize, n) && crate::safecopy::on() {
+                return crate::safecopy::copy(to, from, n);
+            }
             std::ptr::copy(from, to, n);
-            return;
+            return true;
+        }
+        if !crate::watch::guards_any(to as usize, n) || overlap(to as usize, from as usize, n) {
+            std::ptr::copy(from, to, n);
+            return true;
         }
         in_pieces(to as usize, n, |_, _, _| false, |at, offset, len| std::ptr::copy_nonoverlapping(from.add(offset), at as *mut u8, len));
+        true
     }
 }
 
@@ -446,5 +463,35 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tmp.path().join("victory.txt");
         assert_eq!(outside_repo(outside.clone()), Some(outside));
+    }
+
+    /// A host descriptor copy into memory it cannot write reports failure;
+    /// the caller must not mirror a partial record, and the process must not
+    /// take an unhandled title-store fault in its own memcpy.
+    #[test]
+    fn a_host_copy_into_a_read_only_destination_reports_failure() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
+        };
+        struct Page(*mut std::ffi::c_void);
+        impl Drop for Page {
+            fn drop(&mut self) {
+                // SAFETY: this test's allocation.
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+            }
+        }
+        // SAFETY: one writable page, then made read-only before the copy.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!page.is_null());
+        let _page = Page(page);
+        unsafe { std::ptr::write_bytes(page.cast::<u8>(), 0xa5, 4096) };
+        let mut old = 0;
+        assert_ne!(unsafe { VirtualProtect(page, 4096, PAGE_READONLY, &mut old) }, 0);
+        let source = [0x5au8; 32];
+        assert!(!unsafe { put(page.cast::<u8>(), source.as_ptr(), source.len()) });
+        assert_ne!(unsafe { VirtualProtect(page, 4096, PAGE_READWRITE, &mut old) }, 0);
+        assert!(unsafe { put(page.cast::<u8>(), source.as_ptr(), source.len()) });
+        assert_eq!(unsafe { std::slice::from_raw_parts(page.cast::<u8>(), source.len()) }, &source);
     }
 }

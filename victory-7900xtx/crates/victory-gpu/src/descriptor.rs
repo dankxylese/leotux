@@ -1894,17 +1894,17 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
-        unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
-        };
+        let copied = unsafe { crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize) };
         // SAFETY: as above.
         #[cfg(not(windows))]
-        unsafe {
-            std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
+        let copied = unsafe {
+            std::ptr::copy(src as *const u8, dst as *mut u8, len as usize);
+            true
         };
-        #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+        if copied {
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step);
+            }
         }
     }
 }
