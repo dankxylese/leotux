@@ -1,204 +1,256 @@
-# TODO tracker — LeoTux engineering queue
+# TODO tracker
 
-Benchmark scene: THE PROLOGUE (renders real world content; 1-to-1 A/B comparable).
-All fps claims reference prologue runs on the 7800 XT. Optimize the prologue first;
-the open world comes after.
+The governing plan is `strategy.md`: native, full-Series-X 30 FPS requires both
+CPU and GPU structural work. Correctness fixes and supporting optimizations are
+tracked separately from strategic progress.
 
-## Current queue (2026-11-28, post-rollback; the closed paths are in closed-paths.md)
+The pre-strategy and historical queue is preserved in
+`TODO-pre-strategy-2026-11-30.md`. An old item returns here only as an atomic,
+still-relevant ticket; its former position carries no priority.
 
-## Six-fork scout actions (2026-11-30)
+## Queue
 
-Source and filtered-out paths: `logs/2026-11-30-six-fork-scout.md` (commit d5b4aff).
-All comparisons were rechecked against the ACTIVE `victory-7900xtx` renderer and run84.
+Open tickets currently selected for implementation, one ID per entry:
 
-- [ ] CBV 256-byte alignment rescue: use an exact aligned host copy instead of a null CBV when `shadow.gpu(address) % 256 != 0`. Run84 hit the existing warning once at `0xdce38cbb0`. Add a deterministic aligned/non-null/bytes-correct descriptor test and rescued/still-null counters; bound copy cost if this is not rare. SMALL CORRECTNESS, first implementation candidate.
-- [ ] Range-index CARDED for `send_copied` (VIctory-reloaded `VICTORY_CARD_NEAR` pattern): stop upgrading every carded shadow before rejecting non-overlaps. Run84 last-30 related submit-lane median: 4.5 ms. Pin overlapping/disjoint/multi-shadow/pending-write behavior and no missed update, then upchecked runtime A/B. CARD_TOUCHED's neutral result does not close this distinct walk.
-- [ ] Card plan-once: remove or reuse the diagnostics-only second `plan()` used for `port_rt::BY_ORDER`. Run84 last-30 whole-stage median: 3.25 ms, NOT the expected saving. Count/time actual duplicate calls first and preserve the diagnostic's meaning; diagnostics-build A/B only.
-- [ ] Masked-upload eligibility instrumentation: count word runs, bytes, and engagements for title words under in-flight writes before considering VIctory-reloaded's `masked.rs` + card pass. Run84 last-30 submit-lane median: 9.75 ms. NO PORT until the eligible volume justifies the medium-risk guard/flight ordering work.
-- [ ] AVX2 `merge_piece`: port the scalar-equivalence test and microbenchmark 32-byte-chunk merging against our scalar loop; cache feature detection outside the hot loop. Runtime work only if the local benchmark and actual merged-byte volume justify it.
-- [ ] Fetch/write overlap probe: run the existing `VICTORY_FETCH_CHECK=1` in a separately approved run and read mid-flight catch counts. Do not port victory-amd `fetchguard` on zero/local-no-evidence; if nonzero, review its fence/wait cost before implementation.
-- [ ] Placed-UAV provenance probe: identify why run84's null placed-UAV records carry `address=0x0` and whether the views are bound to meaningful resources. Do not blind-port NVIctory mirroring until address ownership and binding are proved.
+- T001
+- T002
+- T003
+- T005
+- T007
+- T010
+- T004
+- T011
+- T012
+- T013
+- T009
+- T015
 
-## Current work: the off-lock protection race's real fix, then coalescing
+Remove a ticket from this list when it closes. Tickets present only in the
+index are deferred or waiting on a dependency/runtime approval.
 
-TEST DEBT CLEARED (2026-11-29):
-- [x] The four safecopy PAGE_GUARD tests: the VEH now restores PAGE_GUARD on EXCEPTION_GUARD_PAGE before a safecopy failing exit, preserving the page's other protection bits. Wine trace confirmed exception code 0x80000001; all four copies still fail as required and the page stays guarded.
-- [x] watch::many_askers_tests::holes_are_known_until_the_runtime_tells
-- [x] watch::many_askers_tests::no_mapping_is_lost_between_askers
-- [x] watch::tests::what_is_left_alone_is_no_known_hole
-      (fixtures now make the same title_memory_placeholder notification as the runtime; the direct hole assertion accepts the production told_hole_end Wine fallback, and each fixture cuts its ARENAS registration on cleanup. No production write-watch change was needed.)
-- [x] titlewrite::tests::sites_are_not_written_into_the_source_tree: NOT REPRODUCED at 274ebe58 in a clean external worktree; the current .victory-root policy passes without a change.
+## Index
 
-Gate: before 465 passed / 7 failed / 41 ignored; after 472 passed / 0 failed / 41 ignored, serial under Wine. Two independent fault-path reviews passed. `git diff --check` and check_no_game_data pass. Workspace-wide cargo fmt has extensive pre-existing divergence and was not applied.
+Priority is importance to the native 30 FPS strategy, with correctness
+prerequisites rated by their need for a trustworthy run. Difficulty estimates
+one focused implementation session, 1 easiest and 10 hardest. The line is the
+issue's physical starting line in this file, not its priority.
 
-HANDLER FALLBACK + PROTECTION COALESCING — MERGED 2026-11-29 (merge 21b2742b), runtime A/B pending:
-- [x] The VEH fallback uses exact IN_FLIGHT/desynced provenance, not the age of an old open: a committed, whole-64-KiB, non-image view block left exactly PAGE_READONLY by the off-lock window is reopened; foreign/held/absent/kernel/journal/left-alone and title-owned read-only pages stay declined. Failed give-backs are recorded and never resumed; an aliased page is opened at every view under one ViewsStep, or the store is refused. title_memory_freed also clears a desynced-only record so it cannot authorise a later page at the recycled address.
-- [x] Coalescing is re-landed (VICTORY_PROTECT_COALESCE, default on; =0 keeps one call per piece). Every block of the actual merged call span, gaps included, is claimed before the shard lock is released, so IN_FLIGHT cannot be cleared by another asking. Gap selection excludes aliases and live claims; post-call give-back clears clean/PUBLISHED and records any refusal. R2's lock-held merge remains only as historical defence-in-depth context, not as the crash fix.
-- [ ] Prologue A/B against run74 (73.2 ms median / 13.7 fps / p90 84.2 / stdev 8.7), with a keep/revert verdict. No game run or fps claim has been made for this re-land. First performance suspects if it regresses: per-gap alias-census lookups under the shard lock and per-block give-back on an aborted span.
-- [ ] Residual ownership test (unproven, no runtime report): apply_runs' absent/foreign paths can leave desynced behind after an untold decommit/remap. The attempted placeholder fixture never reached its clean precondition and was withdrawn rather than weakening the test; add a survey-absent seam before changing those paths.
+| ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
+| --- | --- | ---: | ---: | ---: |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 75 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 83 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 92 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 101 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 111 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 122 |
+| T006 | Implement an exact dirty journal for the selected allocation | 10 | 8 | 132 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 143 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 152 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 163 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 172 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 181 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 190 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 199 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 208 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 217 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 226 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 235 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 246 |
 
-Gate on master: 497 passed / 0 failed / 41 ignored, serial under Wine. Coalescing=0 passes the old nine-call control; fallback=0 makes the real-window positive test RED again. Two full memory-model reviews passed, the stale-free follow-up was reviewed and fixed, and final fixture cleanup passed review. `git diff --check` and check_no_game_data pass. No runtime benchmark has been run.
+## Ticket rules
 
-MERGED SINCE THE LAST LOG (run74 = the best measured run, 73.2 ms / 13.7 fps / stdev 8.7): planesame (verified + follow-ups), askings (verified), hashcut (the declaration narrowing, ~0 for this workload but correct), wcskip (the predicate fix), pageask (the assessment), GUARD_SPIN, the translator guard-at-join fix, and the handler fallback + coalescing re-land (unit/review verified, prologue A/B pending).
+- One issue is scoped to one focused session. If the work grows, finish the
+  current session's deliverable or leave it open and create a new atomic issue;
+  do not keep extending the original scope.
+- `[ ]` is open and `[x]` is closed. Do not use a third state.
+- Queue membership selects work; physical issue position does not.
+- Update the index and its starting line whenever an issue is added, removed,
+  renamed, or moved. Verify IDs, queue membership, and line numbers before
+  committing.
+- A runtime A/B requires the user's separate green light immediately before
+  launch. An implementation ticket being closed is not launch approval.
 
-SCOUTING: El1xr (the aggregation; the CPU-prepare 25-26 ms vs my 70; the batch 4+5 items: CARD_BLOCK_REUSE, HEAP_WARM, TABLE_NULL_ONCE, BAKE_INPUTS).
+## Issues
 
-## Omega ranked transfers (scratch/omega-scout.md, 2026-11-28)
+## [x] T000 — Document the native 30 FPS strategy and run84 baseline
 
-DONE: GUARD_SPIN (merged); the translator guard-at-join fix (in flight); WATER WAVE64 confirmed INERT (native wave64).
-- [ ] VICTORY_PORT_JOURNAL=1: the file is already in my tree (port_journal.rs, 224 lines, identical) — enable + A/B (their submit-thread waits ~6 -> 0.3 ms).
-- [ ] VICTORY_INDIRECT_REST=0 A/B in a high-draw scene (the outdoor-flicker class; their default is now off, mine on).
-- [ ] Per-pixel reflection cap (ambient.rs): 2x2 bilinear over the light cells + saturation allowance + optional ceiling, replacing my single global cap (the daytime indoor glare). ~80-120 lines.
-- [ ] VICTORY_HELPER_PRIORITY: my helper threads at lowered priority (nice/SCHED_IDLE) so the title's threads win when all cores are busy. ~10 lines, measure.
-- [ ] The texture-slot-generation pattern: carry the descriptor key with a texture upload and re-validate slot_still_at(handle,key) before publishing (the wrong/stale-texture + device-loss class). Pattern, not a cherry-pick; med cost.
-- [ ] The launcher: presets.conf + --preset in run-victory-direct.sh (0.5 d), then a zenity/GTK front end (0.5-1.5 d) — the preset/game-dir picking UX. UX only, zero fps.
-- [ ] The reflection-tiling + water-light wave-size classes: INERT for me (native wave64); revisit only if forced to 32 lanes (the list is in the scout).
+Session outcome: established the two-wall CPU/GPU analysis, plain-language
+shared-memory explanation, 20/25/30 FPS milestones, and decision gates.
 
-## VIctory-RTX transfers (scratch/rtx-scout.md, 2026-11-28)
+Evidence: root `strategy.md`; run84 closed normally with exit status 0 at the
+established stopping point. Closed by commits e20525c and b1d6c1b.
 
-- [ ] 4 new texture/shader correctness fixes (~2-3 h, tests included): BC7 rotation only in modes 4/5 (bcpack.rs:747 — wrong BC7 colours), division fixup ordering (zero/inf before a NaN quotient, lower.rs v_div_fixup_f32), scalar bounds kept with vector loads (lower.rs:7411 `if count > 1 && wide_loads`), halves lane-bit (console_lane/lane_bit must test exchange OR halves, not exchange only).
-- [ ] warm --used --library (~200 lines, ~1 day): the first play run LOADS pipelines instead of compiling (my warm-up only populates the driver/Mesa cache; the first run still makes every pipeline). known::{use_library,save_library,library_counts,make_all} + warm::into_library + the flag. Measure made/loaded first.
-- [ ] make.rs left_out() default flip (~10 lines): skip CS_RaytracingResolve + CS_ScreenProbes_ActivateRays while the RT builder is off — ~1,000 fewer pipeline translations on RT-off runs.
-- [ ] The banding METHOD (not the fix): a library-bypass guard as a bisect for the RTV-format lead; the +suffix name namespace; determinism-first device state. The fixed-sampler-order fault itself is NVIDIA-only (no driver-global table under vkd3d-proton).
-- [ ] bitcode/sync.rs barrier proof (746 lines + IR adaptation, 2-4 d): QUEUE for whenever RT work resumes (it makes builder-on survivable on RADV — a stuck barrier = a GPU reset).
-- SKIP: the RT builder itself (already mine; rays still miss for a submission-latency reason rt9 also didn't fix); the RT memory rework (a different model); DLSS (NVIDIA-only).
+## [ ] T001 — Automate the matched-run frame-budget report
 
-QUEUED FOR LATER:
-- [ ] Anchored A/B benchmark harness (from PROJECT_ALPHA): frames.csv + a world anchor + scripted keys + save slots. Makes every A/B reliable instead of fighting ±6 ms of scene noise. ~1 day, no runtime risk. HIGH VALUE for the measurement problem.
-- [ ] KPort audit 1: the landing-before-notify fence contract (a settled fence must not expose stale GPU writes; host/heat.rs hold/take_all + the upcheck oracle). Touches my publish-race class. ~1 day, unit-testable.
-- [ ] KPort audit 2: the host-heap identity/generation on descriptor release (VIctory-NVIDIA 47747d6): a latent cross-heap free in the 16,384-shard release_many/DynamicBits freelist. ~half a day.
-- [ ] foxhound residue: the put_changed fallback still uses dword_runs (3-6 lines, 0.1-0.3 ms, only when SAFE_COPY=0); the VICTORY_TEXTURE_NO_WAIT=1 flip (0-2 ms, already written).
-- [ ] The heap pass's bounded items (~5-7 ms): the retire-driven mark (2-4 ms), the sync_heaps run coalescing (1-1.5 ms), the keep/locks de-contending (5-8 ms).
-- [ ] The hook-counter hygiene (the counted stub only when a capture is armed; 1-2 ms, not worth a run slot on its own).
-- [ ] R1 (the F1 residual): memoise a draw's descriptor binding keyed by (pipeline, handles, heap generation, list.moved) — 4-8 ms, needs hit/miss counters + a fixed-scene A/B. Prerequisite: a per-kind calls/ns accumulator in translate.
+Session outcome: add a small parser/report for median and p90 frame time,
+workload controls, submit-side terms, paired GPU-busy milliseconds, protection
+cost, and compare coverage from a named trace.
 
-## El1xr ranked transfers (scratch/el1xr-scout.md, 2026-11-28; ms-per-day ranked)
+Done when: it reproduces the recorded run84 values and emits a compact report
+suitable for every A/B log without hand calculations.
 
-PORT FIRST:
-- [x] PAGE_ASK (watch/page_ask.rs): CLOSED 2026-11-28 — already mine, and inverted under Wine. My guarded fault path asks Windows nothing about what is there (one `VirtualProtect`; `watch.rs:4424-4440` is the rejected VirtualQuery-per-block experiment), and `BLOCK = PAGE` (`watch.rs:1443`) makes the alike-run of a faulting page itself — where `VirtualQuery` (1178 ns) is half `QueryWorkingSetEx` (2734 ns) under Wine 11.21 (measured in `apps/pageask-probe`; crossover ~8-64 MiB of uniform run). No switch added. Evidence: `logs/2026-11-28-page-ask.md`, `victory-7900xtx/docs/page-ask-probe.md`. Reopen only if protection runs (leotux-coalesce) put faults inside long uniform runs, or on a native-Windows host.
-- [x] SKIP_WC_BACK + SKIP_WC_KEEP=1 MiB (wc_skip.rs): ALREADY OURS as `VICTORY_WC_NO_BACK` (Belobug#477), on in every run since runs 130/131 (-4 ms, read-back 49 -> 20 ms); no port needed. What the comparison did change: the predicate is now "one write-combining reservation" (their `all_wc_in`) instead of "both ends write-combined", so a range that crosses a non-write-combining hole between two reservations is fetched again; `VICTORY_SKIP_WC_BACK` is accepted as the family's name. Differences kept on purpose: the kept threshold is 64 KiB (`VICTORY_WC_NO_BACK_MIN_KB`) where theirs is 1 MiB, and a range is only left when the copy is in the card's memory and write-watched (theirs leaves it regardless). Correctness rests on the title's own `PAGE_WRITECOMBINE` declaration, not on size; `VICTORY_WC_CENSUS=1` counts what the title actually touches of those ranges (a read there is the falsifier).
-- [ ] FLICKER_CATCH (diagnostic): per-present luminance tiles + a per-frame counter ring + `table null:` with cause= and PNGs — the instrument that found their race; port early, it pays for the rest.
+## [ ] T002 — Attribute GPU time to title and layer operations
 
-PORT TOGETHER (the guards' structural set):
-- [ ] PORT_GUARD (watch.rs:660): 5-8 ms of fault/walk waiting, 1-2 wk, medium — claims-based guards.
-- [ ] FAULT_UNLOCKED + GUARD_CLAIM_NARROW (watch/fault_unlocked.rs): 3-5 ms, 1-2 wk, medium-high — faults opened beside a closing walk.
-- [ ] GUARD_4K +_JOIN/_RUNS (watch/guard4k.rs): 3-6 ms + copy bytes, 1-2 wk — a fault opens 1 of 4 KiB, not the 64 KiB block (63% of refreshed bytes were whole-block).
-- [ ] WIDE_REFRESH + WIDE_WAKE_ONE + WAIT_SPIN=50: 4-8 ms of the 22.1 ms refresher wait, 1-2 wk.
-- [ ] HOST_ALONE + ASK_ONCE + ASK_QUIET=8: 3-6 ms, 1 wk — one GetWriteWatch per submission, quiet blocks once a frame.
-- [ ] HEAP_PASS_DIRTY + HEAP_SCAN_EVERY (heap_pass.rs): 4-8 ms of the 23% heap share, 1 wk — marked-only pass, a 256-pass safety net.
-- [ ] TEXTURE_HASH_BEHIND (texture/hash_behind.rs): 1.8 ms measured, 1 wk — the every-8-frames blind re-hash moves to two threads.
-- [ ] PARALLEL_REFRESH (tex_check.rs): 2-4 ms steady, 9.5x on checks, 1 wk.
+Session outcome: add timestamp accounting separating title command lists, card
+compares, fills, copies/uploads, and other layer-owned work.
 
-PORT LATER / HOLD:
-- [ ] CARD_BLOCK_REUSE + the block pool: +2.4 fps, -1.5 GB, 2-4 wk, HIGH — my card.rs commits per buffer, so this is a new pool, not a patch.
-- [ ] SEND_THREAD + CARD_RECORD_SEND: 1.5-2.5 ms, 1-2 wk — ExecuteCommandLists off the frame thread (their four ordering rules are the spec).
-- [ ] BAKE_INPUTS + BAKE_WORLD_OWN: black faces 0-3/run -> 0, 1 wk, medium — the bake shader ABI (my publish-race class).
-- [ ] HEAP_WARM (one hitch 1048->614 ms, 3-5 d); RAW_CHECK=2 (the 8-9 s stall if I have it, 1-2 d).
-- [ ] JOIN_COPIES (2-4 ms, 1 wk); RESET_ASIDE (1.0 ms); RESULT_RING (0.5 ms).
-- HOLD: PORT_CBV + TABLE_CBV_FAST (22k scratch copies, 2-3 wk, shader ABI risk); TABLE_FAST_ALLOC alone; DIRTY_4K+WATCH_4K (2 wk, high).
-- STUDY: LATE_WAIT=2 merge-under-writes (their run 92 shed 172 of 200 ms of settle waits — a flight-model rewrite).
-- NOT TRANSFERABLE: TABLE_NULL_ONCE (no TABLE_DEFER in my tree — port flicker_catch instead); all NVIDIA wave32/DLSS/Streamline items.
+Done when: deterministic checks/builds pass and each operation has an
+identifiable GPU-time counter. No FPS claim from the instrumentation itself;
+T018 or a later baseline run consumes the measurements.
 
-THE GPU FLOOR CONSTRAINT (from theory-gpufloor): 30 fps needs BOTH the CPU serial path AND the layer's GPU overhead cut. The card's busy time is 40.6 ms/frame; the layer adds ~7.5 ms (the hashes 5-10 ms, the fills 1-2 ms). hashcut targets the biggest GPU item.
+## [ ] T003 — Map submit-thread wait edges on one refresh path
 
-## Pull from Slaktarn700/SlaktarnVI (scout report 2026-11-27; patches extracted in scratch/slaktarn-scout/patches/)
+Session outcome: select the largest measurable refresh wait and document the
+exact functions, buffer generations, and dependency edges from producer to the
+submission that waits.
 
-Parallel effort (~10 commits behind our avatarmanz base, zero PR #440 content;
-144/291 files byte-identical). Ranked pull list:
+Done when: a short design note names the smallest safe readiness unit and the
+wait that can be removed without allowing stale reads. No production behavior
+changes in this ticket.
 
-- [ ] 1. VICTORY_CARD_STEPS_LEARN (host/card_steps.rs `mod late` + texture.rs wiring,
-      1169+/45-): reads fills back after landing, learns late-written pages; fixes
-      skinned characters/boats flung off, random-colour shirts. Their A/B: 88 vs
-      94-95 ms/frame, on by default there. CONFLICTS: same file as our 5b9babf/377e9a1
-      bounds guard — take the `mod late` block + its landed() call only.
-- [ ] 2. Descriptor raw-twin fix (VICTORY_TWIN_EXACT/move_raw, descriptor/host.rs,
-      ~790+/85-): raw twins at the view's own dword; fixes trees/palms dropping for
-      single frames under RADV, "faces/arms/clothes in coloured squares" (avatarmanz#437
-      lineage). CONFLICTS medium-high: 542d441 touched the same raw-view/twin code;
-      orthogonal, switch-gated.
-- [ ] 3. Bink tick clock (tick_clock.rs + 2-line hooks, 141+/31-): QPC for
-      Bink2Scarlett.dll returns the tick's start; kills 30fps video judder
-      (3,1,2,3,1,2 ticks -> 2). Trivial conflicts.
-- [ ] 4. fastmem (apps/victory/src/fastmem.rs, 394+/2-): own memcmp ahead of Wine
-      ucrtbase's scalar one (hottest submit-thread code). No conflicts; A/B measure.
-- [ ] 5. Guarded dump (guarded.rs + crash.rs, 319+/24-): VEH-guarded RtlVirtualUnwind
-      so a Wine stack dump cannot kill the process. Complements our crash.rs.
-- [ ] 6. log-threads (14 lines): thread names on log lines; how they found five
-      dxil-spirv worker overflows. Clean.
-- [ ] 7. rootstring.rs (465+/5-): serialize the root signature from the HLSL RS string
-      — insurance for vkd3d E_FAIL we do NOT currently hit. Take only if our vkd3d
-      regresses.
-- [ ] 8. VICTORY_UNKNOWN_PIPELINE_DIR diagnostics (~130+): pipelines never made.
+## [ ] T004 — Prototype fine-grained readiness for that refresh path
 
-SKIP (with reasons): their wineserver patch (we build our own rbtree vs 11.21;
-theirs is Proton-protocol), valhalla.py/s70.sh launcher stack (we have
-run-victory-direct.sh + warm-up.sh), 64 MiB worker stack (ours 256 MiB),
-VICTORY_LOOK_GUARDS (documented regression, superseded by CARD_STEPS_LEARN),
-VICTORY_PORT_PRIVATE / xmem.rs +1134 (head-on conflict with our PORT_HOME+wine_map
-path — not additive), RECLAIM_DYNAMIC half of their descriptor work (~600 lines;
-our sizing/bookkeeping already matches), PIPELINE_WAIT_MS=2 advice, FSR4 framegen
-(RDNA4-only; we're RDNA3), their Proton run scripts, cosmetic scrubs.
-Nuget shader compiler: NO ACTION — our prefix's d3dcompiler_47.dll is Microsoft's
-real compiler (sha256-verified vs winetricks' payload, forced native); their claim
-covers only Wine's builtin. dxil.dll unneeded at runtime (vkd3d carries dxil-spirv).
+Depends on: T003.
 
-## Scout pull lists (2026-11-28, reports in scratch: xavi-rdna-scout.md, vice-tay-scout.md)
+Session outcome: implement range/resource-level readiness for the selected
+path instead of waiting for its entire refresh group.
 
-- [x] X1. THIN_THREADS=14: run34 A/B neutral; kept as default (owner call, denser scenes).
-- [x] X2. PADDING MASK merged (VICTORY_SHAPE_PADDING_MASK default on; hash-keyed shape index; tests). NOTE: it is also upstream now (born's line, re-authored) — skip the duplicate subject in the born merge.
-- [x] X3. Xavi batches 1+2 merged (AVX2 take, BufferSweep, strides, DynamicBits, VP coalesce, null templates, Batch caches). FOLLOW-UP: wire HostHeap::release_many at its 3 call sites (descriptor.rs + 2 in draw.rs) — the packed scan is in, the 12k-locks->1 batched hold is not wired yet.
-- [ ] X4. Vice-Tay tier A/B remaining: 1f69d67 (ticket allocations, shadow table lock), 369f940 (due texture slots one traversal), 3e3fd57 (head blend-shape queued before first dispatch). DONE: 4f2f58f + 3c83a33 (vtports, translator bump 0x4c00_0003 — one full re-translation next run).
-- [x] X5. L1 merged (VICTORY_MAPPED_BATCH default on: fence wait once per submission; ~28,600 waits/run -> per-submission barriers; textures/pool blocks keep inline waits).
-- Born upstream pull (139 commits since 542d441, the living line since avatarmanz's repo was deleted 2026-11-27): merge agent next round. Hot items: WINDOWS_BAR_MB=4096 (A/B in run35 env), CARD_TOUCHED=1, own memcpy under Wine (30x), skip-clean-shards, fxceless 1506/1507 (one shared translator bump with vtports), UI_PLANE_720 (2x UI at 1080p). Skip: the 14 WC duplicates, the padding-mask duplicate subject, 29 in-range duplicate subjects (apply by subject, never as a range).
-- [ ] S0 read probe (lazy-stage-a-spec.md): PAGE_NOACCESS sample of merged/WC blocks, count reads, unprotect — verifies WC card_owns ranges are never CPU-read (~2 ms/frame sampled; correctness, not speed). Lazy A/B/C killed by the numbers (waste 2-4 ms vs fault cost 7-40x).
-- [ ] Sub-block THIRD STATE (subblock-precision.md): guard-answered blocks COMPARED not blindly copied (~22.7 MB of 40.9 MB blind copy, -3..-6 ms) + parts snapshot per flush (~1,000 journal read locks/frame) + 3 counters. shadow.rs/watch.rs — sequence after the born merge.
-- [ ] Perf round-2 L1: chunked dirty-page reads in Shadow::take (shadow.rs:5005-5045, 0.7 us/page -> 64-256 KiB chunks, -6..-10 ms) + L2 guard-lock-off-VirtualProtect (-4..-7).
-- SKIP (recorded): Xavi PORT_BUFFERS/INPLACE=2 (opposite memory model to our guards; their own community A/B ~1-3 ms), Vice-Tay Nvidia families (DLSS/frame-gen, NVIDIA memory profiles, heap-identity), paired-lane wave64 (their own #378 shows 32-lane regressions), 83ba8e2 (needs ASK_SPREAD we lack), their Tk launcher/DS4 items, Xavi headline 20.8 (their own 37-min README: 15.35 median declining — best case, not steady state).
-- Vice-Tay's Linux change = the rbtree wineserver: WE ALREADY HAVE IT (nothing to pull).
-- Banding lead (when we hit it): pipeline library x RTV-format mismatch, VICTORY_RTV_FORMAT_LOG=1 to check.
+Done when: tests cover independent ranges, true read-after-write dependencies,
+failure/refusal paths, mapping changes, and resource destruction; no missed or
+stale write is possible. Runtime keep/revert evidence belongs to T017.
 
-## Mirror sweep yield (pr-mirror-sweep.md, 305 PR heads; M1-M4+M7 merged 2026-11-28)
+## [ ] T005 — Census one hot allocation's CPU write/guard cycle
 
-- [x] M1-M4, M7 merged: PAGEMAP_SCAN (VICTORY_LINUX_SCAN default on under Wine), translator v2 + SCALAR_SPLITS + RDNA2 oracle (translator 0x4c00_0006), rootstring (fallback-only), #334/#81/#410/#476 (VICTORY_PRESSURE_TRIM default on).
-- [ ] M5. #205 host RAM footprint (VM decommit + ram_trim.rs + trims; heavy rebase, land after #72; measure RSS on a matched run).
-- [ ] M6. #72 opt-in 90/85% LRU VRAM GC + upload pool + retry-on-evict (off by default).
-- [ ] #405's dropped one-line VICTORY_SCALAR_SPLITS entry in victory-gpu/src/shader_cache.rs (cache-key hygiene if the switch is toggled without a rebuild; not needed after the 0x4c00_0006 bump).
-- [ ] #338 follow-up: the other built-in signatures still lift theirs from the blob (indirect.rs's other 9 ladders, tiles.rs, resource.rs, host/rtbench.rs, indirect/bench.rs, descriptor/host.rs) — convert if vkd3d E_FAILs ever show there.
-- Regression (born merge, run36): guard-mutex serialization amplification; land_before_remap=0 fixed (launcher default). Guards-v3 (sharded default) is the structural fix, in flight.
+Session outcome: choose one allocation from measured protection heat and count
+its writes, fault opens, re-protections, refreshes, and eligible exact-store
+coverage.
 
-## Perf levers from our own telemetry (perf-levers.md 2026-11-27; prologue ~75-100 ms/frame, GPU ~0-10 ms)
+Done when: the report gives a go/no-go for an allocation-local dirty journal,
+including uncovered write classes and the complete fallback. Do not change
+tracking behavior in this ticket.
 
-- [ ] P1. Relay fetch-ahead: fetch landing N while merging N-1; join pieces across
-      64 KiB blocks (host.rs:5014 relay_card_back blocking SetEventOnCompletion;
-      26.7 of 48.6 ms copy-back). ~12-16 ms/frame.
-- [ ] P2. Guards sharding: one global guards mutex held across VirtualProtect
-      (watch.rs:2387; 13.6 ms protections + 17 ms lock-waits/frame). Shard by the
-      64 MiB region index; lock for set-lookups only; coalesce protections.
-      ~6-10 ms/frame.
-- [x] P3. PORT_HOME decouple (DONE 2026-11-27, wine_map::available() split):
-      PORT_HOME=1 A/B in run20b. ~15 ms if it holds.
-- [x] P4. Cheap switches: VICTORY_WIDE_MORE=1 + VICTORY_TAKE_FINE=1 (in runs 20a/b;
-      no visible change at the 5s-line granularity — re-evaluate with same-scene A/B).
-- [ ] P5. Lazy read-fault copy-back (structural): ~16.6 MB/frame fetched and never
-      CPU-read = pure waste; fault-triggered fetch is the documented ceiling-remover.
-- [ ] From PR #440 thread: #446 "clear stale constant-buffer descriptors" (stabilises
-      PORT_CONSTANTS on other cards); VICTORY_WC_NO_BACK=1 (Belobug#477, shader writes
-      stay write-combined on-card; ~5 ms/frame on their submitting thread — our
-      copy-back is 33-54 ms, so this is the next big switch to try after the A/Bs);
-      VICTORY_PC_FSR=1 + FSR4.x acceptance (future sharpness option).
+## [ ] T006 — Implement an exact dirty journal for the selected allocation
 
-## Later digs
+Depends on: T005 returning GO, and is not queued before then.
 
-- [ ] RT/BVH tree format (the console's ray-tracing structures): document the layout
-      by measurement (captures via the layer's own replay/poke + the BVH builder's
-      fault-bounds knowledge from the merge) so the RT path (dark scenes, phone,
-      ambient-RT) runs on standard DXR trees. Big, not started; the merge already
-      carries avatarmanz's BVH-fault bounds groundwork.
+Session outcome: implement the selected allocation's complete dirty journal
+with guard/write-watch fallback for every uncovered write.
 
-## Diagnostics / quality of life
+Done when: deterministic tests prove no CPU write can bypass tracking and the
+journal costs less than the cycle it replaces in a local benchmark. Runtime
+A/B belongs to T017.
 
-- [ ] LeoTux-old cherry-picks (cherry-pick-inventory.md): 44-row null-ref skip family
-      (B, M), debug-register watchpoint + title-write ledger (C, M/M), read-path
-      ledger (A, S), 3 small diagnostics (C, S each).
-- [ ] DS4: udev rule installed; verify in a run (wine enumerates hidraw pads at start).
-- [ ] Guard live validation: 0 skips so far (the race is rare); keep counting.
+## [ ] T007 — Identify one hot heap's GPU UAV-store coverage
+
+Session outcome: select one hot heap and enumerate every shader/UAV store class
+that can write it, current declaration coverage, and required conservative
+fallbacks.
+
+Done when: a report gives expected compare reduction and a go/no-go for one
+covered store class. No emitted-code change in this ticket.
+
+## [ ] T008 — Implement a GPU write journal for one covered store class
+
+Depends on: T007 returning GO, and is not queued before then.
+
+Session outcome: instrument one store class to mark dirty pieces and restrict
+comparison to journaled regions with conservative fallback for all others.
+
+Done when: scalar/result equivalence and fallback tests pass, translator/cache
+versioning is handled, and instrumentation cost is measurable. Runtime net-GPU
+validation belongs to T018.
+
+## [ ] T009 — Batch one dominant tiny-fill shape
+
+Session outcome: choose the most frequent compatible fill shape and batch its
+operations per submission without changing bytes or ordering.
+
+Done when: tests cover layout and ordering, command-count counters demonstrate
+engagement, and an upchecked runtime A/B can compare GPU time. Do not batch
+unrelated fill families in the same ticket.
+
+## [ ] T010 — Rescue CBVs whose host address is not 256-byte aligned
+
+Session outcome: use an exact aligned host copy instead of returning a null CBV
+when `shadow.gpu(address) % 256 != 0`.
+
+Done when: a deterministic descriptor test proves an aligned, non-null view
+with the correct bytes; rescued/still-null counters show engagement; copy cost
+is bounded. Run84 hit the existing warning once at `0xdce38cbb0`.
+
+## [ ] T011 — Range-index CARDED for send_copied
+
+Session outcome: retain range information with carded shadows and prefilter
+`send_copied` to overlapping copies instead of upgrading every entry first.
+
+Done when: overlapping, disjoint, multi-shadow, pending-write, and teardown
+tests prove no missed update, with counters for visited versus copied shadows.
+Follow with an upchecked A/B; run84's related last-30 median was 4.5 ms.
+
+## [ ] T012 — Remove the diagnostics-only duplicate card plan
+
+Session outcome: avoid or reuse the second `plan()` currently used only for
+`port_rt::BY_ORDER` accounting.
+
+Done when: duplicate-call count/time is measured, diagnostic meaning is
+preserved or explicitly retired, and tests/builds pass. Run84's 3.25 ms whole
+planning median is not the expected saving.
+
+## [ ] T013 — Instrument masked-upload eligibility
+
+Session outcome: count word runs, bytes, and engagements for title words under
+in-flight writes, without adding the masked GPU pass.
+
+Done when: a run report can decide whether eligible volume justifies a separate
+implementation ticket. Run84's related last-30 submit-side median was 9.75 ms;
+this is not a forecast of savings.
+
+## [ ] T014 — Benchmark AVX2 merge_piece against the scalar loop
+
+Session outcome: add scalar-equivalence coverage and a local AVX2/scalar
+microbenchmark with cached feature detection.
+
+Done when: outputs are bit-identical over lengths/offsets and the report says
+whether real merged-byte volume justifies an implementation/runtime ticket.
+Deferred until higher-priority structural work is underway.
+
+## [ ] T015 — Prove placed-UAV address provenance and binding
+
+Session outcome: trace why null placed-UAV records carry `address=0x0` and
+whether those views are bound to meaningful title resources.
+
+Done when: the address owner and binding path are named, with enough evidence
+to accept or reject mirroring. Do not create an ALLOW_UNORDERED_ACCESS host
+texture until that proof exists.
+
+## [ ] T016 — Probe cross-queue fetch/write overlap with FETCH_CHECK
+
+Session outcome: in a separately approved run, enable the existing
+`VICTORY_FETCH_CHECK=1` and record mid-flight catches and their cost.
+
+Done when: a report says whether the overlap is observed. Zero catches leaves
+fetchguard unported; nonzero catches earn a new implementation ticket with a
+fence/wait-cost design.
+
+## [ ] T017 — A/B the first structural CPU candidate
+
+Depends on: T004 or T006, plus the user's runtime green light. Not queued
+before a reviewed candidate exists.
+
+Session outcome: run matched control/candidate conditions with upcheck and
+preserve full logs, workload controls, median/p90, and mechanism counters.
+
+Done when: a keep/revert decision names the actual critical-path change. Green
+unit tests alone cannot close this ticket.
+
+## [ ] T018 — A/B the first GPU write-journal candidate
+
+Depends on: T008, T002 attribution, and the user's runtime green light. Not
+queued before a reviewed candidate exists.
+
+Session outcome: measure compare coverage, journal overhead, title/layer GPU
+time, frame distribution, and correctness under matched conditions.
+
+Done when: a keep/revert decision proves net GPU savings and no missed store.
+If title GPU time alone remains above 33.3 ms after layer reduction, record
+that boundary in `strategy.md` rather than claiming a CPU-side solution.
