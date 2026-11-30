@@ -12,7 +12,7 @@ still-relevant ticket; its former position carries no priority.
 
 Open tickets currently selected for implementation, one ID per entry:
 
-- T005
+- T021
 - T007
 - T010
 - T020
@@ -35,27 +35,28 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 75 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 83 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 92 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 101 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 111 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 122 |
-| T006 | Implement an exact dirty journal for the selected allocation | 10 | 8 | 132 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 143 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 152 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 163 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 172 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 181 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 190 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 199 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 208 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 217 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 226 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 235 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 246 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 258 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 270 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 76 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 84 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 93 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 102 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 112 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 123 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 133 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 144 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 153 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 164 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 173 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 182 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 191 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 200 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 209 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 218 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 227 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 236 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 247 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 259 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 271 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 282 |
 
 ## Ticket rules
 
@@ -119,7 +120,7 @@ Done when: tests cover independent ranges, true read-after-write dependencies,
 failure/refusal paths, mapping changes, and resource destruction; no missed or
 stale write is possible. Runtime keep/revert evidence belongs to T017.
 
-## [ ] T005 — Census one hot allocation's CPU write/guard cycle
+## [x] T005 — Census one hot allocation's CPU write/guard cycle
 
 Session outcome: choose one allocation from measured protection heat and count
 its writes, fault opens, re-protections, refreshes, and eligible exact-store
@@ -129,16 +130,16 @@ Done when: the report gives a go/no-go for an allocation-local dirty journal,
 including uncovered write classes and the complete fallback. Do not change
 tracking behavior in this ticket.
 
-## [ ] T006 — Implement an exact dirty journal for the selected allocation
+## [ ] T006 — Implement an allocation-local dirty-block view
 
-Depends on: T005 returning GO, and is not queued before then.
+Depends on: T005's directional GO and T021 returning GO; not queued before then.
 
-Session outcome: implement the selected allocation's complete dirty journal
-with guard/write-watch fallback for every uncovered write.
+Session outcome: implement the selected range's iterable dirty-since-copy view
+over the existing journal, guards unchanged, with whole-run fail-closed fallback.
 
-Done when: deterministic tests prove no CPU write can bypass tracking and the
-journal costs less than the cycle it replaces in a local benchmark. Runtime
-A/B belongs to T017.
+Done when: tests prove every write is covered, including hot/open blocks and
+epoch-conditional clearing, and a local fallback-rate sweep costs less than the
+existing walk. Runtime A/B belongs to T017.
 
 ## [ ] T007 — Identify one hot heap's GPU UAV-store coverage
 
@@ -277,3 +278,13 @@ Done when: deterministic translator tests cover heap-picked/store cases and
 table SRV negatives, the cache version bumps, and no glc-only read promotion,
 images, Smem or root descriptors occur. GPU/debug-layer acceptance is required
 before any broader glc-only promotion.
+
+## [ ] T021 — Measure per-range block visits and price the dirty-index delta
+
+Session outcome: add diagnostics for per-(address,len) visited/copied blocks,
+then price the dirty view against `block_last`/`untouched`, including per-note
+fan-out and the whole-run fallback rate.
+
+Done when: a report selects a bit set or per-page generation stamp and gives
+T006 a GO/NO-GO. No tracking behavior changes in this ticket. Runtime counter
+engagement requires the user's separate green light immediately before launch.
