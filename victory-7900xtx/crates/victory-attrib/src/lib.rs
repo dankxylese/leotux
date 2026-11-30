@@ -147,6 +147,12 @@ pub enum Refusal {
     /// built from `marks` would then name segments that no longer begin where
     /// it thinks. The two cannot run together; this one keeps its hands off.
     CardSpans,
+    /// `VICTORY_GPU_TIMING` is on. It re-groups the submission by `marks` and
+    /// sends and waits for each group on its own, so the array it sends is not
+    /// the order this plan describes; applying a single-group plan to it would
+    /// put probes between lists that are no longer neighbours. Its own path
+    /// stays exactly as it is.
+    Timing,
     /// Nothing to attribute: a submission of no lists.
     Empty,
     /// The segments do not cover the array from its first list (a leading
@@ -166,12 +172,13 @@ pub enum Refusal {
 
 impl Refusal {
     /// How many there are ([`Refusal::ALL`]'s length).
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
 
     /// Every one of them, for a line that has to print why it measured nothing.
     pub const ALL: [Refusal; Refusal::COUNT] = [
         Refusal::Off,
         Refusal::CardSpans,
+        Refusal::Timing,
         Refusal::Empty,
         Refusal::Uncovered,
         Refusal::Malformed,
@@ -185,12 +192,13 @@ impl Refusal {
         match self {
             Refusal::Off => 0,
             Refusal::CardSpans => 1,
-            Refusal::Empty => 2,
-            Refusal::Uncovered => 3,
-            Refusal::Malformed => 4,
-            Refusal::Unfunded => 5,
-            Refusal::DeviceLost => 6,
-            Refusal::NoFence => 7,
+            Refusal::Timing => 2,
+            Refusal::Empty => 3,
+            Refusal::Uncovered => 4,
+            Refusal::Malformed => 5,
+            Refusal::Unfunded => 6,
+            Refusal::DeviceLost => 7,
+            Refusal::NoFence => 8,
         }
     }
 
@@ -199,6 +207,7 @@ impl Refusal {
         match self {
             Refusal::Off => "the switch is off",
             Refusal::CardSpans => "card spans are on",
+            Refusal::Timing => "the timing run is on",
             Refusal::Empty => "nothing was sent",
             Refusal::Uncovered => "the lists are not all in a segment",
             Refusal::Malformed => "the segments do not describe the lists",
@@ -261,14 +270,17 @@ pub fn cuts_of(shape: &Shape) -> Vec<usize> {
         .collect()
 }
 
-/// What a submission is allowed: the switch, whether card spans are inserting
-/// lists of their own, and how many probes the pool could give its target.
+/// What a submission is allowed: the switch, the two switches it will not run
+/// beside, and how many probes the pool has for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Offer {
     /// `VICTORY_GPU_ATTRIB` is on.
     pub enabled: bool,
     /// `VICTORY_CARD_SPANS` is on (the two are mutually exclusive).
     pub card_spans: bool,
+    /// `VICTORY_GPU_TIMING` is on (it re-groups the submission; mutually
+    /// exclusive too).
+    pub timing: bool,
     /// Free probes the pool has for this submission: never used, or read and
     /// given back.
     pub budget: usize,
@@ -428,6 +440,9 @@ pub fn plan(shape: &Shape, offer: Offer) -> Decision {
     }
     if offer.card_spans {
         return identity(Refusal::CardSpans);
+    }
+    if offer.timing {
+        return identity(Refusal::Timing);
     }
     if shape.lists == 0 {
         return identity(Refusal::Empty);
@@ -822,6 +837,16 @@ impl Totals {
         }
         Ok(())
     }
+
+    /// Zeroes the window for the next line, keeping the last end so that the
+    /// first submission after it still knows what it may not count twice.
+    pub fn restart(&mut self) {
+        let last_end = self.last_end;
+        *self = Totals {
+            last_end,
+            ..Totals::default()
+        };
+    }
 }
 
 /// The counters a line prints: what was measured by role, and what was not
@@ -840,11 +865,24 @@ impl Book {
     /// probed or as refused with its reason, so that the line can say how much
     /// of the frame's submissions it describes.
     pub fn note(&mut self, decision: &Decision) {
-        self.offered += 1;
         match decision.refusal() {
-            Some(why) => self.refused[why.index()] += 1,
-            None => self.probed += 1,
+            Some(why) => self.note_refused(why),
+            None => self.note_probed(),
         }
+    }
+
+    /// A submission that will carry probes. Counted apart from [`Book::note`]
+    /// so that a caller which reserves after planning still counts each
+    /// submission exactly once, whichever step decides it.
+    pub fn note_probed(&mut self) {
+        self.offered += 1;
+        self.probed += 1;
+    }
+
+    /// A submission that carries none, and why.
+    pub fn note_refused(&mut self, why: Refusal) {
+        self.offered += 1;
+        self.refused[why.index()] += 1;
     }
 
     /// Submissions offered to the counters.
@@ -883,6 +921,85 @@ impl Book {
     pub fn totals(&self) -> &Totals {
         &self.totals
     }
+
+    /// Zeroes the window for the next line: every counter, and the role sums,
+    /// but not the last end the totals clamp against.
+    pub fn restart(&mut self) {
+        self.totals.restart();
+        self.offered = 0;
+        self.probed = 0;
+        self.refused = [0; Refusal::COUNT];
+        self.unmeasured = [0; Unmeasured::COUNT];
+    }
+}
+
+/// The line the frame-rate meter prints for a window of these counters, or
+/// `None` when the window has nothing to say.
+///
+/// `ticks_per_ms` is the drawing queue's own `GetTimestampFrequency() / 1000`
+/// — never the title-facing synthetic 100 MHz — and `frames` the frames the
+/// window counted, so every figure is per frame. `dropped` is the submissions
+/// that landed with their probes unread: counted and said, never quietly
+/// counted as measured.
+///
+/// What the line must not do is as much a part of it as what it says: work
+/// that ran elsewhere (the copy queue, uploads sent ahead, fetches of compares,
+/// the present's copy) is named as not measured instead of being left out, is
+/// never called idle, and no figure here is a frame rate.
+pub fn line(book: &Book, ticks_per_ms: f64, frames: f64, dropped: u64) -> Option<String> {
+    let frames = if frames > 0.0 { frames } else { 1.0 };
+    let totals = book.totals();
+    if totals.measured() == 0 && book.refused_total() == 0 && dropped == 0 {
+        return None;
+    }
+    let per_frame = |ticks: u64| ticks as f64 / ticks_per_ms / frames;
+    let mut text = String::from("the card's time by operation (VICTORY_GPU_ATTRIB): ");
+    for (i, role) in Role::ALL.iter().enumerate() {
+        if i > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&format!(
+            "{} {:.2} ms/frame in {} segments",
+            role.name(),
+            per_frame(totals.ticks(*role)),
+            totals.segments(*role)
+        ));
+    }
+    text.push_str(&format!(
+        "; between submissions {:.2} ms/frame (gaps: idle time, and other queues' work that is in no role)",
+        per_frame(totals.between())
+    ));
+    text.push_str(&format!(
+        "; unaccounted {:.2} ms/frame of {:.2} measured; {} submissions measured, {} not attributed ({}); \
+         {} samples not read; {} landed with their probes unread",
+        per_frame(totals.unaccounted()),
+        per_frame(totals.whole()),
+        totals.measured(),
+        book.refused_total(),
+        reasons(book),
+        totals.lost(),
+        dropped
+    ));
+    let coverage: Vec<&str> = Unmeasured::ALL.iter().map(|what| what.name()).collect();
+    text.push_str(&format!(
+        "; not measured here: {} — their time is in none of the figures above",
+        coverage.join(", ")
+    ));
+    Some(text)
+}
+
+/// The refusals a line names, with how many, or `none`.
+fn reasons(book: &Book) -> String {
+    let named: Vec<String> = Refusal::ALL
+        .iter()
+        .filter(|why| book.refused(**why) > 0)
+        .map(|why| format!("{} {}", why.why(), book.refused(*why)))
+        .collect();
+    if named.is_empty() {
+        "none".to_string()
+    } else {
+        named.join(", ")
+    }
 }
 
 #[cfg(test)]
@@ -898,6 +1015,7 @@ mod tests {
         Offer {
             enabled: true,
             card_spans: false,
+            timing: false,
             budget: 64,
         }
     }
@@ -1519,6 +1637,127 @@ mod tests {
             assert_eq!(Role::of_index(i), Some(*role));
         }
         assert_eq!(Role::of_index(Role::COUNT), None);
+    }
+
+    #[test]
+    fn the_timing_run_is_refused_rather_than_regrouped() {
+        // `VICTORY_GPU_TIMING` sends each mark's group on its own: the array it
+        // sends is not the order a plan describes, so nothing is inserted and
+        // its grouping stays exactly as it is.
+        let firsts = [1usize, 3];
+        let s = shape(4, &FOUR, &firsts, &[]);
+        let d = plan(
+            &s,
+            Offer {
+                timing: true,
+                ..on()
+            },
+        );
+        assert_eq!(d.refusal(), Some(Refusal::Timing));
+        assert!(!d.probed());
+        assert!(d.plan().is_identity());
+        assert_eq!(d.plan().firsts(), firsts.as_slice());
+        // Card spans wins when both are on: it changes the array itself, so
+        // that is the one to name.
+        let d = plan(
+            &s,
+            Offer {
+                timing: true,
+                card_spans: true,
+                ..on()
+            },
+        );
+        assert_eq!(d.refusal(), Some(Refusal::CardSpans));
+    }
+
+    #[test]
+    fn feeding_the_book_directly_keeps_it_adding_up() {
+        // A caller that reserves after planning counts each submission once,
+        // through the same two doors `note` uses.
+        let s = shape(4, &FOUR, &[1usize, 3], &[]);
+        let mut book = Book::default();
+        book.note(&plan(&s, on()));
+        book.note_refused(Refusal::Unfunded);
+        book.note_probed();
+        assert_eq!(
+            (book.offered(), book.probed(), book.refused_total()),
+            (3, 2, 1)
+        );
+        assert_eq!(book.refused(Refusal::Unfunded), 1);
+        assert_eq!(book.refused(Refusal::DeviceLost), 0);
+    }
+
+    #[test]
+    fn the_line_names_every_role_and_says_what_it_does_not_measure() {
+        // 1000 ticks a millisecond, two frames: 2000 ticks of one title
+        // interval is 1.00 ms a frame.
+        let mut book = Book::default();
+        book.note_probed();
+        book.totals
+            .add(&[Title], &[1000, 3000])
+            .expect("one interval");
+        let text = line(&book, 1000.0, 2.0, 0).expect("something was measured");
+        assert!(
+            text.contains("title lists 1.00 ms/frame in 1 segments"),
+            "{text}"
+        );
+        assert!(
+            text.contains("compares 0.00 ms/frame in 0 segments"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 submissions measured, 0 not attributed (none)"),
+            "{text}"
+        );
+        assert!(text.contains("unaccounted 0.00 ms/frame of 1.00"), "{text}");
+        assert!(text.contains("0 samples not read"), "{text}");
+        assert!(text.contains("0 landed with their probes unread"), "{text}");
+        // The work it cannot see is named, not left out.
+        assert!(text.contains("not measured here:"), "{text}");
+        for what in Unmeasured::ALL {
+            assert!(
+                text.contains(what.name()),
+                "{} missing: {text}",
+                what.name()
+            );
+        }
+        // And in that clause only: no "idle", no "zero", no rate.
+        let coverage = text.split("not measured here:").nth(1).expect("coverage");
+        for word in ["idle", "zero", "fps", "FPS", "frame rate"] {
+            assert!(!coverage.contains(word), "{word} in {coverage}");
+        }
+        assert!(!text.contains("fps") && !text.contains("FPS"));
+    }
+
+    #[test]
+    fn the_line_shows_the_residual_rather_than_spreading_it() {
+        // A probe the card did not write between two it did: two losses, no
+        // role's time, and the span still counted (as unaccounted).
+        let mut book = Book::default();
+        book.note_probed();
+        book.totals
+            .add(&[Title, Title], &[1000, 0, 3000])
+            .expect("two intervals");
+        let text = line(&book, 1000.0, 1.0, 0).expect("measured");
+        assert!(text.contains("2 samples not read"), "{text}");
+        assert!(
+            text.contains("unaccounted 2.00 ms/frame of 2.00 measured"),
+            "{text}"
+        );
+        assert!(
+            text.contains("title lists 0.00 ms/frame in 0 segments"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_window_with_nothing_to_say_is_silent() {
+        let book = Book::default();
+        assert_eq!(line(&book, 1000.0, 2.0, 0), None);
+        // A submission that landed with its probes unread is worth a line even
+        // when nothing was measured.
+        let text = line(&book, 1000.0, 2.0, 1).expect("a drop is said");
+        assert!(text.contains("1 landed with their probes unread"), "{text}");
     }
 
     #[test]
