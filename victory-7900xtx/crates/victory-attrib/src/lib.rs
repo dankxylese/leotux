@@ -826,8 +826,8 @@ impl Totals {
         let last = ticks.iter().rposition(|&tick| tick != 0);
         if let (Some(first), Some(last)) = (first, last) {
             let (start, end) = (ticks[first], ticks[last]);
+            let start = start.max(self.last_end);
             if start < end {
-                let start = start.max(self.last_end);
                 self.whole += end - start;
                 if self.last_end != 0 {
                     self.between += start - self.last_end;
@@ -1510,6 +1510,15 @@ mod tests {
         assert_eq!(roles, u.whole());
         assert_eq!(u.between(), 10);
         assert_eq!(u.unaccounted(), 0);
+    }
+
+    #[test]
+    fn a_submission_wholly_inside_the_last_one_adds_no_whole_time() {
+        let mut t = Totals::default();
+        t.add(&[Title], &[100, 200]).expect("the first span");
+        t.add(&[Title], &[120, 140]).expect("wholly inside it");
+        assert_eq!((t.whole(), t.between(), t.last_end), (100, 0, 200));
+        assert_eq!(t.ticks(Title), 120, "the role still counts its queue intervals");
     }
 
     #[test]
