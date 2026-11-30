@@ -525,10 +525,82 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Test only: the pages the kernel is to be said to have found written in a
+/// span (page numbers), for [`kernel_written`] and so for [`writes`], and the
+/// journal's summaries kept — the state a run is in (`VICTORY_REFRESH_EPOCH=1`;
+/// `docs/knowledge-base/t021-dirty-index-decision.md` 6.1).
+///
+/// Nothing of a collector is here and nothing a run does: it is the answer the
+/// kernel gives an asking, so the notes [`writes`] makes of it, the summaries
+/// those raise and the list it hands the walk are the ones a run's are. (A
+/// collector of the summaries must answer "unknown" and fall back while they
+/// are not kept — 3.3 — which is what every test process would answer without
+/// this.)
+#[cfg(test)]
+thread_local! {
+    /// (First page, past the last, the pages found written): [`armed_asks`].
+    static ASKS_IN_TEST: std::cell::RefCell<Vec<(usize, usize, Vec<(usize, u16)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What [`summarised`] answers on this thread, when a test armed it.
+    static SUMMARISED_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test only: [`ASKS_IN_TEST`] and [`SUMMARISED_IN_TEST`] armed, cleaned up
+/// when the guard is dropped — a test that fails before its own clean-up
+/// leaves nothing armed for the next test the harness runs on the thread.
+#[cfg(test)]
+pub(crate) struct ArmedAsks(());
+
+#[cfg(test)]
+impl Drop for ArmedAsks {
+    fn drop(&mut self) {
+        ASKS_IN_TEST.with(|asks| asks.borrow_mut().clear());
+        SUMMARISED_IN_TEST.with(|on| on.set(None));
+    }
+}
+
+/// Test only: the pages the kernel is to be said to have found written in each
+/// span of `answers` (first page, past the last, the pages with their parts),
+/// for this thread, and the summaries kept: a fixture's writes seen through
+/// [`writes`], with no write-watch memory and no asking of Windows.
+#[cfg(test)]
+pub(crate) fn armed_asks(answers: Vec<(usize, usize, Vec<(usize, u16)>)>) -> ArmedAsks {
+    ASKS_IN_TEST.with(|asks| *asks.borrow_mut() = answers);
+    SUMMARISED_IN_TEST.with(|on| on.set(Some(true)));
+    ArmedAsks(())
+}
+
+/// [`armed_asks`]: the pages armed for the span asked about, if that span is
+/// one of them; `None` where nothing is armed, which is asked of the kernel. An
+/// asking of another span hears "nothing written" while a fixture is armed: it
+/// is the fixture's memory the kernel is not asked about, and a span that
+/// answered wrongly fails its counts rather than reading title memory no
+/// fixture of ours owns.
+#[cfg(test)]
+fn kernel_written_in_test(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    ASKS_IN_TEST.with(|asks| {
+        let asks = asks.borrow();
+        if asks.is_empty() {
+            return None;
+        }
+        Some(
+            asks.iter()
+                .find(|answer| answer.0 == first && answer.1 == last)
+                .map(|answer| answer.2.clone())
+                .unwrap_or_default(),
+        )
+    })
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    // (Tests only: a fixture's pages, with no write-watch memory and no asking
+    // of the host — [`armed_asks`].)
+    #[cfg(test)]
+    if let Some(pages) = kernel_written_in_test(first, last) {
+        return Some(pages);
+    }
     // Under Wine, asked of Linux directly where that is on (`crate::pagemap`):
     // [`kernel_written_linux`] or the host's `GetWriteWatch` as before.
     if let Some(pages) = kernel_written_linux(first, last) {
@@ -2348,6 +2420,12 @@ pub(crate) fn epoch() -> bool {
 /// Whether the summaries are kept and read at all ([`epoch`], and the
 /// verifier below, which is worth nothing without them).
 pub(crate) fn summarised() -> bool {
+    // (Tests only: what a run has, `VICTORY_REFRESH_EPOCH=1`, without the
+    // environment — [`armed_asks`].)
+    #[cfg(test)]
+    if let Some(on) = SUMMARISED_IN_TEST.with(|on| on.get()) {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| epoch() || verifying())
 }
