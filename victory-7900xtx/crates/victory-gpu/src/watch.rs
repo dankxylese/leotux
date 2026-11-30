@@ -703,11 +703,14 @@ thread_local! {
     static ASKS_IN_TEST: std::cell::RefCell<Vec<(usize, usize, Vec<(usize, u16)>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// What [`summarised`] answers on this thread, when a test armed it.
     static SUMMARISED_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// What [`generation_walk`] answers on this thread, when a test armed it.
+    static GENERATION_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Test only: [`ASKS_IN_TEST`] and [`SUMMARISED_IN_TEST`] armed, cleaned up
-/// when the guard is dropped — a test that fails before its own clean-up
-/// leaves nothing armed for the next test the harness runs on the thread.
+/// Test only: [`ASKS_IN_TEST`], [`SUMMARISED_IN_TEST`] and
+/// [`GENERATION_IN_TEST`] armed, cleaned up when the guard is dropped — a test
+/// that fails before its own clean-up leaves nothing armed for the next test
+/// the harness runs on the thread.
 #[cfg(test)]
 pub(crate) struct ArmedAsks(());
 
@@ -716,22 +719,35 @@ impl Drop for ArmedAsks {
     fn drop(&mut self) {
         ASKS_IN_TEST.with(|asks| asks.borrow_mut().clear());
         SUMMARISED_IN_TEST.with(|on| on.set(None));
+        GENERATION_IN_TEST.with(|on| on.set(None));
     }
 }
 
 /// Test only: the pages the kernel is to be said to have found written in each
 /// span of `answers` (first page, past the last, the pages with their parts),
 /// for this thread, and the summaries kept: a fixture's writes seen through
-/// [`writes`], with no write-watch memory and no asking of Windows.
-///
-/// The spans must hold only notes the summaries saw — the state a run has and
-/// cannot leave (`summarised` is one `OnceLock`, read by the one note path, so
-/// it never turns on after a note). The collector descends the summaries and
-/// would not see a note made without them; a fixture that arms this after
-/// noting without it is refused here rather than silently losing the write.
+/// [`writes`], with no write-watch memory and no asking of Windows. The
+/// collector's switch is the one a run has (on).
 #[cfg(test)]
 pub(crate) fn armed_asks(answers: Vec<(usize, usize, Vec<(usize, u16)>)>) -> ArmedAsks {
-    {
+    armed_asks_in(answers, true, true)
+}
+
+/// Test only: [`armed_asks`], in the mode a run can also be started in — the
+/// summaries not kept (`VICTORY_REFRESH_EPOCH=0`), or the collector's switch
+/// off (`VICTORY_GENERATION_WALK=0`) — chosen for this thread rather than read
+/// from the environment or a `OnceLock`, so a serial test can ask for each in
+/// turn. Both answers are cleaned up with the guard.
+///
+/// The spans must hold only notes the summaries saw, which is what the check
+/// below refuses a span without: with the summaries kept (a run's state, and
+/// the only one the collector answers in — `summarised` is one `OnceLock`, read
+/// by the one note path), a collected span never holds such a note. With them
+/// off the check is not made: a note noted without them is that mode's state,
+/// and the collector falls back rather than collecting across it.
+#[cfg(test)]
+pub(crate) fn armed_asks_in(answers: Vec<(usize, usize, Vec<(usize, u16)>)>, summaries: bool, generation: bool) -> ArmedAsks {
+    if summaries {
         let j = journal();
         for &(first, last, _) in &answers {
             for (&page, _) in j.written.range(first..last) {
@@ -744,7 +760,8 @@ pub(crate) fn armed_asks(answers: Vec<(usize, usize, Vec<(usize, u16)>)>) -> Arm
         }
     }
     ASKS_IN_TEST.with(|asks| *asks.borrow_mut() = answers);
-    SUMMARISED_IN_TEST.with(|on| on.set(Some(true)));
+    SUMMARISED_IN_TEST.with(|on| on.set(Some(summaries)));
+    GENERATION_IN_TEST.with(|on| on.set(Some(generation)));
     ArmedAsks(())
 }
 
@@ -1613,6 +1630,12 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// every page the journal has written in the span, as before, whatever the
 /// summaries say.
 fn generation_walk() -> bool {
+    // (Tests only: the switch as a run has it, or as it was turned off, without
+    // the environment or its cached read — [`armed_asks_in`].)
+    #[cfg(test)]
+    if let Some(on) = GENERATION_IN_TEST.with(|on| on.get()) {
+        return on;
+    }
     crate::toggled!("VICTORY_GENERATION_WALK")
 }
 

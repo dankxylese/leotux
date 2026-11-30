@@ -5874,6 +5874,87 @@ mod sparse_walk_tests {
              never taken — dropping the ranged term visits it"
         );
     }
+
+    /// The two ways a run turns the collector off — `VICTORY_GENERATION_WALK=0`
+    /// and the summaries not kept — one fixture each, beside the switch on: a
+    /// copy of eight blocks whose first refresh notes blocks 1 and 3 and takes
+    /// all of them, and whose second notes block 5. On, only block 5 is visited
+    /// and copied; off, the journal's whole list is handed over — 1, 3 and 5
+    /// visited, and still only 5 copied, so the runs, the blocks copied and the
+    /// bytes are the same three ways, and the walk's.
+    ///
+    /// Each mode is asked for on the thread that runs it
+    /// ([`crate::watch::armed_asks_in`]), never through the environment or a
+    /// switch read once, and its own span and copies come from the unused_span
+    /// fixture: the summaries-off fixture's notes are not summarized, and the
+    /// span a later fixture takes has no note in it.
+    #[test]
+    fn a_refresh_with_the_collector_off_or_the_summaries_not_kept_hands_over_the_journals_list() {
+        assert!(sparse_walk(), "the refresh walks sparsely unless VICTORY_SPARSE_WALK=0");
+        // One fixture of the mode: its own span and copies, the take that notes
+        // blocks 1 and 3, the refresh that notes block 5 — the refresh's counts
+        // and runs, and the walk's over the same notes.
+        let run = |summaries: bool, generation: bool| {
+            const SPAN: usize = 8;
+            let first_page = crate::watch::unused_span(2 * SPAN);
+            let (thin, _thin_room) = copy_span(first_page * PAGE, SPAN);
+            let (full, _full_room) = copy_span((first_page + SPAN) * PAGE, SPAN);
+            let (at, base) = (thin.start as usize, thin.start as usize / PAGE);
+            let pages = |blocks: &[usize]| -> Vec<(usize, u16)> { blocks.iter().map(|&block| (base + block, u16::MAX)).collect() };
+            let span = (base, base + SPAN);
+            assert!(
+                crate::watch::no_notes(span.0, span.1),
+                "a note of another fixture is in the span before its first refresh"
+            );
+            // The take: blocks 1 and 3 written at it, all eight taken at it.
+            let (taken, taken_runs) = {
+                let _armed = crate::watch::armed_asks_in(vec![(span.0, span.1, pages(&[1, 3]))], summaries, generation);
+                let mut later = Later::default();
+                let taken = thin.update_gap(at, at + SPAN * PAGE, Some(&mut later));
+                (taken, shifted(&later.runs, at))
+            };
+            assert_eq!((taken.1, taken.2), (SPAN as u64, SPAN as u64), "the first refresh takes what it visits");
+            assert_eq!(taken_runs, vec![(0, SPAN * PAGE, false)]);
+            let asking = stamp_of(&thin, 0);
+            // The refresh: block 5 written after the take, the rest not.
+            let (refresh, refresh_runs) = {
+                let _armed = crate::watch::armed_asks_in(vec![(span.0, span.1, pages(&[5]))], summaries, generation);
+                let mut later = Later::default();
+                let refresh = thin.update_gap(at, at + SPAN * PAGE, Some(&mut later));
+                (refresh, shifted(&later.runs, at))
+            };
+            // The oracle: every block walked over the take's notes and the three.
+            let stamps: Vec<(usize, u64)> = (0..SPAN).map(|block| (block, asking)).collect();
+            notes_of(&full, stamps.as_slice(), None);
+            let (oracle_runs, oracle) = walk_written(&full, 0, SPAN - 1, 1, &[(1, 1), (3, 1), (5, u64::MAX)], false);
+            (refresh, refresh_runs, oracle_runs, oracle)
+        };
+
+        // On: the collector's own answer, the block written since the take alone.
+        let (on, on_runs, oracle_runs, oracle) = run(true, true);
+        assert_eq!((on.1, on.2), (1, 1), "the collector visits and copies the new block alone");
+        assert_eq!(on_runs, vec![(5 * PAGE, 6 * PAGE, true)], "block 5, and only block 5");
+        assert_eq!(on_runs, oracle_runs, "the refresh copies the walk's runs");
+        assert_eq!(on.0, oracle.bytes, "and the same bytes");
+        assert_eq!(on.2, oracle.copied, "and the same blocks");
+
+        // The switch off: the journal's list, old notes and all, the same one
+        // block copied out of it.
+        let (off, off_runs, oracle_runs, oracle) = run(true, false);
+        assert_eq!((off.1, off.2), (3, 1), "every block the journal names — 1, 3 and 5 — and only 5 copied");
+        assert_eq!(off_runs, vec![(5 * PAGE, 6 * PAGE, true)], "block 5, and only block 5");
+        assert_eq!(off_runs, oracle_runs, "the refresh copies the walk's runs");
+        assert_eq!(off.0, oracle.bytes, "and the same bytes");
+        assert_eq!(off.2, oracle.copied, "and the same blocks");
+
+        // The summaries not kept: the same list, and the same answer.
+        let (bare, bare_runs, oracle_runs, oracle) = run(false, true);
+        assert_eq!((bare.1, bare.2), (3, 1), "every block the journal names — 1, 3 and 5 — and only 5 copied");
+        assert_eq!(bare_runs, vec![(5 * PAGE, 6 * PAGE, true)], "block 5, and only block 5");
+        assert_eq!(bare_runs, oracle_runs, "the refresh copies the walk's runs");
+        assert_eq!(bare.0, oracle.bytes, "and the same bytes");
+        assert_eq!(bare.2, oracle.copied, "and the same blocks");
+    }
 }
 
 impl Shadow {
