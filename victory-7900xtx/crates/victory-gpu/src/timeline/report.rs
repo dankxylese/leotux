@@ -883,6 +883,23 @@ mod tests {
         );
     }
 
+    /// Keep the wait sites in small functions of their own. Wine's dbghelp
+    /// can fail to decode the one large inline record this test otherwise
+    /// has when unrelated tests are added; the assertion below still proves
+    /// that a real captured stack resolves to the test's waiting frame.
+    #[inline(never)]
+    fn wait_for_test_gate(gate: &std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>) {
+        let mut open = gate.0.lock().unwrap();
+        while !*open {
+            open = gate.1.wait(open).unwrap();
+        }
+    }
+
+    #[inline(never)]
+    fn contend_for_test_lock(lock: &std::sync::Arc<std::sync::Mutex<()>>) {
+        drop(lock.lock().unwrap());
+    }
+
     /// Real threads, real waits: what the wrappers record names who ended
     /// them, and the chain leads to the thread that worked.
     #[test]
@@ -913,12 +930,7 @@ mod tests {
                 record::thread()
             })
         };
-        {
-            let mut open = gate.0.lock().unwrap();
-            while !*open {
-                open = gate.1.wait(open).unwrap();
-            }
-        }
+        wait_for_test_gate(&gate);
         let last = super::super::record::ticks();
         let me = record::thread();
         let other = worker.join().unwrap();
@@ -927,7 +939,7 @@ mod tests {
         let second = {
             let lock = lock.clone();
             std::thread::spawn(move || {
-                drop(lock.lock().unwrap());
+                contend_for_test_lock(&lock);
                 record::thread()
             })
         };
@@ -947,7 +959,10 @@ mod tests {
         assert_eq!(contended.map(|c| c.0), Some(me));
         let mut names = Names::new();
         let sites: Vec<String> = data.stacks.iter().map(|s| names.site(s)).collect();
-        assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
+        assert!(
+            sites.iter().any(|s| s.contains("wait_for_test_gate") || s.contains("contend_for_test_lock")),
+            "{sites:?}"
+        );
         let mut json = Vec::new();
         chrome(&trace, &mut names, &data.stacks, &Threads::now(), &mut json).unwrap();
         assert!(json.starts_with(b"{\"traceEvents\""));
