@@ -2597,4 +2597,327 @@ mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
     }
+
+    // T033: the record stores on a destination the title's guards hold.
+    //
+    // run90b died in `record`'s vVIE store (victory.exe+0x7cf825): that store
+    // is a raw host write, so a read-only slot takes the title-store fault the
+    // guards exist for, and the handler declines it (the instruction is ours,
+    // not the title's) - the process goes with it. `create_rtv` and
+    // `create_dsv` write their records the same way. These tests drive those
+    // entry points at a one-page destination the way the guards hold one, and
+    // pin both halves of the fix: a refusal that returns and leaves the slot
+    // untouched, and a writable control that still records.
+    //
+    // A destination that already held exactly the record would take
+    // `titlewrite::put`'s same-record shortcut and prove nothing, so every
+    // destination here starts with bytes the record differs from.
+    //
+    // The report of a failure goes through `crate::watch::lost`, whose count
+    // is local to it and not readable from a test: what is pinned here is what
+    // a caller observes - no crash, no mirror, no changed byte.
+
+    /// A one-page destination of the title's: committed, and not write-watched,
+    /// so the guards track nothing in it and the protection set here is the
+    /// only one. Restored and freed on drop, so an assertion that fails never
+    /// leaves a read-only page behind.
+    #[cfg(windows)]
+    struct Destination(*mut std::ffi::c_void);
+
+    #[cfg(windows)]
+    impl Destination {
+        const BYTES: usize = 4096;
+
+        fn page() -> Destination {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            // SAFETY: a page of this test's own (no MEM_WRITE_WATCH: untracked).
+            let page = unsafe { VirtualAlloc(std::ptr::null(), Self::BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+            assert!(!page.is_null(), "no page");
+            Destination(page)
+        }
+
+        fn address(&self) -> u64 {
+            self.0 as u64
+        }
+
+        fn bytes(&self) -> &[u8] {
+            // SAFETY: this test's page, `BYTES` long.
+            unsafe { std::slice::from_raw_parts(self.0.cast::<u8>(), Self::BYTES) }
+        }
+
+        /// Bytes the records written here differ from.
+        fn fill(&self, byte: u8) {
+            // SAFETY: as above.
+            unsafe { std::ptr::write_bytes(self.0.cast::<u8>(), byte, Self::BYTES) }
+        }
+
+        fn protect(&self, to: u32) {
+            use windows_sys::Win32::System::Memory::VirtualProtect;
+            let mut old = 0;
+            // SAFETY: as above.
+            assert_ne!(unsafe { VirtualProtect(self.0, Self::BYTES, to, &mut old) }, 0, "protection {to:#x} refused");
+        }
+
+        /// What the guards do to a block.
+        fn read_only(&self) {
+            use windows_sys::Win32::System::Memory::PAGE_READONLY;
+            self.protect(PAGE_READONLY);
+        }
+
+        fn writable(&self) {
+            use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+            self.protect(PAGE_READWRITE);
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Destination {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // (Restored first: a failed assertion may have left it read-only.)
+            self.writable();
+            // SAFETY: this test's allocation.
+            unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// A real shader-visible view heap placed in a page of ours whose host heap
+    /// has not been made: every record the heap mirrors waits in `pending`,
+    /// which is the seam these tests read. Released on drop, which takes it out
+    /// of `SHADER_HEAPS` and out of the port-descriptor bookkeeping.
+    #[cfg(windows)]
+    struct PlacedViewHeap {
+        page: Destination,
+        object: This,
+        count: u32,
+    }
+
+    #[cfg(windows)]
+    impl PlacedViewHeap {
+        const COUNT: u32 = 8;
+
+        fn new() -> PlacedViewHeap {
+            let page = Destination::page();
+            page.fill(0xc3);
+            let desc = HeapDesc {
+                kind: VIEWS_KIND,
+                count: Self::COUNT,
+                flags: SHADER_VISIBLE,
+                nodes: 1,
+            };
+            let placement = Placement {
+                address: page.address(),
+                size: u64::from(Self::COUNT) * 32,
+            };
+            let mut object: This = std::ptr::null();
+            assert_eq!(create(desc, placement, &mut object), S_OK);
+            let placed = PlacedViewHeap { page, object, count: Self::COUNT };
+            assert_eq!(placed.title().start, placed.page.address(), "the heap did not take the page");
+            assert!(placed.title().host.get().is_none(), "a host heap was made: `pending` is not the mirror seam");
+            // The handle must name this heap and no other registration: the
+            // mirror takes the first range that holds it.
+            let covering = SHADER_HEAPS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|&&(start, end, _)| (start..end).contains(&placed.page.address()))
+                .count();
+            assert_eq!(covering, 1, "another registered heap covers this page");
+            placed
+        }
+
+        fn title(&self) -> &Heap {
+            heap(self.object)
+        }
+
+        fn start(&self) -> u64 {
+            self.title().start
+        }
+
+        fn handle(&self, index: u32) -> u64 {
+            self.title().handle(index).expect("a slot of the heap")
+        }
+
+        /// The slots written that wait for the host heap.
+        fn pending(&self) -> Vec<u32> {
+            self.title().pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        /// Whether the heap is still registered for mirroring.
+        fn registered(&self) -> bool {
+            let start = self.start();
+            let end = start + u64::from(self.count) * 32;
+            SHADER_HEAPS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(a, b, _)| a == start && b == end)
+        }
+
+        /// Given back before an assertion: nothing of `SHADER_HEAPS` or the
+        /// port-descriptor bookkeeping still names this heap.
+        fn released(&mut self) {
+            if !self.object.is_null() {
+                slot::<extern "system" fn(This) -> u32>(self.object, 0x10)(self.object);
+                self.object = std::ptr::null();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for PlacedViewHeap {
+        fn drop(&mut self) {
+            self.released();
+        }
+    }
+
+    /// T033 RED: `record` on a read-only slot of a placed shader-visible heap.
+    /// Today the vVIE store takes the title-store fault and the process dies;
+    /// after the fix it returns, mirrors nothing, and leaves the slot alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_view_record_on_a_read_only_heap_slot_returns_without_publishing() {
+        let mut placed = PlacedViewHeap::new();
+        let handle = placed.handle(2);
+        let start = placed.start();
+        placed.page.read_only();
+        let before = placed.page.bytes().to_vec();
+        // RED today: the raw record store faults, unhandled.
+        record(handle, View::Constant(0x1_0000_2000, 512));
+        // Read what a caller can observe before anything is given back.
+        let pending = placed.pending();
+        let recorded = record_at(handle);
+        placed.released();
+        placed.page.writable();
+        assert!(!placed.registered(), "the heap stayed registered for mirroring");
+        let after = placed.page.bytes().to_vec();
+        assert!(pending.is_empty(), "a record that was not written was mirrored: {pending:?}");
+        assert_eq!(recorded, None, "the slot holds a record it did not get whole");
+        assert_eq!(after, before, "the refused record changed the slot ({start:#x})");
+    }
+
+    /// The writable control: the same heap and record, on a page that takes the
+    /// store. The slot holds the record, it resolves to the view, and it is
+    /// published to the mirror queue (this heap has no host heap yet).
+    #[cfg(windows)]
+    #[test]
+    fn a_view_record_on_a_writable_heap_slot_records_and_publishes_the_mirror() {
+        let mut placed = PlacedViewHeap::new();
+        let handle = placed.handle(2);
+        let [i, generation] = constant_words(0x1_0000_2000, 512).expect("a constant view fits its record");
+        record(handle, View::Constant(0x1_0000_2000, 512));
+        assert_eq!(record_at(handle), Some([VIEW_TAG, i, generation]), "the slot does not hold the record");
+        assert_eq!(view(handle), Some(View::Constant(0x1_0000_2000, 512)), "the record does not resolve");
+        assert_eq!(placed.pending(), vec![2], "the written record was not published to the mirror queue");
+        // Exactly the record's 12 bytes were written: the rest of the slot, the
+        // slots before it and the page after it keep the fixture's bytes.
+        let slot = 2 * 32;
+        let bytes = placed.page.bytes();
+        assert!(bytes[..slot].iter().all(|&b| b == 0xc3), "a byte before the slot was written");
+        assert!(
+            bytes[slot + 12..].iter().all(|&b| b == 0xc3),
+            "a byte past the record was written"
+        );
+        placed.released();
+        assert!(!placed.registered(), "the heap stayed registered for mirroring");
+    }
+
+    /// T033 RED: `create_rtv` on a read-only slot. Today the record's raw
+    /// 40-byte store faults, unhandled; after the fix nothing of the slot (not
+    /// even a tag) is written and no record is reported.
+    #[cfg(windows)]
+    #[test]
+    fn a_render_target_record_on_a_read_only_slot_returns_without_half_writing() {
+        let page = Destination::page();
+        page.fill(0xc3);
+        let slot = 3 * 128;
+        let handle = page.address() + slot as u64;
+        let desc = [28u32, 4, 3, 1, 0xdead, 0xbeef];
+        page.read_only();
+        let before = page.bytes().to_vec();
+        // RED today: the raw record store faults, unhandled.
+        create_rtv(std::ptr::null(), 0x7f00_0000_1000usize as This, &desc, handle);
+        let recorded = rtv_record(handle);
+        page.writable();
+        assert!(recorded.is_none(), "the slot reports a record it did not get whole");
+        assert_eq!(page.bytes(), &before[..], "the refused record changed the slot");
+    }
+
+    /// The writable control: the record lands at the slot, tagged as a render
+    /// target view with the resource and description it was given, and nothing
+    /// outside the record's own bytes is written.
+    #[cfg(windows)]
+    #[test]
+    fn a_render_target_record_on_a_writable_slot_records_its_tag() {
+        let page = Destination::page();
+        page.fill(0xc3);
+        let slot = 3 * 128;
+        let handle = page.address() + slot as u64;
+        let resource = 0x7f00_0000_1000usize as This;
+        let desc = [28u32, 4, 3, 1, 0xdead, 0xbeef];
+        create_rtv(std::ptr::null(), resource, &desc, handle);
+        let record = rtv_record(handle).expect("the slot holds the record");
+        assert_eq!(record.described, 1);
+        assert_eq!(record.resource, resource);
+        assert_eq!(record.desc, desc);
+        assert!(dsv_record(handle).is_none(), "a render target view reported as a depth view");
+        let bytes = page.bytes();
+        assert_eq!(&bytes[slot..slot + 4], &b"vRTV"[..]);
+        assert!(bytes[..slot].iter().all(|&b| b == 0xc3), "a byte before the slot was written");
+        assert!(
+            bytes[slot + size_of::<RtvRecord>()..].iter().all(|&b| b == 0xc3),
+            "a byte past the record was written"
+        );
+    }
+
+    /// T033 RED: `create_dsv` on a read-only slot. Today it dies at the same
+    /// raw store; a fix that writes the record safely but then raw-writes the
+    /// depth tag still faults here, which is why the destination must come back
+    /// byte for byte and neither tag may report.
+    #[cfg(windows)]
+    #[test]
+    fn a_depth_record_on_a_read_only_slot_returns_without_half_writing() {
+        let page = Destination::page();
+        page.fill(0xc3);
+        let slot = 5 * 128;
+        let handle = page.address() + slot as u64;
+        let desc = [44u32, 3, 0, 0, 0, 0];
+        page.read_only();
+        let before = page.bytes().to_vec();
+        // RED today: the first raw store (the record's) faults, unhandled.
+        create_dsv(std::ptr::null(), 0x7f00_0000_2000usize as This, &desc, handle);
+        let depth = dsv_record(handle);
+        let colour = rtv_record(handle);
+        page.writable();
+        assert!(depth.is_none(), "the slot reports a depth record it did not get whole");
+        assert!(colour.is_none(), "the slot kept the render target tag of a refused depth record");
+        assert_eq!(page.bytes(), &before[..], "the refused record changed the slot");
+    }
+
+    /// The writable control: the depth record lands whole and its tag replaces
+    /// the render target one `create_rtv` wrote, with no byte of the slot past
+    /// the record touched.
+    #[cfg(windows)]
+    #[test]
+    fn a_depth_record_on_a_writable_slot_records_its_tag() {
+        let page = Destination::page();
+        page.fill(0xc3);
+        let slot = 5 * 128;
+        let handle = page.address() + slot as u64;
+        let resource = 0x7f00_0000_2000usize as This;
+        let desc = [44u32, 3, 0, 0, 0, 0];
+        create_dsv(std::ptr::null(), resource, &desc, handle);
+        let record = dsv_record(handle).expect("the slot holds the depth record");
+        assert_eq!(record.described, 1);
+        assert_eq!(record.resource, resource);
+        assert_eq!(record.desc, desc);
+        assert!(rtv_record(handle).is_none(), "a depth view left its render target tag");
+        let bytes = page.bytes();
+        assert_eq!(&bytes[slot..slot + 4], &b"vDSV"[..]);
+        assert!(bytes[..slot].iter().all(|&b| b == 0xc3), "a byte before the slot was written");
+        assert!(
+            bytes[slot + size_of::<RtvRecord>()..].iter().all(|&b| b == 0xc3),
+            "a byte past the record was written"
+        );
+    }
 }

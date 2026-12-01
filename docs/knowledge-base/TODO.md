@@ -12,6 +12,7 @@ still-relevant ticket; its former position carries no priority.
 
 Open tickets currently selected for implementation, one ID per entry:
 
+- T033
 - T017
 - T007
 - T010
@@ -35,39 +36,40 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 87 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 95 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 104 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 113 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 123 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 134 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 144 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 165 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 174 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 185 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 194 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 203 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 212 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 221 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 230 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 239 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 248 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 257 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 268 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 280 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 292 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 303 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 317 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 336 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 346 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 357 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 367 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 377 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 388 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 399 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 409 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 419 |
-| T032 | Implement DSP convolution | 6 | 5 | 430 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 89 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 97 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 106 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 115 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 125 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 136 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 146 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 167 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 176 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 187 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 196 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 205 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 214 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 223 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 232 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 241 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 250 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 259 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 281 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 293 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 305 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 317 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 328 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 342 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 361 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 371 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 382 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 392 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 402 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 413 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 424 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 434 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 444 |
+| T032 | Implement DSP convolution | 6 | 5 | 455 |
 
 ## Ticket rules
 
@@ -254,10 +256,33 @@ Done when: a report says whether the overlap is observed. Zero catches leaves
 fetchguard unported; nonzero catches earn a new implementation ticket with a
 fence/wait-cost design.
 
+## [ ] T033 — Make descriptor API record stores safe on guarded heaps
+
+Blocks: T017.
+
+Session outcome: `record` (the vVIE store run90b died in at
+`victory.exe+0x7cf825`), `create_rtv` and `create_dsv` write their descriptor
+records through `titlewrite::put` on Windows instead of a raw host store;
+mirror a record only when it was written whole; report a failed write through
+`watch::lost`; and give DSV no second raw store after a failed first write.
+
+Scope: the three entry points and their caller-side mirror/report. The
+registered safe copy, its `VICTORY_SAFE_COPY=0` `WriteProcessMemory` fallback
+and their read-only and overlap tests already exist in `titlewrite`. The
+guards, the journal and the host heaps do not change. `copy_simple` already
+takes this shape (run82) and is the pattern for the rest.
+
+Done when: focused read-only failure and writable success controls pass for
+`record`, `create_rtv` and `create_dsv`; a failed write mirrors nothing and
+publishes no slot; the same controls pass with `VICTORY_SAFE_COPY=0`; the full
+serial gate reports only the known pre-existing census guarded-page failure;
+independent reviews pass. T017 then takes its corrective run on the new binary.
+
 ## [ ] T017 — A/B the first structural CPU candidate
 
-Depends on: T004 or T006, plus the user's runtime green light. Not queued
-before a reviewed candidate exists.
+Depends on: T004 or T006 and T033 (descriptor records safe on guarded heaps),
+plus the user's runtime green light. Not queued before a reviewed candidate
+exists.
 
 Session outcome: run matched control/candidate conditions with upcheck and
 preserve full logs, workload controls, median/p90, and mechanism counters.
