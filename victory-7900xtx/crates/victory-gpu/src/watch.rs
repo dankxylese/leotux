@@ -275,6 +275,13 @@ impl Journal {
                 // block — [`CountingEntries`].)
                 #[cfg(test)]
                 examined();
+                // (Tests only: a candidate page a test says this collector
+                // missed, the fault the verifier is there to catch —
+                // [`armed_verify`].)
+                #[cfg(test)]
+                if DROPPED_IN_TEST.with(|dropped| dropped.get()) == Some(page) {
+                    continue;
+                }
                 out.push((page, write));
             }
         }
@@ -2825,6 +2832,12 @@ pub(crate) fn summarised() -> bool {
 /// cannot be seen otherwise (R1). It must be 0 before the summary is
 /// defaulted on.
 pub(crate) fn verifying() -> bool {
+    // (Tests only: the verifier as a test asks for it, without the environment
+    // or its cached read — [`armed_verify`].)
+    #[cfg(test)]
+    if let Some(on) = VERIFYING_IN_TEST.with(|on| on.get()) {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_EPOCH_VERIFY"))
 }
@@ -2833,6 +2846,12 @@ pub(crate) fn verifying() -> bool {
 /// unless given): of a frame's 6,553 refresh entries some 25 are walked
 /// twice.
 fn verify_rate() -> usize {
+    // (Tests only: one span in one, or whatever a test asked for —
+    // [`armed_verify`].)
+    #[cfg(test)]
+    if let Some(rate) = VERIFY_RATE_IN_TEST.with(|rate| rate.get()) {
+        return rate;
+    }
     static RATE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *RATE.get_or_init(|| {
         std::env::var("VICTORY_EPOCH_VERIFY_RATE")
@@ -2841,6 +2860,44 @@ fn verify_rate() -> usize {
             .filter(|&n| n > 0)
             .unwrap_or(256)
     })
+}
+
+// Test only: what [`verifying`] and [`verify_rate`] answer on this thread, and
+// the page a test says [`Journal::written_since`]'s collector missed, when a
+// test armed them ([`armed_verify`]).
+#[cfg(test)]
+thread_local! {
+    static VERIFYING_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static VERIFY_RATE_IN_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static DROPPED_IN_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test only: the verifier on for this thread, one span in `rate` sampled, and
+/// `dropped` — a page [`Journal::written_since`] is to leave out of its answer,
+/// the fault a verifier is there to catch — all cleared when the guard is
+/// dropped, so a test that fails before its own clean-up leaves nothing armed
+/// for the next test the harness runs on the thread.
+#[cfg(test)]
+pub(crate) struct ArmedVerify(());
+
+#[cfg(test)]
+impl Drop for ArmedVerify {
+    fn drop(&mut self) {
+        VERIFYING_IN_TEST.with(|on| on.set(None));
+        VERIFY_RATE_IN_TEST.with(|rate| rate.set(None));
+        DROPPED_IN_TEST.with(|page| page.set(None));
+    }
+}
+
+/// Test only: [`ArmedVerify`] armed — [`verifying`] on, [`verify_rate`] `rate`
+/// (1: every span), and `dropped` a candidate page the collector is to miss
+/// (`None`: a collector whole).
+#[cfg(test)]
+pub(crate) fn armed_verify(rate: usize, dropped: Option<usize>) -> ArmedVerify {
+    VERIFYING_IN_TEST.with(|on| on.set(Some(true)));
+    VERIFY_RATE_IN_TEST.with(|r| r.set(Some(rate.max(1))));
+    DROPPED_IN_TEST.with(|page| page.set(dropped));
+    ArmedVerify(())
 }
 
 /// Since the last line: spans the summary answered clean, their bytes,
@@ -13017,5 +13074,56 @@ mod epoch_tests {
         epoch_compare(AT, AT + PAGE, 7, false, true, 3);
         assert_eq!(EPOCH[7].load(Relaxed) - before[2], 1);
         assert_eq!(EPOCH[6].load(Relaxed) - before[1], 1);
+    }
+
+    /// The generation verifier (T022): with `VICTORY_EPOCH_VERIFY=1` and every
+    /// span sampled, a collector that drops a page the journal has written since
+    /// the copy took it is caught — the answer is the journal's whole list, and
+    /// the disagreement is counted — where a collector without a verifier hands
+    /// the walk the shortened answer and the page stays stale on the card.
+    ///
+    /// The old note at the take is dropped by the collector itself and must not
+    /// be counted: a verifier that answered with the journal's list whenever it
+    /// was armed would fail the control below, and the fault's raw answer would
+    /// then prove nothing.
+    #[test]
+    fn a_page_the_collector_drops_is_caught_and_the_journals_list_answered() {
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(
+            !std::env::var_os("VICTORY_GENERATION_WALK").is_some_and(|v| v == "0"),
+            "the collector is off with VICTORY_GENERATION_WALK=0: there is no answer to verify"
+        );
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let base = unused_span(8);
+        // (An old note at the copy's take, and a new one written after it.)
+        let replay = Replay::new(&[(base + 1, 10), (base + 3, 20)]);
+        let taken = Taken::new(base, vec![10; 8], 0);
+        let before = EPOCH[6].load(Relaxed);
+
+        // The control: the verifier armed, the collector whole — its own answer
+        // (the old note filtered, the new one kept) and nothing to count.
+        let (control, after_control) = {
+            let _armed = armed_verify(1, None);
+            let list = replay.collect(base, base + 8, Some(&taken));
+            (list, EPOCH[6].load(Relaxed))
+        };
+        assert_eq!(control, vec![(base + 3, 20)], "the collector's own answer");
+        assert_eq!(after_control - before, 0, "no disagreement to count");
+
+        // The fault: the collector leaves the page the journal has written since
+        // the take out of its answer.
+        let (dropped, after_dropped) = {
+            let _armed = armed_verify(1, Some(base + 3));
+            let list = replay.collect(base, base + 8, Some(&taken));
+            (list, EPOCH[6].load(Relaxed))
+        };
+        // (Both guards are dropped with their blocks: the assertions below are
+        // made with nothing armed on the thread.)
+        assert_eq!(after_dropped - after_control, 1, "the dropped page counted as a disagreement");
+        assert_eq!(
+            dropped,
+            vec![(base + 1, 10), (base + 3, 20)],
+            "and the journal's whole list answered in its place"
+        );
     }
 }
