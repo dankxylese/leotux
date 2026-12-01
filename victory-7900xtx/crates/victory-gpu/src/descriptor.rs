@@ -1048,8 +1048,8 @@ fn store_target(handle: u64, record: RtvRecord, what: &'static str) {
     let _ = what;
     #[cfg(windows)]
     {
-        // SAFETY: the handle is a descriptor slot, at least 112 bytes; both
-        // ranges are the title's, and the source is ours.
+        // SAFETY: the handle is a descriptor slot, at least 128 bytes; both
+        // ranges are readable, the destination the title's and the source ours.
         let copied = unsafe { crate::titlewrite::put(handle as *mut u8, std::ptr::from_ref(&record).cast::<u8>(), size_of::<RtvRecord>()) };
         if copied {
             return;
@@ -1545,7 +1545,7 @@ fn record(handle: u64, view: View) {
     #[cfg(windows)]
     {
         // SAFETY: the handle is a descriptor slot, at least 12 bytes; both
-        // ranges are the title's, and the source is ours.
+        // ranges are readable, the destination the title's and the source ours.
         let copied = unsafe {
             crate::titlewrite::put((handle as *mut [u32; 3]).cast::<u8>(), words.as_ptr().cast::<u8>(), size_of::<[u32; 3]>())
         };
@@ -2953,8 +2953,8 @@ mod tests {
         assert_eq!(page.bytes(), &before[..], "the refused record changed the slot");
     }
 
-    /// The writable control: the depth record lands whole and its tag replaces
-    /// the render target one `create_rtv` wrote, with no byte of the slot past
+    /// The writable control: the depth record lands whole with its depth tag
+    /// from the start (no render target store), with no byte of the slot past
     /// the record touched.
     #[cfg(windows)]
     #[test]
