@@ -285,6 +285,14 @@ impl Journal {
                 out.push((page, write));
             }
         }
+        // (T022: the sampled verification of what was left out. Every page the
+        // journal has written after the copy took it must be in the answer; one
+        // that is not is a page the walk will not copy, and the journal's whole
+        // list is answered in its place. Checked under this same journal guard:
+        // no second acquisition.)
+        if verifying() && epoch_sample(first * PAGE, last * PAGE) && !collected_verified(self, first, last, taken, &out) {
+            return raw(self);
+        }
         out
     }
 }
@@ -2824,7 +2832,8 @@ pub(crate) fn summarised() -> bool {
 
 /// Whether one span in [`verify_rate`] is answered both from the summary and
 /// by the full walk, and the two compared (`VICTORY_EPOCH_VERIFY=1`; off by
-/// default).
+/// default). T006's collector is checked the same way and one span in the same
+/// rate: its list against the journal's own notes ([`collected_verified`]).
 ///
 /// A disagreement where the summary said "clean" and the walk did not is a
 /// write that changed title memory with nothing telling the journal: a copy
@@ -2844,7 +2853,8 @@ pub(crate) fn verifying() -> bool {
 
 /// One span in this many is verified (`VICTORY_EPOCH_VERIFY_RATE`, 256
 /// unless given): of a frame's 6,553 refresh entries some 25 are walked
-/// twice.
+/// twice. One verifies every span, and every collected refresh — the T017
+/// runtime check's rate.
 fn verify_rate() -> usize {
     // (Tests only: one span in one, or whatever a test asked for —
     // [`armed_verify`].)
@@ -2900,10 +2910,12 @@ pub(crate) fn armed_verify(rate: usize, dropped: Option<usize>) -> ArmedVerify {
     ArmedVerify(())
 }
 
-/// Since the last line: spans the summary answered clean, their bytes,
-/// verifications made, the bytes they walked, disagreements this line and
-/// since the start (the summary said clean, the walk did not), and the
-/// misses (the walk said clean, the summary did not: no harm, no win).
+/// Since the last line: spans an answer said nothing was written of, their
+/// bytes, verifications made, the bytes they covered, disagreements this line
+/// and since the start (an answer said nothing was written and the journal had a
+/// write: the summary against the walk, or the collector short of the journal's
+/// own notes), and the misses (an answer said more was written than the journal
+/// had: no harm, no win).
 static EPOCH: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// [`untouched_since`]'s answer for `[start, end)` at asking `since`: whether
@@ -2976,13 +2988,52 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
                 since,
                 page = format_args!("{:#x}", page * PAGE),
                 written_at = at,
-                "a refresh's region summary said nothing was written since the copy took it, and walking its pages found a write: a write of the title's with nothing in the journal (VICTORY_EPOCH_VERIFY=1)"
+                "a refresh's whole-span answer said nothing was written since the copy took it, and walking its pages found a write: a write of the title's with nothing in the journal (VICTORY_EPOCH_VERIFY=1)"
             );
         }
     } else if walk && !clean {
         EPOCH[5].fetch_add(1, Relaxed);
         EPOCH[7].fetch_add(1, Relaxed);
     }
+}
+
+/// [`Journal::written_since`]'s answer `collected` for `[first, last)` was
+/// checked against the journal's own notes: every page it has written after the
+/// copy took it is in the answer. Counted for the epoch line; `false` if one is
+/// missing — the list the walk would have taken is short, and the journal's whole
+/// list is to be answered in its place — and said loudly.
+///
+/// Read under the guard [`Journal::written_since`] holds, of the same journal it
+/// collected from: no second asking (`docs/knowledge-base/t021-dirty-index-decision.md`
+/// 7.2). A page the answer collected that the copy had already taken is the other
+/// way round — the miss counters — and costs nothing.
+fn collected_verified(j: &Journal, first: usize, last: usize, taken: &Taken, collected: &[(usize, u64)]) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    EPOCH[2].fetch_add(1, Relaxed);
+    EPOCH[3].fetch_add(((last - first) * PAGE) as u64, Relaxed);
+    // (The answer is in page order: a page is looked up, not walked for.)
+    let missing = j.written.range(first..last).find(|&(&page, &write)| {
+        write > taken.cutoff(page) && collected.binary_search_by_key(&page, |&(at, _)| at).is_err()
+    });
+    if let Some((&page, &write)) = missing {
+        EPOCH[4].fetch_add(1, Relaxed);
+        let all = EPOCH[6].fetch_add(1, Relaxed) + 1;
+        // Loudly: every one of the first 64, then one in a power of two.
+        if all <= 64 || all.is_power_of_two() {
+            tracing::error!(
+                page = format_args!("{:#x}", page * PAGE),
+                written_at = write,
+                span = format_args!("{first:#x}..{last:#x}"),
+                "a refresh's journal collection left out a page written after the copy took it, and the walk would have taken the short list: the journal's whole list is answered (VICTORY_EPOCH_VERIFY=1)"
+            );
+        }
+        return false;
+    }
+    if collected.iter().any(|&(page, write)| write <= taken.cutoff(page)) {
+        EPOCH[5].fetch_add(1, Relaxed);
+        EPOCH[7].fetch_add(1, Relaxed);
+    }
+    true
 }
 
 /// [`EPOCH`], taken, for the log, per frame: what the summaries answered,
@@ -2994,9 +3045,9 @@ pub(crate) fn epoch_line(frames: f64) -> String {
     let of = |i: usize| EPOCH[i].swap(0, Relaxed) as f64 / frames;
     let since = [6, 7].map(|i| EPOCH[i].load(Relaxed));
     format!(
-        "{:.0} spans answered clean by the summaries ({:.1} MB), {:.1} verify walks over {:.1} MB; \
-         disagreements {:.1} a frame, {} since the start (the summary said clean, the walk did not); \
-         misses {:.1} a frame, {} since the start (the walk said clean, the summary did not)",
+        "{:.0} spans answered clean ({:.1} MB), {:.1} verified over {:.1} MB; \
+         disagreements {:.1} a frame, {} since the start (an answer said nothing was written and the journal had a write); \
+         misses {:.1} a frame, {} since the start (an answer said more was written than the journal had)",
         of(0),
         of(1) / 1e6,
         of(2),
