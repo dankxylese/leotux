@@ -2911,12 +2911,14 @@ pub(crate) fn armed_verify(rate: usize, dropped: Option<usize>) -> ArmedVerify {
 }
 
 /// Since the last line: spans an answer said nothing was written of, their
-/// bytes, verifications made, the bytes they covered, disagreements this line
-/// and since the start (an answer said nothing was written and the journal had a
-/// write: the summary against the walk, or the collector short of the journal's
-/// own notes), and the misses (an answer said more was written than the journal
-/// had: no harm, no win).
-static EPOCH: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// bytes, verifications of whole spans and the bytes they walked, disagreements
+/// this line and since the start (an answer omitted a write the journal had: the
+/// summary against the walk, or the collector short of the journal's own notes),
+/// the misses (an answer said more was written than the journal had: no harm, no
+/// win), and — apart from the whole-span counts, so one span checked twice is
+/// not counted twice — the refreshes whose collection was verified and the bytes
+/// they covered.
+static EPOCH: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// [`untouched_since`]'s answer for `[start, end)` at asking `since`: whether
 /// nothing of it was written since the copy took it.
@@ -2999,18 +3001,18 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
 
 /// [`Journal::written_since`]'s answer `collected` for `[first, last)` was
 /// checked against the journal's own notes: every page it has written after the
-/// copy took it is in the answer. Counted for the epoch line; `false` if one is
-/// missing — the list the walk would have taken is short, and the journal's whole
-/// list is to be answered in its place — and said loudly.
+/// copy took it is in the answer. Counted for the epoch line — the collection's
+/// own slots, with the whole-span verifier's left alone — and `false` if one is
+/// missing: the list the walk would have taken is short, and the journal's whole
+/// list is to be answered in its place. Said loudly.
 ///
 /// Read under the guard [`Journal::written_since`] holds, of the same journal it
 /// collected from: no second asking (`docs/knowledge-base/t021-dirty-index-decision.md`
-/// 7.2). A page the answer collected that the copy had already taken is the other
-/// way round — the miss counters — and costs nothing.
+/// 7.2).
 fn collected_verified(j: &Journal, first: usize, last: usize, taken: &Taken, collected: &[(usize, u64)]) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    EPOCH[2].fetch_add(1, Relaxed);
-    EPOCH[3].fetch_add(((last - first) * PAGE) as u64, Relaxed);
+    EPOCH[8].fetch_add(1, Relaxed);
+    EPOCH[9].fetch_add(((last - first) * PAGE) as u64, Relaxed);
     // (The answer is in page order: a page is looked up, not walked for.)
     let missing = j.written.range(first..last).find(|&(&page, &write)| {
         write > taken.cutoff(page) && collected.binary_search_by_key(&page, |&(at, _)| at).is_err()
@@ -3023,12 +3025,18 @@ fn collected_verified(j: &Journal, first: usize, last: usize, taken: &Taken, col
             tracing::error!(
                 page = format_args!("{:#x}", page * PAGE),
                 written_at = write,
-                span = format_args!("{first:#x}..{last:#x}"),
+                span = format_args!("{:#x}..{:#x}", first * PAGE, last * PAGE),
                 "a refresh's journal collection left out a page written after the copy took it, and the walk would have taken the short list: the journal's whole list is answered (VICTORY_EPOCH_VERIFY=1)"
             );
         }
         return false;
     }
+    // (A page the answer collected and the copy had already taken: over-
+    // collection, which costs a copy and nothing else — the miss counters. Not a
+    // state a run makes today: one note raises `written` and `block_last`
+    // together, so a page the collector keeps has `written[page]` and
+    // `block_last[page]` equal and both above the cutoff. Kept as the guard for
+    // the day a filter weighs one without the other.)
     if collected.iter().any(|&(page, write)| write <= taken.cutoff(page)) {
         EPOCH[5].fetch_add(1, Relaxed);
         EPOCH[7].fetch_add(1, Relaxed);
@@ -3045,13 +3053,16 @@ pub(crate) fn epoch_line(frames: f64) -> String {
     let of = |i: usize| EPOCH[i].swap(0, Relaxed) as f64 / frames;
     let since = [6, 7].map(|i| EPOCH[i].load(Relaxed));
     format!(
-        "{:.0} spans answered clean ({:.1} MB), {:.1} verified over {:.1} MB; \
-         disagreements {:.1} a frame, {} since the start (an answer said nothing was written and the journal had a write); \
-         misses {:.1} a frame, {} since the start (an answer said more was written than the journal had)",
+        "{:.0} spans answered clean ({:.1} MB), {:.1} whole-span verifications over {:.1} MB, {:.1} \
+         collection verifications over {:.1} MB; disagreements {:.1} a frame, {} since the start (an \
+         answer omitted a write the journal had); misses {:.1} a frame, {} since the start (an answer \
+         said more was written than the journal had)",
         of(0),
         of(1) / 1e6,
         of(2),
         of(3) / 1e6,
+        of(8),
+        of(9) / 1e6,
         of(4),
         since[0],
         of(5),
@@ -12950,6 +12961,11 @@ mod many_askers_tests {
     }
 }
 
+/// The epoch verifier's tests — and the collector verifier's, whose checks are
+/// counted in the same [`EPOCH`]. Those counters are one set for the process, so
+/// these run one thread at a time (`--test-threads=1`, as the gate runs them):
+/// another test's verification, of another test's spans, would be counted
+/// between a read here and its assertion.
 #[cfg(test)]
 mod epoch_tests {
     use super::*;
@@ -13140,29 +13156,31 @@ mod epoch_tests {
     #[test]
     fn a_page_the_collector_drops_is_caught_and_the_journals_list_answered() {
         use std::sync::atomic::Ordering::Relaxed;
-        assert!(
-            !std::env::var_os("VICTORY_GENERATION_WALK").is_some_and(|v| v == "0"),
-            "the collector is off with VICTORY_GENERATION_WALK=0: there is no answer to verify"
-        );
         let _summaries = armed_asks_in(Vec::new(), true, true);
+        // (The arm above turns the collector's switch on for this thread: with it
+        // off there is no collected answer to verify.)
+        assert!(generation_walk(), "the collector is off: there is no answer to verify");
         let base = unused_span(8);
-        // (An old note at the copy's take, and a new one written after it.)
-        let replay = Replay::new(&[(base + 1, 10), (base + 3, 20)]);
+        // (An old note at the copy's take, the page a broken collector drops, and
+        // one it keeps: an answer that is short, not empty, so a verifier that
+        // only compared lengths — or stopped at the first entry — is caught.)
+        let replay = Replay::new(&[(base + 1, 10), (base + 3, 20), (base + 5, 30)]);
         let taken = Taken::new(base, vec![10; 8], 0);
         let before = EPOCH[6].load(Relaxed);
 
         // The control: the verifier armed, the collector whole — its own answer
-        // (the old note filtered, the new one kept) and nothing to count.
+        // (the old note filtered, the two written after the take kept) and
+        // nothing to count.
         let (control, after_control) = {
             let _armed = armed_verify(1, None);
             let list = replay.collect(base, base + 8, Some(&taken));
             (list, EPOCH[6].load(Relaxed))
         };
-        assert_eq!(control, vec![(base + 3, 20)], "the collector's own answer");
+        assert_eq!(control, vec![(base + 3, 20), (base + 5, 30)], "the collector's own answer");
         assert_eq!(after_control - before, 0, "no disagreement to count");
 
-        // The fault: the collector leaves the page the journal has written since
-        // the take out of its answer.
+        // The fault: the collector leaves out one of the two pages the journal
+        // has written since the take, and keeps the other.
         let (dropped, after_dropped) = {
             let _armed = armed_verify(1, Some(base + 3));
             let list = replay.collect(base, base + 8, Some(&taken));
@@ -13173,7 +13191,7 @@ mod epoch_tests {
         assert_eq!(after_dropped - after_control, 1, "the dropped page counted as a disagreement");
         assert_eq!(
             dropped,
-            vec![(base + 1, 10), (base + 3, 20)],
+            vec![(base + 1, 10), (base + 3, 20), (base + 5, 30)],
             "and the journal's whole list answered in its place"
         );
     }
