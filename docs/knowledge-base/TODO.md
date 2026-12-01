@@ -12,6 +12,7 @@ still-relevant ticket; its former position carries no priority.
 
 Open tickets currently selected for implementation, one ID per entry:
 
+- T022
 - T007
 - T010
 - T020
@@ -34,28 +35,29 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 75 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 83 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 92 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 101 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 111 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 122 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 132 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 153 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 162 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 173 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 182 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 191 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 200 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 209 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 218 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 227 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 236 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 245 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 256 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 268 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 280 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 291 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 77 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 85 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 94 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 103 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 113 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 124 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 134 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 155 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 164 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 175 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 184 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 193 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 202 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 211 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 220 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 229 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 238 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 247 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 258 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 270 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 282 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 293 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 307 |
 
 ## Ticket rules
 
@@ -301,3 +303,17 @@ engagement requires the user's separate green light immediately before launch.
 Evidence: run89 and `t021-dirty-index-decision.md` select per-page generation
 stamps and give T006 a bounded GO. The final review's cutoff-ownership,
 lock-order, fallback, equality-test and benchmark corrections are folded in.
+
+## [ ] T022 — Verify generation collector skips at runtime
+
+Depends on: T006.
+
+Session outcome: add a sampled runtime verifier for the per-block generation
+collector. With `VICTORY_EPOCH_VERIFY=1` and rate 1, every skipped dirty page
+must be checked against the journal's raw list and any disagreement must return
+the raw list fail closed with a visible counter.
+
+Done when: deterministic tests prove a dropped dirty page is caught and falls
+back, ordinary collector behavior is unchanged with verification off, and an
+independent review passes. Runtime engagement and the A/B verdict belong to
+T017.
