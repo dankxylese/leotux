@@ -65,3 +65,13 @@ directory is not a commit candidate.
 Next: parse run90b, complete the two clean T017 timing arms, then activate the
 ranked tickets in dependency order with separate runtime green lights where
 required.
+
+## Post-save correction: run90b
+
+The systemd-run start acknowledgement was not the run's exit result. Journal
+evidence for invocation 9155cd67aedc45c6a5914f44e0a17b32 records a
+`victory.exe+0x7cf825` write access violation and status 5 after 51m33s, not
+status 0. The trace has 602 FPS samples but none with at least 500 draws, so
+run90b is rejected for T017. Its verifier's zero disagreements covered a
+front-end/loading scene, not the required world workload. See
+`2026-12-01-t033-descriptor-record-safe-copy.md`.
