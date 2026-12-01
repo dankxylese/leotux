@@ -1027,6 +1027,40 @@ impl RtvRecord {
     }
 }
 
+/// The record of a render target or depth view of `resource`, tagged `tag`.
+fn target_record(tag: u32, resource: This, desc: *const [u32; 6]) -> RtvRecord {
+    // SAFETY: the title passes a description or null.
+    let described = unsafe { desc.as_ref() };
+    RtvRecord {
+        tag,
+        described: u32::from(described.is_some()),
+        resource,
+        desc: described.copied().unwrap_or_default(),
+    }
+}
+
+/// Writes the one record `record` at `handle`, safely on a heap the guards
+/// hold: a raw host store there takes the title-store fault (the handler
+/// declines an instruction of ours), so the bytes go through
+/// `titlewrite::put` on Windows and a failure is reported, not faulted.
+fn store_target(handle: u64, record: RtvRecord, what: &'static str) {
+    #[cfg(not(windows))]
+    let _ = what;
+    #[cfg(windows)]
+    {
+        // SAFETY: the handle is a descriptor slot, at least 112 bytes; both
+        // ranges are the title's, and the source is ours.
+        let copied = unsafe { crate::titlewrite::put(handle as *mut u8, std::ptr::from_ref(&record).cast::<u8>(), size_of::<RtvRecord>()) };
+        if copied {
+            return;
+        }
+        crate::watch::lost(what, handle as usize, size_of::<RtvRecord>());
+    }
+    #[cfg(not(windows))]
+    // SAFETY: as above.
+    unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
+}
+
 /// Device method: records the view at `handle` (descriptor memory).
 pub(crate) extern "system" fn create_rtv(
     _: This,
@@ -1037,30 +1071,22 @@ pub(crate) extern "system" fn create_rtv(
     if handle == 0 {
         return;
     }
-    // SAFETY: the title passes a description or null.
-    let described = unsafe { desc.as_ref() };
-    let record = RtvRecord {
-        tag: RTV_TAG,
-        described: u32::from(described.is_some()),
-        resource,
-        desc: described.copied().unwrap_or_default(),
-    };
-    // SAFETY: the handle is a descriptor slot, at least 112 bytes.
-    unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
+    store_target(handle, target_record(RTV_TAG, resource, desc), "descriptor render target record");
 }
 
-/// Device method: a depth view, recorded as render target views are.
+/// Device method: a depth view, recorded as render target views are - as one
+/// record tagged `DSV_TAG`, never a render target record and then a second
+/// store of the tag over it.
 pub(crate) extern "system" fn create_dsv(
-    this: This,
+    _: This,
     resource: This,
     desc: *const [u32; 6],
     handle: u64,
 ) {
-    create_rtv(this, resource, desc, handle);
-    if handle != 0 {
-        // SAFETY: just written by `create_rtv`.
-        unsafe { (handle as *mut u32).write_unaligned(DSV_TAG) };
+    if handle == 0 {
+        return;
     }
+    store_target(handle, target_record(DSV_TAG, resource, desc), "descriptor depth record");
 }
 const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
@@ -1509,10 +1535,29 @@ fn record(handle: u64, view: View) {
         return;
     }
     let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    let words = [VIEW_TAG, i, generation];
+    // A raw host store into a slot the guards hold read-only takes the
+    // title-store fault, and the handler declines an instruction of ours
+    // (run90b, victory.exe+0x7cf825): the record goes through
+    // `titlewrite::put`, which answers whether it was written whole. Only a
+    // whole record is mirrored; a refused one is reported, not left half
+    // published.
     #[cfg(windows)]
-    mirror(handle);
+    {
+        // SAFETY: the handle is a descriptor slot, at least 12 bytes; both
+        // ranges are the title's, and the source is ours.
+        let copied = unsafe {
+            crate::titlewrite::put((handle as *mut [u32; 3]).cast::<u8>(), words.as_ptr().cast::<u8>(), size_of::<[u32; 3]>())
+        };
+        if copied {
+            mirror(handle);
+        } else {
+            crate::watch::lost("descriptor record", handle as usize, size_of::<[u32; 3]>());
+        }
+    }
+    #[cfg(not(windows))]
+    // SAFETY: as above.
+    unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
 }
 
 /// The title released `resource`: the views naming it go stale.
