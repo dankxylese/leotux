@@ -2853,8 +2853,9 @@ pub(crate) fn verifying() -> bool {
 
 /// One span in this many is verified (`VICTORY_EPOCH_VERIFY_RATE`, 256
 /// unless given): of a frame's 6,553 refresh entries some 25 are walked
-/// twice. One verifies every span, and every collected refresh — the T017
-/// runtime check's rate.
+/// twice. One verifies every span and every collected refresh — a correctness
+/// pass only. Its per-range milliseconds include the raw verification walk and
+/// are not the collector's cost; T017's timed arms leave verification unset.
 fn verify_rate() -> usize {
     // (Tests only: one span in one, or whatever a test asked for —
     // [`armed_verify`].)

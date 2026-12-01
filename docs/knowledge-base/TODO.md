@@ -12,7 +12,7 @@ still-relevant ticket; its former position carries no priority.
 
 Open tickets currently selected for implementation, one ID per entry:
 
-- T022
+- T017
 - T007
 - T010
 - T020
@@ -304,7 +304,7 @@ Evidence: run89 and `t021-dirty-index-decision.md` select per-page generation
 stamps and give T006 a bounded GO. The final review's cutoff-ownership,
 lock-order, fallback, equality-test and benchmark corrections are folded in.
 
-## [ ] T022 — Verify generation collector skips at runtime
+## [x] T022 — Verify generation collector skips at runtime
 
 Depends on: T006.
 
@@ -317,3 +317,8 @@ Done when: deterministic tests prove a dropped dirty page is caught and falls
 back, ordinary collector behavior is unchanged with verification off, and an
 independent review passes. Runtime engagement and the A/B verdict belong to
 T017.
+
+Evidence: 2b966063. Focused fault/control tests pass; full gate 592 passed, 1
+known census failure, 42 ignored; two independent reviews passed. Rate 1 is a
+correctness-only pass whose per-range time includes verification. T017's timed
+candidate and control both run without `VICTORY_EPOCH_VERIFY`.
