@@ -62,6 +62,22 @@ the focused fixtures prove the untracked read-only path while the tracked
 half-open path is established by code inspection and the run82 precedent.
 
 Final review commit: 74e954d2. T033 closes as a correctness fix, not an FPS
-claim. Next: merge and rerun the gate, build a fresh T017 binary, then obtain a
-new explicit green light for the corrective world-scene run. The two timed
-arms must use that same binary and unchanged conditions.
+claim. The two timed arms must use the same binary and unchanged conditions.
+
+## Merged result
+
+Master fast-forwarded through c5694f53 with no merge conflict. Its first full
+serial rerun had the known census failure plus one timing-sensitive watch
+stress assertion (`142433` not after `142436`). That watch test passed alone,
+then passed 10/10 isolated repetitions with all three engagement assertions
+held; the next merged full serial rerun returned to 598 passed, 42 ignored and
+only census failed. Keep the watch failure visible if it recurs, but the two
+full-suite comparisons and isolated controls do not implicate T033.
+
+Fresh candidate:
+`run-dirs/leotux-t017/candidate-victory-c5694f53.exe`, SHA-256
+`7e00e02d4f94ed3c018df763045166542fb181629bcf712e2185d95ad57ea395`.
+The build log and new environment/conditions records are outside Git alongside
+it. Planned runs are run91-verify (correctness only), run92-candidate and
+run93-control. No run was launched after T033; each requires the user's new
+explicit green light.
