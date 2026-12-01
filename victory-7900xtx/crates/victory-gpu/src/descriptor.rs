@@ -2690,6 +2690,9 @@ mod tests {
         page: Destination,
         object: This,
         count: u32,
+        /// The heap's start, kept here: the object is released before the
+        /// assertions that follow, so nothing may read it through `object`.
+        start: u64,
     }
 
     #[cfg(windows)]
@@ -2711,8 +2714,13 @@ mod tests {
             };
             let mut object: This = std::ptr::null();
             assert_eq!(create(desc, placement, &mut object), S_OK);
-            let placed = PlacedViewHeap { page, object, count: Self::COUNT };
-            assert_eq!(placed.title().start, placed.page.address(), "the heap did not take the page");
+            let placed = PlacedViewHeap {
+                page,
+                object,
+                count: Self::COUNT,
+                start: placement.address,
+            };
+            assert_eq!(placed.title().start, placed.start, "the heap did not take the page");
             assert!(placed.title().host.get().is_none(), "a host heap was made: `pending` is not the mirror seam");
             // The handle must name this heap and no other registration: the
             // mirror takes the first range that holds it.
@@ -2720,18 +2728,22 @@ mod tests {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .filter(|&&(start, end, _)| (start..end).contains(&placed.page.address()))
+                .filter(|&&(start, end, _)| (start..end).contains(&placed.start))
                 .count();
             assert_eq!(covering, 1, "another registered heap covers this page");
+            assert!(placed.registered(), "the heap was not registered for mirroring");
             placed
         }
 
+        /// The heap object: only while the fixture holds it (`released` nulls
+        /// it, and the box behind it is freed).
         fn title(&self) -> &Heap {
+            assert!(!self.object.is_null(), "the heap object was released");
             heap(self.object)
         }
 
         fn start(&self) -> u64 {
-            self.title().start
+            self.start
         }
 
         fn handle(&self, index: u32) -> u64 {
@@ -2743,9 +2755,11 @@ mod tests {
             self.title().pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
         }
 
-        /// Whether the heap is still registered for mirroring.
+        /// Whether the heap is still registered for mirroring. Answered from
+        /// the start kept at construction, not through the object: this is
+        /// asked after the release.
         fn registered(&self) -> bool {
-            let start = self.start();
+            let start = self.start;
             let end = start + u64::from(self.count) * 32;
             SHADER_HEAPS
                 .read()
