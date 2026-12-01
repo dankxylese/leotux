@@ -35,29 +35,39 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 77 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 85 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 94 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 103 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 113 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 124 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 134 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 155 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 164 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 175 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 184 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 193 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 202 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 211 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 220 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 229 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 238 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 247 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 258 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 270 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 282 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 293 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 307 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 87 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 95 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 104 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 113 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 123 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 134 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 144 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 165 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 174 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 185 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 194 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 203 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 212 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 221 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 230 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 239 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 248 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 257 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 268 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 280 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 292 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 303 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 317 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 336 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 346 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 357 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 367 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 377 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 388 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 399 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 409 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 419 |
+| T032 | Implement DSP convolution | 6 | 5 | 430 |
 
 ## Ticket rules
 
@@ -322,3 +332,107 @@ Evidence: 2b966063. Focused fault/control tests pass; full gate 592 passed, 1
 known census failure, 42 ignored; two independent reviews passed. Rate 1 is a
 correctness-only pass whose per-range time includes verification. T017's timed
 candidate and control both run without `VICTORY_EPOCH_VERIFY`.
+
+## [ ] T023 — A/B the Series X card-copy threshold
+Depends on: T017 and a fresh runtime green light. Indexed only before both.
+
+Session outcome: compare the current 16 GiB tier's 4 MiB card-copy line with
+`VICTORY_CARD_BUFFERS_MIN_KB=64`, with no other change, at one save and stopping
+point. Read the submit copy-back term and paired GPU busy, not FPS alone.
+
+Done when: a matched report gives keep/revert and states whether GPU cost rose
+more than the submit term fell. The local 1080p win is not a Series X result.
+
+## [ ] T024 — Skip empty pending locks in send_copied
+Depends on: T017; runtime measurement needs a separate green light.
+
+Session outcome: use the existing `no_pending()` fast path before the
+`pending` lock in `send_copied`, with fast/slow engagement counters. This is a
+call-site change, not a new pending-state mechanism.
+
+Done when: tests prove the empty fast path and that every declared range still
+takes the slow path, with mutation coverage and a matched report of the 4.5 ms
+copies-in-card-memory term. T011's range index remains separate.
+
+## [ ] T025 — Move retired-object destruction off the landing thread
+Depends on: T017; runtime measurement needs a separate green light.
+
+Session outcome: implement a bounded, default-off `VICTORY_BURY_ASIDE` worker
+for retired objects, preserving retirement order and the existing BURY_LAG
+telemetry. Keep the negative high-priority/unbounded configurations closed.
+
+Done when: deterministic lifecycle tests pass, VRAM/queue bounds are explicit,
+and a scene-start A/B reports landing-thread stalls and frames over 60 ms.
+
+## [ ] T026 — Probe residual guard batching after coalescing
+Depends on: T017, the protection-coalescing verdict and T004's design. Indexed
+only before all three; this ticket is a probe, not a guard-model port.
+
+Session outcome: measure current guards/frame, guard-lock wait share and
+re-protections, then map Foxhound's `guard_ahead` onto the current journal.
+
+Done when: a report decides whether residual work justifies an implementation
+ticket or the path is already covered. No new guard switch in this ticket.
+
+## [ ] T027 — Census the GPU-only aliasing pool
+Depends on: T017.
+
+Session outcome: identify the render-target aliasing pool by its protection,
+kind and flags, then measure its MiB and share of guard sets, write-watch asks
+and up-copies without changing behavior.
+
+Done when: the report establishes whether CPU reads exist and whether the pool
+is material (at least 5% of guard traffic). Only then scope GPU-only handling;
+otherwise close the path.
+
+## [ ] T028 — Join adjacent card-step copies
+Depends on: T017; implementation follows a count showing the class is material.
+
+Session outcome: first count joinable card-step copies, then implement
+`VICTORY_CARD_STEPS_JOIN` for adjacent places with a default-off switch and
+unchanged 256-byte CBV-slot alignment.
+
+Done when: tests cover ordering, alignment and T021's counters, and a matched
+A/B reports copies/frame, commands/frame and submit time. No join when the
+measured class is absent.
+
+## [ ] T029 — Instrument cross-queue borrow waits
+Depends on: T017.
+
+Session outcome: add only the two counters: passes ended by an unmet memory-
+value wait, and of those, waits another queue's already-lined entry can write,
+including entries between them.
+
+Done when: a report gives frequency and distance. Below one/frame closes the
+path; 4-6 earns a separately reviewed JOIN_BORROW implementation ticket.
+
+## [ ] T030 — Census live and idle card-copy coverage
+Depends on: T017.
+
+Session outcome: implement read-only card-copy coverage, 10 s/60 s idle aging
+and texture-pool fill census behind a switch, without reclaiming anything.
+
+Done when: a full-run report distinguishes live from cold card memory and
+supports or rejects a separate idle-release ticket. No VRAM-budget or frame
+claim from the count alone.
+
+## [ ] T031 — Probe never-made placed texture views
+Depends on: T017; coordinate with, but do not duplicate, T015's placed-UAV
+provenance work.
+
+Session outcome: count bounded, read-only placed texture view slots with
+`made == 0`, excluding deliberately unmade buffer views and using the existing
+mirror path.
+
+Done when: the count decides whether Northstar's bounded heap audit is needed.
+Zero closes; non-zero requires a correctness fixture before any remake path.
+
+## [ ] T032 — Implement DSP convolution
+Depends on: T017 only to keep its binary and A/B environment unchanged.
+
+Session outcome: port the tested partitioned DSP convolver and title IR-layout
+validation, replacing the current silent return with deterministic processing.
+
+Done when: direct-convolution and title-layout tests pass on this tree, invalid
+layouts fail explicitly, and a phone-call/reverb smoke reports stream block
+counts and refusals. This is audio work, not a frame-time candidate.
