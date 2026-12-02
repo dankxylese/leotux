@@ -230,11 +230,14 @@ the added fields on the existing line — measured against these tests.
 
 | commit | what | behaviour |
 |---|---|---|
-| `d343a62b` | this design and the site table | none (docs) |
+| `d343a62b` | the design and the site table | none (docs) |
 | `b52330cd` | `Why`, `unpublish`, the 20 sites | none: same clear, reason discarded |
 | `7e3369ed` | test seams and the inert contract | none: `#[cfg(test)]`, or returns nothing |
 | `a98fad40` | T1–T8 (282 added lines, tests only) | none |
-| the commit after `a98fad40` | this section, state `tests-ready` | none (docs) |
+| `534a909e` | this section, state `tests-ready` | none (docs) |
+| `8881ad27` | the ordering import dropped where no counter is read | none (tests) |
+| `e55b6637` | T3 arms the `BESIDE` leg, not an ordinary landing | none (tests) |
+| `57b9b5d8` | T3's doc names the state it arms — **the commit to measure** | none (tests) |
 
 Files touched, and nothing else: `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
 `victory-7900xtx/crates/victory-gpu/src/shadow.rs`, this log. `git diff --check`
