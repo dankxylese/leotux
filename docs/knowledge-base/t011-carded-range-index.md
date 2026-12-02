@@ -108,21 +108,24 @@ and computes `end = start + len`.
 A zero-length copy inserts nothing. Otherwise it appends one `Entry` and pushes
 its index into every block from `start / NEAR` through `(end - 1) / NEAR`.
 
-`CardedNear::reaching(from, to)`:
+`CardedNear::reaching(from, to)` returns the selected copies and the number
+of bucket candidates it saw:
 
-1. `from >= to` → empty.
+1. `from >= to` → empty, scanned 0.
 2. Collect the entry indices of the occupied blocks in
    `from / NEAR ..= (to - 1) / NEAR` (the map is ordered, so empty blocks
    are skipped).
 3. Sort and dedupe the indices. A copy spanning several blocks is therefore
    offered once; the sort also puts the hits back into carding order, because
-   `entries` is append-only between prunes.
+   `entries` is append-only between prunes. **The size of this set is
+   `scanned`**, taken before the exact filter and before `Weak::upgrade`, so
+   it includes entries whose copy is already dead.
 4. Keep only the entries whose ranges really overlap the request
    (`entry.start < to && entry.end > from`). A block is coarse: two copies in
    the same block need not touch the request, so this exact test is what makes
    the index a prefilter and not just a bucket lookup.
 5. Upgrade each remaining entry, dropping failures (and counting them in
-   `dead`).
+   `dead`). The live ones are `visited`.
 
 The candidate set is bounded by the copies whose ranges touch the requested
 blocks, not by `CARDED.len()`. A small title copy touches one block no matter
@@ -146,11 +149,17 @@ fn sends(selected: Vec<Arc<Shadow>>, from: usize, to: usize)
 
 pub(crate) fn carded_near(dst: usize, len: usize)
     -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let selected = CARDED.lock()...near.reaching(dst, dst + len);  // CARDED released here
+    let (selected, scanned) = {
+        let mut carded = CARDED.lock()...;
+        let (selected, scanned) = carded.near.reaching(dst, dst + len);
+        if carded.near.wants_prune() { carded.near.prune_dead(); }
+        (selected, scanned)                       // CARDED released here
+    };
     let visited = selected.len() as u64;
     let sent = sends(selected, dst, dst + len);
     CARD_NEAR_STATS[0].fetch_add(visited, Ordering::Relaxed);
     CARD_NEAR_STATS[1].fetch_add(sent.len() as u64, Ordering::Relaxed);
+    CARD_NEAR_STATS[2].fetch_add(scanned as u64, Ordering::Relaxed);
     sent
 }
 ```
@@ -185,33 +194,57 @@ one place the counters differ, and it is what makes them readable.
 ### 2.4 Counters
 
 ```rust
-/// Since the last frame line: carded copies the range index reached, and
-/// those among them that had bytes to copy (their pending ranges taken out).
-pub(crate) static CARD_NEAR_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last frame line: carded copies the exact filter reached, those
+/// among them with bytes to copy (pending taken out), and the bucket
+/// candidates before the exact filter.
+pub(crate) static CARD_NEAR_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-pub(crate) fn card_near_stats() -> [u64; 2] { /* swap both to 0 */ }
+pub(crate) fn card_near_stats() -> [u64; 3] { /* swap all three to 0 */ }
 ```
 
-`visited` is the number of live overlapping copies the index selected for the
-request; `copied` is the number of those with at least one non-pending span.
-For a disjoint request both are zero, which is the whole claim. They join the
-existing `card_stats` line (`shadow.rs:584`, logged at `host.rs:10984`).
+`scanned` is the number of deduped bucket candidates, taken before the exact
+overlap test and before `Weak::upgrade`; it includes entries whose copy is
+dead. `visited` is the live exact overlaps; `copied` is the subset of
+`visited` with at least one non-pending span. For a disjoint request all three
+are zero, which is the whole claim.
 
-Counters are always compiled: two relaxed additions per `send_copied` call,
+**`visited` cannot see a bucket-only full scan.** A fallback that iterates all
+`CARDED` entries and exact-filters them (or a mutation that does so) reports
+the same `visited` and `copied` as the index for every request; only `scanned`
+distinguishes it, because a full walk scans `CARDED.len()` every time. The
+no-missed-update test therefore requires `scanned < all.len()` for at least one
+query, not just `visited < all.len()`. (`scanned` may also exceed `visited` on
+a normal query: entries in the touched buckets that the exact filter removes,
+and dead entries.)
+
+They join the existing `card_stats` line (`shadow.rs:584`, logged at
+`host.rs:10984`), visited/copied/scanned in that order.
+
+Counters are always compiled: three relaxed additions per `send_copied` call,
 on the thread that already takes the lock. They are not a diagnostics-only
 field, because the A/B needs them in the same build as the control.
 
 ### 2.5 Teardown
 
 Entries hold `Weak`. A query skips a failed upgrade and increments `dead`.
-`prune_dead` retains live entries and rebuilds `by_reach` (indices are
-positions, so compaction requires the rebuild), returning how many it
-removed. It is called:
+That counter is **bucket hits that found a dead entry, not distinct dead
+entries**: one stale entry in several overlapping queries adds several. The
+threshold is therefore a cheap engagement heuristic, not an exact count of
+what pruning would remove. `prune_dead` retains live entries and rebuilds
+`by_reach` (indices are positions, so compaction requires the rebuild),
+returning how many entries it removed. It is called:
 
-- by `card_dirty` right after its existing `list.retain`, so the index sheds
-  what the list shed;
-- by `carded_near` when `dead` exceeds both 16 and one eighth of `entries`,
-  so a run that only calls `send_copied` does not accumulate dead blocks.
+- by `card_dirty` right after its existing `list.retain`, but only when that
+  retain actually dropped an entry, so a frequent `card_dirty` does not pay an
+  O(entries) rebuild every call;
+- by `carded_near` when dead **hits** exceed both 16 and one eighth of
+  `entries`, so a run that only calls `send_copied` does not accumulate dead
+  blocks. This query-side trigger is deliberately coarse: it can trip on one
+  stale entry hit repeatedly, and a trip rebuilds every bucket under `CARDED`.
+  The A/B must keep `scanned` and the submitting-thread cost beside it, since
+  a bad title workload could otherwise turn a cheap prefilter into periodic
+  full rebuilds. No such workload is claimed here; this is a measurement item,
+  not a measured saving.
 
 A failed upgrade during a query is safe in either order: the `Arc` is either
 still alive at the instant of the upgrade, or it was already gone and the
@@ -249,7 +282,9 @@ before the exact filter and upgrade). `sends` then runs the old clamp and
   one shared its block (each upgrade is independent).
 
 The only observable differences are under `CARD_NEAR_STATS` and in the work
-not done: disjoint copies are no longer upgraded.
+not done: disjoint copies are no longer upgraded. `scanned` is diagnostic only:
+it counts candidates before the exact filter and does not enter selection,
+ordering, pending handling or the sends.
 
 ## 4. Alternatives considered
 
@@ -278,13 +313,27 @@ not done: disjoint copies are no longer upgraded.
   no simpler query; a query range would still need to walk every address in
   it.
 
-## 5. The red tests
+## 5. The tests
 
 `shadow::carded_near_tests` pins the contract at the seam, not at a model of
-it. The tests are red because the interface does not exist yet; the RED is
-the compiler's, as with T021's counter tests (`9f2a58a2`). Missing:
-`CardedNear`, `carded_near`, `card_near_stats`, `carded_reset`, `sends`, and
-`CardedNear::{insert, insert_expired, reaching, prune_dead, len}`.
+it. The original RED was the compiler's, as with T021's counter tests
+(`9f2a58a2`); the production commit turned the seven original tests green.
+The review follow-ups then added three tests and made `visited`'s blind spot
+explicit:
+
+- `a_query_with_more_than_sixteen_dead_hits_prunes_them` and
+  `card_dirty_prunes_the_index_with_its_list` exercise the existing prune
+  paths and are GREEN coverage on the current tree; they do not need the
+  `scanned` change.
+- `scanned_counts_candidates_before_the_exact_filter` is the focused RED for
+  `scanned`: it expects the reader's third element to be 2 while
+  `card_near_stats` still returns two elements, so it fails at
+  `stats.get(2).copied() == Some(2)`.
+- The no-missed-update test's final `scan_narrowed` assertion is the
+  deterministic guard that the bucket-only/full-scan mutation must fail. On
+  the current two-element reader the missing scanned is read as a sentinel
+  (`u64::MAX`), so every query looks like a full scan and that final assertion
+  fails; after the production change it must pass.
 
 | Test | Gate |
 | --- | --- |
@@ -292,42 +341,49 @@ the compiler's, as with T021's counter tests (`9f2a58a2`). Missing:
 | `an_overlapping_request_reaches_every_copy_once` | overlapping, multi-shadow, one copy across blocks |
 | `the_order_is_the_order_they_were_carded` | ordering unchanged against descending starts |
 | `pending_ranges_are_left_out` | pending subtracted; fully pending copies nothing |
-| `teardown_drops_the_dead_and_keeps_the_live` | teardown, prune, order after prune |
+| `teardown_drops_the_dead_and_keeps_the_live` | dead `Weak`, explicit prune, order after prune |
 | `disjoint_requests_visit_nothing_and_visited_is_counted_apart_from_copied` | visited/copied counters, disjoint zero, drain |
-| `no_request_misses_a_copy_the_full_walk_reaches` | no missed update + order + counters against `carded_copies` over 64 deterministic queries |
+| `a_query_with_more_than_sixteen_dead_hits_prunes_them` | query-side prune at >16 dead hits; dead hits not visited/copied |
+| `card_dirty_prunes_the_index_with_its_list` | the real `card_dirty` list retain takes the stale index entry with it |
+| `scanned_counts_candidates_before_the_exact_filter` | scanned > visited when two copies share a bucket and one is exact |
+| `no_request_misses_a_copy_the_full_walk_reaches` | no missed update + order + counters + `scanned < all` for at least one query, against `carded_copies` over 64 deterministic queries |
 
 The last test is the oracle: it runs the old full walk (`carded_copies` and
 the old clamp/`outside` expression) beside `carded_near` and requires the
 same copy ids, the same spans, the same order, and the same accumulated
-counters for every query. It also requires at least one query to reach fewer
-copies than the full list, so a broken index that returns everything cannot
-pass.
+visited/copied counts for every query. It requires at least one query to reach
+fewer copies than the full list **and** at least one to scan fewer entries than
+the full list. The second is the one a linear full scan cannot satisfy:
+`visited` would still match, because it only counts exact overlaps;
+`scanned` would equal `all.len()` on every query.
 
-## 6. Production diff surface (next ticket, not this commit)
+## 6. Follow-up diff surface (phase 2)
 
-- `CARDED`: `Mutex<Vec<Weak<Shadow>>>` → `Mutex<Carded>`; update `carded`,
-  `carded_copies`, `card_dirty` (both paths), `card_stats`.
-- Add `CardedNear`, `Entry`, `insert`, `insert_expired`, `reaching`, `prune_dead`.
-- Add `sends`, `carded_near`, `CARD_NEAR_STATS`, `card_near_stats`; rewrite
-  `send_copied` as the loop above.
-- Add `#[cfg(test)] carded_reset` and `#[cfg(test)] CardedNear::insert_expired`.
-- Add the two counters to the existing card stat log line.
-
-No change to `pending`, `Shadow::copy`, `outside`, the write model, or any
-other `CARDED` consumer's meaning.
+- `CardedNear::reaching` returns `(Vec<Arc<Shadow>>, usize scanned)`, counting
+  the deduped hit set before the exact filter and upgrade.
+- `carded_near` reads both, keeps `visited`/`copied`, adds `scanned` to
+  `CARD_NEAR_STATS` (visited, copied, scanned), and `card_near_stats` returns
+  `[u64; 3]`.
+- The card log line adds scanned after visited/copied.
+- `carded_reset` drains three counters.
+- No change to `pending`, `Shadow::copy`, `outside`, the write model, or any
+  other `CARDED` consumer's meaning; no change to ordering or lock scope.
 
 ## 7. Gates after the production change
 
 1. `cargo test -p victory-gpu carded_near_tests -- --test-threads=1` on the
-   Windows host; the seven tests pass, and a deliberately broken `reaching` (return
-   every entry) fails `no_request_misses...` while the ordering/pending tests
-   stay green.
+   Windows host; all ten tests pass. Two mutations must fail:
+   - return every entry from `reaching` (bucket-only/full-scan): the final
+     `scan_narrowed` assertion must fail, even though `visited` still matches;
+   - drop the `scanned` third element: `scanned_counts...` and `scan_narrowed`
+     must fail.
 2. `cargo test -p victory-gpu` (the crate's existing tests, including the
    sparse-walk fixtures that require `--test-threads=1`).
 3. Upchecked A/B on the 7900 XTX with `VICTORY_FETCH_CHECK=1` and the usual
-   relay settings: `visited` must be far below the carded count for disjoint
-   title copies, `copied` must match the old path's sends, and the upcheck
-   must report no new mismatches.
+   relay settings: `scanned` and `visited` must both be far below the carded
+   count for disjoint title copies, `copied` must match the old path's sends,
+   and the upcheck must report no new mismatches. Keep the query-prune rebuild
+   cost and the `dead` hit rate in the same window.
 4. Only then does the last-30 submit-lane median get compared with run84's
    4.5 ms. The counters decide whether the walk was the cost; the A/B decides
    what it saved.
@@ -337,9 +393,11 @@ other `CARDED` consumer's meaning.
 - **Block size.** Too small multiplies entries for the heap; too large makes
   a short request a candidate for every copy in its megabyte. 1 MiB is a
   starting point, not a measured optimum.
-- **Dead entries.** A run that cards and releases many copies without a
-  `card_dirty` call relies on the query-side amortized prune. The threshold
-  is deliberately low; it must be observed in the A/B, not assumed.
+- **Dead hits and query prune.** `dead` counts hits, not entries, and a trip
+  rebuilds every bucket under `CARDED`. A workload that repeatedly hits one
+  stale entry can therefore pay O(entries) rebuilds on the submitting thread.
+  The A/B must show the trip rate and the rebuild cost beside `scanned`; no
+  saving is claimed for either until it does.
 - **Address wrap.** `dst + len` is computed as today; the index inherits the
   same assumption that a title copy does not wrap the address space.
 - **Lock hold.** `reaching` runs under `CARDED`, as the old upgrade loop did,

@@ -549,7 +549,9 @@ struct CardedNear {
     entries: Vec<NearEntry>,
     /// Block -> the indices of the entries that reach it.
     by_reach: BTreeMap<usize, Vec<u32>>,
-    /// Entries found dead since the last prune, for the query-side prune.
+    /// Bucket hits that found their entry dead since the last prune. This is a
+    /// count of hits, not of distinct entries: one stale entry can be hit by
+    /// several queries before the threshold trips.
     dead: AtomicUsize,
 }
 
@@ -632,8 +634,10 @@ impl CardedNear {
         self.entries.len()
     }
 
-    /// Whether enough dead entries have piled up since the last prune to make
-    /// a rebuild worth it.
+    /// Whether enough dead hits have piled up since the last prune to make a
+    /// rebuild worth it. The threshold is hits, so it can trip on one stale
+    /// entry queried repeatedly; that is intentional (see the A/B note in the
+    /// design), but it is why `dead` is not an entry count.
     fn wants_prune(&self) -> bool {
         let dead = self.dead.load(Ordering::Relaxed);
         dead > 16 && dead.saturating_mul(8) > self.entries.len()
@@ -1738,7 +1742,7 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
 /// the RED was the compiler's, as with the T021 counter tests, `9f2a58a2`.)
 #[cfg(test)]
 mod carded_near_tests {
-    use super::{CardedNear, Shadow, card_near_stats, carded, carded_copies, carded_near, carded_reset, outside, sends};
+    use super::{CARDED, CardedNear, Shadow, card_dirty, card_near_stats, carded, carded_copies, carded_near, carded_reset, outside, sends};
     use std::sync::Arc;
 
     /// A copy of `len` bytes of title memory at `start`, with a card side.
@@ -1759,6 +1763,13 @@ mod carded_near_tests {
 
     fn spans(sent: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<Vec<(usize, usize)>> {
         sent.iter().map(|(_, ranges)| ranges.clone()).collect()
+    }
+
+    /// The two counters that existed before `scanned`; the reader's third
+    /// element is checked by the tests that need it, so a two-element reader
+    /// still compiles other tests before the production change.
+    fn visited_copied(stats: &[u64]) -> (u64, u64) {
+        (stats[0], stats[1])
     }
 
     /// One global test at a time: `CARDED`, `TOUCHED` and the counters belong
@@ -1890,6 +1901,73 @@ mod carded_near_tests {
         assert_eq!(near.prune_dead(), 0, "nothing left to prune");
     }
 
+    /// A query that hits more than sixteen dead entries prunes them itself:
+    /// the index shrinks to the live entry without waiting for `card_dirty`.
+    /// The dead hits are not visited or copied, only scanned.
+    #[test]
+    fn a_query_with_more_than_sixteen_dead_hits_prunes_them() {
+        let _alone = alone();
+        let (live, _live) = copy_at(0x4000_0000, 0x1000);
+        carded(&live);
+        {
+            let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..17 {
+                let at = 0x1000_0000 + i * 0x10_0000;
+                carded.near.insert_expired(at, at + 0x1000);
+            }
+        }
+        let sent = carded_near(0x0fff_0000, 0x4000_1000);
+        assert_eq!(sent_ids(&sent), vec![live.id], "only the live copy is sent to");
+        assert_eq!(
+            visited_copied(&card_near_stats()),
+            (1, 1),
+            "the dead hits are neither visited nor copied"
+        );
+        let entries = CARDED.lock().unwrap_or_else(|e| e.into_inner()).near.len();
+        assert_eq!(entries, 1, "seventeen dead hits exceed the query-side prune's sixteen");
+    }
+
+    /// The list's prune and the index's prune are one hookup: a dead list entry
+    /// takes its stale index entry with it in the same `card_dirty` call.
+    /// (Default `VICTORY_CARD_TOUCHED`, so the full retained path runs.)
+    #[test]
+    fn card_dirty_prunes_the_index_with_its_list() {
+        let _alone = alone();
+        let (live, _live) = copy_at(0x4000_0000, 0x1000);
+        carded(&live);
+        {
+            let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+            carded.list.push(std::sync::Weak::new());
+            carded.near.insert_expired(0x1000_0000, 0x1000_1000);
+        }
+        let _ = card_dirty(0);
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(carded.list.len(), 1, "the dead list entry is gone");
+        assert_eq!(carded.near.len(), 1, "its index entry went with it");
+    }
+
+    /// `scanned` counts the bucket candidates before the exact filter. Two
+    /// copies share a 1 MiB bucket and the request overlaps one: scanned is 2,
+    /// visited and copied are 1. `visited` alone cannot tell this apart from a
+    /// full walk, which is why `scanned` exists.
+    #[test]
+    fn scanned_counts_candidates_before_the_exact_filter() {
+        let _alone = alone();
+        let (a, _a) = copy_at(0x10_0000, 0x1000);
+        let (b, _b) = copy_at(0x18_0000, 0x1000);
+        carded(&a);
+        carded(&b);
+        let sent = carded_near(0x10_0000, 0x1000);
+        assert_eq!(sent_ids(&sent), vec![a.id], "only the copy the request overlaps");
+        let stats = card_near_stats();
+        assert_eq!(visited_copied(&stats), (1, 1), "visited and copied stay exact");
+        assert_eq!(
+            stats.get(2).copied(),
+            Some(2),
+            "scanned counts both bucket candidates; visited counts only the exact one"
+        );
+    }
+
     /// A disjoint request visits nothing, so the counters stay at zero; an
     /// overlapping request counts the copies it reached apart from the ones
     /// that had bytes to copy, and reading the counters drains them.
@@ -1901,14 +1979,14 @@ mod carded_near_tests {
         carded(&a);
         carded(&b);
         assert!(carded_near(0x20_0000, 0x1000).is_empty(), "a request in the gap reaches nothing");
-        assert_eq!(card_near_stats(), [0, 0], "visited and copied both stay at zero");
+        assert_eq!(visited_copied(&card_near_stats()), (0, 0), "visited and copied both stay at zero");
         *b.pending.lock().unwrap_or_else(|e| e.into_inner()) = vec![(0x30_0000, 0x31_0000)];
         let sent = carded_near(0x10_8000, 0x20_9000);
         assert_eq!(sent_ids(&sent), vec![a.id], "b is fully pending and copies nothing");
         assert_eq!(spans(&sent), vec![vec![(0x10_8000, 0x11_0000)]], "a's span is cut to the request");
-        assert_eq!(card_near_stats(), [2, 1], "a and b were visited, only a was copied");
+        assert_eq!(visited_copied(&card_near_stats()), (2, 1), "a and b were visited, only a was copied");
         assert!(carded_near(0x80_0000, 0x1000).is_empty(), "a later disjoint request adds nothing");
-        assert_eq!(card_near_stats(), [0, 0], "the reader drained the counters");
+        assert_eq!(visited_copied(&card_near_stats()), (0, 0), "the reader drained the counters");
     }
 
     /// The oracle is the old full walk: `carded_copies` and the old clamp and
@@ -1939,6 +2017,7 @@ mod carded_near_tests {
         let (mut expected_visited, mut expected_copied) = (0u64, 0u64);
         let (mut seen_visited, mut seen_copied) = (0u64, 0u64);
         let mut narrowed = false;
+        let mut scan_narrowed = false;
         for _ in 0..64 {
             let from = 0x0f00_0000 + next(&mut seed) % 0x800_0000;
             let len = 0x1000 + next(&mut seed) % 0x40_0000;
@@ -1972,7 +2051,20 @@ mod carded_near_tests {
             assert_eq!(sent_ids(&sent), oracle_ids, "request {from:#x}+{len:#x}: the copies reached");
             assert_eq!(spans(&sent), oracle_spans, "request {from:#x}+{len:#x}: the spans sent");
             let stats = card_near_stats();
-            assert_eq!(stats, [visited, copied], "request {from:#x}+{len:#x}: visited and copied");
+            assert_eq!(
+                visited_copied(&stats),
+                (visited, copied),
+                "request {from:#x}+{len:#x}: visited and copied"
+            );
+            // Before the production change the reader has two elements; the
+            // sentinel lets this run and fail on the narrowing assertion
+            // instead of panicking on a missing counter.
+            let scanned = stats.get(2).copied().unwrap_or(u64::MAX);
+            assert!(
+                scanned >= stats[0],
+                "request {from:#x}+{len:#x}: scanned {scanned} is fewer than visited {}",
+                stats[0]
+            );
             seen_visited += stats[0];
             seen_copied += stats[1];
             expected_visited += visited;
@@ -1980,10 +2072,22 @@ mod carded_near_tests {
             if visited < all.len() as u64 {
                 narrowed = true;
             }
+            if scanned < all.len() as u64 {
+                scan_narrowed = true;
+            }
         }
         assert!(narrowed, "at least one request must reach fewer copies than the full carded list");
+        assert!(
+            scan_narrowed,
+            "at least one request must scan fewer entries than the full carded list; \
+             visited counts exact overlaps and cannot see a bucket-only full scan"
+        );
         assert_eq!((seen_visited, seen_copied), (expected_visited, expected_copied), "the counters add up");
-        assert_eq!(card_near_stats(), [0, 0], "one more read drains what the last request added");
+        assert_eq!(
+            visited_copied(&card_near_stats()),
+            (0, 0),
+            "one more read drains what the last request added"
+        );
     }
 }
 
