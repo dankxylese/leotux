@@ -4196,6 +4196,21 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    // A constant buffer view the host could not name on its 256 bytes shows an
+    // exact 256-aligned copy of its own bytes ([`make_twinned`], T010). That
+    // copy is brought up to date like a buffer view's, so a title that refills
+    // a ring position behind the same descriptor is read as it is now.
+    if let &View::Constant(address, size) = view {
+        let shadow = crate::shadow::find(address, u64::from(size))?;
+        if shadow.gpu(address).is_multiple_of(256) {
+            return None;
+        }
+        let bytes = u64::from(constant_bytes(size)).min(shadow.left(address)) & !3;
+        if bytes == 0 {
+            return None;
+        }
+        return crate::shadow::exact(address, bytes).map(|copy| (copy, address, bytes));
+    }
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -4804,10 +4819,35 @@ fn make_twinned(
                 return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
             }
             if gpu % 256 != 0 {
+                // The console allows a constant buffer anywhere on 16 bytes;
+                // the host wants 256. A view of an exact copy of the view's
+                // own bytes, 256-aligned, instead of a null slot (T010: run84
+                // hit this once, at 0xdce38cbb0, and everything read through
+                // it was zeros).
+                let bytes = u64::from(constant_bytes(size)).min(shadow.left(address)) & !3;
+                if bytes != 0
+                    && let Some(copy) = crate::shadow::exact_filled(address, bytes)
+                {
+                    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                        BufferLocation: copy.gpu(address),
+                        SizeInBytes: bytes.next_multiple_of(256) as u32,
+                    };
+                    // SAFETY: slots of our heap; the range lies in the copy,
+                    // which is its own buffer of `bytes.next_multiple_of(256)`.
+                    unsafe {
+                        device.CreateConstantBufferView(Some(&desc), at);
+                        if let Some(twin) = twin {
+                            device.CreateConstantBufferView(Some(&desc), twin);
+                        }
+                    }
+                    crate::port_cbv::rescued(bytes);
+                    return Some(Some(copy.buffer.clone()));
+                }
                 once!(
                     address = format_args!("{address:#x}"),
                     "constant buffer not 256-byte aligned on the host"
                 );
+                crate::port_cbv::still_null();
                 return None;
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {

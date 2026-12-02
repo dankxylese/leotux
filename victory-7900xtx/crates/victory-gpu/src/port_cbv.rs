@@ -74,8 +74,48 @@ pub(crate) fn raw_ok(gpu: u64) -> bool {
     gpu.is_multiple_of(16)
 }
 
+/// Since the last frame-rate line: constant buffer views the host cannot name
+/// on its 256 bytes (`crate::descriptor::host` `make_twinned`) that got an
+/// exact 256-aligned copy of their own bytes, the bytes copied, and those no
+/// copy could be made for — they stay null, and every read through them is
+/// zeros. These are every run's numbers, with the renderer port off as well.
+static RESCUE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A constant buffer view off the host's 256 bytes was given an exact aligned
+/// copy of its `bytes` bytes, and a descriptor on that.
+pub(crate) fn rescued(bytes: u64) {
+    RESCUE[0].fetch_add(1, Relaxed);
+    RESCUE[1].fetch_add(bytes, Relaxed);
+}
+
+/// A constant buffer view off the host's 256 bytes was left null: no copy of
+/// its bytes could be had.
+pub(crate) fn still_null() {
+    RESCUE[2].fetch_add(1, Relaxed);
+}
+
+/// The frame line's rescue clause, when it engaged: per frame, the views
+/// rescued with a copy of their own bytes, the bytes copied, and the ones
+/// left null. Printed whether renderer port 5 is on or off: a view off the
+/// host's 256 bytes is the default path's problem.
+fn rescue_line(frames: f64) {
+    let rescued = RESCUE[0].swap(0, Relaxed);
+    let bytes = RESCUE[1].swap(0, Relaxed);
+    let null = RESCUE[2].swap(0, Relaxed);
+    if rescued == 0 && null == 0 {
+        return;
+    }
+    tracing::info!(
+        "constant buffer views off the host's 256 bytes per frame: {:.1} rescued with an exact aligned copy ({:.1} KB copied), {:.1} left null",
+        rescued as f64 / frames.max(1e-9),
+        bytes as f64 / frames.max(1e-9) / 1024.0,
+        null as f64 / frames.max(1e-9),
+    );
+}
+
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
+    rescue_line(frames);
     if !on() {
         return;
     }

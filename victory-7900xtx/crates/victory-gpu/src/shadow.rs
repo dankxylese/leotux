@@ -8122,6 +8122,20 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    exact_made(address, len, false)
+}
+
+/// [`exact`] with the title's bytes put in at the moment the copy is made:
+/// what a descriptor that shows the copy needs before any list has had the
+/// chance to bring it up to date (`crate::descriptor::host` `make_twinned`, a
+/// constant buffer view off the host's 256 bytes). The bytes put in are the
+/// title memory `[address, address + len)` as it is now; a copy already kept
+/// is returned as it is — the lists refresh it, as they do any other.
+pub(crate) fn exact_filled(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    exact_made(address, len, true)
+}
+
+fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;
@@ -8152,6 +8166,19 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if fill {
+        // The copy's whole allocation, not only the view's `len`: a constant
+        // buffer view's `SizeInBytes` is rounded up to 256, and what lies
+        // between must be the title's bytes (or zeros, for memory that is not
+        // there) rather than a fresh buffer's uninitialised bytes.
+        let filled = len.next_multiple_of(256);
+        // SAFETY: the copy's own mapping: `len.next_multiple_of(256)` bytes,
+        // mapped on both sides; `read_into` reads the title memory there (and
+        // zeros what is not mapped).
+        unsafe {
+            crate::host::read_into(address as *const u8, std::slice::from_raw_parts_mut(data, filled as usize));
+        }
+    }
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
