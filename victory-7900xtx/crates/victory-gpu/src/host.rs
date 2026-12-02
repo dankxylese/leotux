@@ -11592,8 +11592,8 @@ impl Meter {
                     tracing::info!(
                         "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                          {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                         ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); send_copied reached {:.0} copies \
-                         and copied {:.0}",
+                         ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); send_copied reached {:.0} copies, \
+                         copied {:.0}, scanned {:.0}",
                         card[7],
                         card[8] >> 20,
                         card[9] >> 20,
@@ -11605,7 +11605,8 @@ impl Meter {
                         per_frame(5),
                         per_frame(6) / 1e3,
                         near[0] as f64 / frames,
-                        near[1] as f64 / frames
+                        near[1] as f64 / frames,
+                        near[2] as f64 / frames
                     );
                     // Of those pieces, by the kind of declaration that asked
                     // for them: a whole-buffer one (a root view, which has no
