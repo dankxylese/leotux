@@ -3475,6 +3475,19 @@ pub(crate) fn last_clear(block: usize) -> LastClear {
     }
 }
 
+/// Test only: forget the marker at `block`'s slot, so that a fixture can read a
+/// block that no clear of *this test* has marked.
+///
+/// The table is process-global and every test that unguards real memory writes
+/// marks into it, so a fixture block's slot (`block % CLEARED_SLOTS`) may hold
+/// another test's mark by the time it is read. Zeroing the one slot the fixture
+/// uses changes nothing a production path reads: no clear makes a zero mark,
+/// and `last_clear` answers it as [`LastClear::None`] either way.
+#[cfg(test)]
+pub(crate) fn forget_clear(block: usize) {
+    CLEARED[block % CLEARED_SLOTS].store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// The report the last refusal on this thread made ([`epoch_compare`]), for
@@ -14455,9 +14468,14 @@ mod whole_span_verifier_tests {
     /// not alias the way a count may.
     #[test]
     fn the_last_clear_marker_names_its_site_or_unknown_but_never_another_blocks() {
-        // (A block of no fixture's: 256 GiB, past every copy and every bit this
-        // module touches, so the marks made here cannot be read by another test.)
+        // (A block no fixture of this file uses: 256 GiB, past every copy and
+        // every bit the other tests touch. The marker table is process-global
+        // though, and any earlier test that unguarded real memory may have
+        // written this block's slot — so the fixture forgets it before reading
+        // a block that no clear has marked. Every read afterwards follows a
+        // write this test made to the same slot, and needs no such thing.)
         const SCRATCH: usize = 1 << 22;
+        forget_clear(SCRATCH);
         assert_eq!(last_clear(SCRATCH), LastClear::None, "a block no clear has marked");
         let mut names = std::collections::BTreeSet::new();
         for why in Why::ALL {
