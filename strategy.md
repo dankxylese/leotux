@@ -345,6 +345,16 @@ Exit evidence:
 - 8 GB VRAM profiles, Wave32/NVIDIA work, DLSS/frame generation, static mip
   dropping, and adaptive resolution: outside this native 30 FPS target.
 
+## Parallel execution pipeline
+
+Independent TODO tickets proceed in separate worktrees with test-first
+orchestrator gates, dedicated verification and queued runtime evidence. The
+orchestrator leads the highest-risk work and owns every Wine test, game launch
+and sequential merge. See `docs/knowledge-base/parallel-development.md` for the
+lane states, handoff protocol and external runtime queue. This parallelizes
+preparation and review, not interacting runtime experiments or correctness
+proofs.
+
 ## Operating rule
 
 Correctness work, supporting optimization, and structural 30 FPS work must be

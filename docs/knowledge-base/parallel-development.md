@@ -1,0 +1,71 @@
+# Parallel development and verification pipeline
+
+Owner-approved 2026-12-02. This is the execution strategy for independent TODO
+tickets. STANDARDS.md and AGENTS.md still govern correctness, test-first work,
+publication and runtime approval.
+
+## Lanes
+
+- The orchestrator leads the highest-risk ticket (currently T034) and takes
+  over a lane after repeated agent failure, conflicting edits or no useful
+  progress. Provider failure alone does not change the ticket's design.
+- Each delegated ticket has one worktree, one branch, one owner agent and a
+  unique session log. Agents do not edit the shared TODO index; the
+  orchestrator updates it during integration.
+- Tickets must have disjoint production file sets. Interacting guard,
+  descriptor, lifecycle or emitted-code work is integrated and reviewed as one
+  combined change, not treated as independent merely because tests passed in
+  separate worktrees.
+- Every commit is pushed immediately to its own branch. Game data, binaries,
+  traces and run reports remain outside Git.
+
+## Test and implementation handoff
+
+1. The lane inspects the active tree, writes a short design and deterministic
+   regression tests, then commits tests alone. It returns the exact test names,
+   commands and predicted failure to the orchestrator.
+2. The orchestrator runs the writable/setup controls and intentional RED under
+   Wine. A setup failure or unexpected GREEN is not evidence. The same lane is
+   resumed for production only after the intended failure is measured.
+3. The lane implements the minimal production change and commits separately.
+   The orchestrator runs focused GREEN, fallback/mutation controls and the full
+   serial gate, then investigates every new named failure before review.
+4. A fresh-context verifier reviews the actual diff and measured evidence.
+   Memory-model, descriptor-lifecycle and other high-risk changes require two
+   sequential verifiers; findings return to the same lane for correction.
+5. Required runtime evidence is queued with an exact binary hash and complete
+   environment. Only the orchestrator launches it, after the user's explicit
+   green light for that specific run. The orchestrator audits journal exit
+   status, scene/mechanism engagement and correctness counters before accepting
+   the result.
+6. The orchestrator merges lanes sequentially, updates TODO and session logs,
+  reruns the merged-master gate, and pushes. A runtime performance KEEP/REVERT
+  decision remains separate from a correctness review PASS.
+
+Subagents never launch the game or run Windows-target test binaries. They do
+not invoke cargo while any `gta6*` unit is active; otherwise build checks use
+`CARGO_BUILD_JOBS=2 nice -n 19`. The orchestrator applies the same active-unit
+rule to its own builds and tests.
+
+## Queue states
+
+Each lane's unique session log names its current state:
+
+`design -> tests-ready -> RED-proven -> production-ready -> GREEN -> review ->
+runtime-awaiting -> runtime-passed -> integrating -> merged`
+
+A failed gate returns to the prior state rather than being relabeled. An agent
+whose runtime is waiting continues only with independent work; it must not stack
+another interacting production change into the same binary.
+
+## Runtime queue
+
+The external queue is `/home/manse/A.Projects/GTA6-Emulation/run-dirs/review-queue/queue.md`.
+Each request names the ticket, branch/commit, preserved candidate and hash,
+complete launch deltas, correctness/mechanism gates and the evidence required
+for acceptance. The user can approve a queued request without reconstructing
+its conditions. A queue entry is not launch approval.
+
+While the user is away, design, tests, orchestrator gates and verifier reviews
+continue as far as independently possible. Runtime requests remain queued
+unless that exact launch was explicitly authorized in advance.
