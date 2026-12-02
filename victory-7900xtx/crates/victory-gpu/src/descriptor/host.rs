@@ -7490,6 +7490,22 @@ mod cbv_alignment_tests {
         }
     }
 
+    /// Writes `bytes` at the start of a copy's buffer: what a shader wrote
+    /// into the copy, or a sentinel standing in for it. The mapping is
+    /// released before this returns.
+    fn write_head(resource: &ID3D12Resource, bytes: &[u8]) {
+        let mut at = std::ptr::null_mut();
+        // SAFETY: a live, CPU-visible host buffer, wide enough for `bytes`
+        // (the caller asserts the copy's width); the mapping is released
+        // before this returns.
+        unsafe {
+            resource.Map(0, None, Some(&mut at)).expect("the copy is CPU-visible");
+            assert!(!at.is_null(), "the copy mapped nothing");
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast::<u8>(), bytes.len());
+            resource.Unmap(0, None);
+        }
+    }
+
     /// The title memory these tests view: page-aligned, and as many dwords of
     /// distinct non-zero patterns past it as are asked for.
     struct Title {
@@ -7992,5 +8008,176 @@ void main(uint3 id : SV_DispatchThreadID) {{
         }
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "the device, after a constant buffer view at the cap");
+    }
+
+    /// T010 review S6, the combination B1 and B2c leave uncovered: a copy the
+    /// CBV make finds *kept* at its own key — made by a buffer view's plain
+    /// `exact`, so unfilled — while the registered source ends 96 bytes past
+    /// the view, so the 256 bytes the descriptor declares run past the buffer.
+    /// The cache hit must fill the view's own 96 bytes and zero the padding,
+    /// exactly as a miss does. The fixture leaves a sentinel in the copy the
+    /// make will hit, so a hit that returned the copy as it was shows it, and
+    /// a hit that filled but left the padding alone shows that.
+    ///
+    /// Predicted at `cd6c891d` (production `4a5a2271`): **GREEN** — the hit
+    /// fills. It closes S6 and fails if a hit stops filling or stops zeroing
+    /// the rounded tail.
+    #[test]
+    fn a_kept_copy_of_a_short_buffer_is_filled_and_padded_when_the_make_hits_it() {
+        let host = fixture("a kept copy of a short buffer");
+        let title = Title::new(0x2000);
+        let address = title.page() + 0x310;
+        // The title's buffer: its span ends 96 bytes after the view.
+        let _registered = Registered::new(title.page() as usize, title.page() + 0x300, 0x10 + 96);
+        let shadow = crate::shadow::find(address, 96).expect("the buffer's copy");
+        assert_eq!(
+            shadow.left(address),
+            96,
+            "the fixture's registered span does not end 96 bytes past the view: the clamp cannot fire"
+        );
+        assert_eq!(shadow.gpu(address) % 256, 0x10, "the fixture's host address is aligned: nothing would be rescued");
+        // The key the make path asks `exact_filled` for, from the expression it
+        // uses (`make_twinned`): min(constant_bytes(96), left) & !3.
+        let bytes = u64::from(constant_bytes(96)).min(shadow.left(address)) & !3;
+        assert_eq!(bytes, 96, "the fixture's make path no longer asks for the 96 bytes this test seeds");
+        // What another view off its copy's elements leaves (`view_home` →
+        // `crate::shadow::exact`): the copy, kept, unfilled, one 256-byte
+        // window wide.
+        let seeded = crate::shadow::exact(address, bytes).expect("the copy another view makes");
+        assert_eq!(
+            seeded.width(),
+            256,
+            "the kept copy's buffer is not the 256-rounded window the descriptor declares"
+        );
+        let unfilled: Vec<u8> = (0..256u32).flat_map(|i| (0xdead_0000u32 + i).to_le_bytes()).collect();
+        write_head(&seeded.buffer, &unfilled);
+        assert_eq!(head_of(&seeded.buffer, 256), unfilled, "the fixture could not leave the kept copy unfilled");
+        let heap = heap();
+        null_make(Null::Cbv, heap.cpu(0));
+        let view = View::Constant(address, 96);
+        let made = make(&view, heap.cpu(0));
+        assert!(
+            made.is_some(),
+            "the constant buffer at {address:#x} was refused: the slot keeps the null view made before it"
+        );
+        let kept = kept_of(&made);
+        assert_eq!(
+            windows::core::Interface::as_raw(&kept),
+            windows::core::Interface::as_raw(&seeded.buffer),
+            "the fixture: the make path did not take the copy plain exact() made, so the cache-hit path is not under test"
+        );
+        let head = head_of(&kept, 256);
+        assert_eq!(
+            head[..96].to_vec(),
+            title.bytes(0x310, 96).to_vec(),
+            "the hit returned the copy unfilled: the descriptor shows {:?} where the title has {:?}",
+            dwords(&head[..16]),
+            dwords(title.bytes(0x310, 16))
+        );
+        assert_eq!(
+            head[96..].to_vec(),
+            vec![0u8; 160],
+            "the hit left the 256 padding as the copy held it ({:?}) rather than zeroing it",
+            dwords(&head[96..])
+        );
+        // The same two claims on the device: the view's last dword (byte 92),
+        // and the first dword of the padding (byte 96), inside the declared
+        // 256 bytes.
+        let read = read_back(host, &heap, &program(64, 2, "23 + id.x"), 2, 2, None);
+        assert_eq!(read[0], dwords(title.bytes(0x310 + 92, 4))[0], "the view's last dword is not the title's");
+        assert_eq!(
+            read[1], 0,
+            "the descriptor's padding past the view's 96 bytes reads {} rather than 0",
+            read[1]
+        );
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "the device, after a hit and its padding");
+    }
+
+    /// T010 review S2: a copy the CBV make finds kept may hold what a shader
+    /// wrote into it, not older title bytes. `Shadow::update` refuses to put a
+    /// whole copy over ranges a submission in the air is writing (`pending`,
+    /// `card_owned`: "a whole copy would put the title's old bytes over what
+    /// shaders wrote"), and the hit fill (`4a5a2271`) has no such exclusion: it
+    /// writes all of `[address, address + len)`.
+    ///
+    /// The fixture is that state through production calls only: a copy made by
+    /// `exact`, the range declared to `Shadow::writing` (what a submission does
+    /// for its shaders after the range's refresh), and the shader's result left
+    /// in the copy's mapping. The title's bytes at the address are rewritten to
+    /// a different pattern first, so a fill is distinguishable from the shader's
+    /// write by value, not only by drift.
+    ///
+    /// Predicted at `cd6c891d`: **RED** — the make overwrites the pending bytes
+    /// with the title's.
+    #[test]
+    fn a_kept_copy_with_writes_pending_keeps_them_when_the_make_hits_it() {
+        let host = fixture("a kept copy with writes pending");
+        let mut title = Title::new(0x2000);
+        let address = title.page() + 0x210;
+        // The title's buffer: its span ends 96 bytes after the view.
+        let _registered = Registered::new(title.page() as usize, title.page() + 0x200, 0x10 + 96);
+        let shadow = crate::shadow::find(address, 96).expect("the buffer's copy");
+        assert_eq!(
+            shadow.left(address),
+            96,
+            "the fixture's registered span does not end 96 bytes past the view: the clamp cannot fire"
+        );
+        assert_eq!(shadow.gpu(address) % 256, 0x10, "the fixture's host address is aligned: nothing would be rescued");
+        let bytes = u64::from(constant_bytes(96)).min(shadow.left(address)) & !3;
+        assert_eq!(bytes, 96, "the fixture's make path no longer asks for the 96 bytes this test seeds");
+        // The title's bytes now: what a fill would put over the shader's, and
+        // not what the fixture's memory held before (a copy some earlier test
+        // filled at a recycled address cannot pass for them either).
+        title.rewrite(0x210, 96, 0x0bad_0000);
+        let seeded = crate::shadow::exact(address, bytes).expect("the copy another view makes");
+        assert_eq!(seeded.width(), 256, "the kept copy's buffer is not the 256-rounded window the descriptor declares");
+        // The state a submission leaves: the range declared as shader-written,
+        // and the copy's mapping holding what the shader wrote.
+        seeded.writing(address as usize, bytes as usize);
+        assert!(
+            seeded.writes_pending_in(address as usize, (address + bytes) as usize),
+            "the fixture could not mark the copy's range pending: an exclusion of pending writes cannot be seen"
+        );
+        let written: Vec<u8> = (0..96u32).flat_map(|i| (0x600d_0000u32 + i).to_le_bytes()).collect();
+        write_head(&seeded.buffer, &written);
+        assert_eq!(
+            head_of(&seeded.buffer, 96),
+            written,
+            "the fixture could not put the shader's bytes into the copy"
+        );
+        let heap = heap();
+        null_make(Null::Cbv, heap.cpu(0));
+        let view = View::Constant(address, 96);
+        let made = make(&view, heap.cpu(0));
+        assert!(
+            made.is_some(),
+            "the constant buffer at {address:#x} was refused: the slot keeps the null view made before it"
+        );
+        let kept = kept_of(&made);
+        assert_eq!(
+            windows::core::Interface::as_raw(&kept),
+            windows::core::Interface::as_raw(&seeded.buffer),
+            "the fixture: the make path did not take the copy plain exact() made, so the cache-hit path is not under test"
+        );
+        let head = head_of(&kept, 96);
+        assert_eq!(
+            head,
+            written,
+            "the make put the title's older bytes ({:?}) over what a shader wrote into the copy ({:?}) while its writes \
+             were pending; `Shadow::update` leaves such ranges alone for this reason",
+            dwords(&head[..16]),
+            dwords(&written[..16])
+        );
+        // And a shader after it reads those bytes through the slot.
+        let read = read_back(host, &heap, &program(4, 4, "id.x"), 4, 4, None);
+        assert_eq!(
+            read,
+            dwords(&written[..16]),
+            "a shader reads {read:?} through the slot, not what the shader before it wrote ({:?})",
+            dwords(&written[..16])
+        );
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "the device, after a hit over pending writes");
     }
 }

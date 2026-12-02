@@ -173,3 +173,90 @@ Two independent mutations at `4a5a2271` fail at the intended assertions:
 The original file hash was restored and verified after each mutation. The final
 gate is two fresh descriptor-lifecycle reviews of the exact branch HEAD; no game
 launch or runtime performance claim has been made.
+
+## Residual coverage after the PASS: hit + padding (S6) and pending writes (S2)
+
+Tests only, at `cd6c891d` (production `4a5a2271`); no production line changes
+and the seven tests already in `cbv_alignment_tests` are untouched. The fresh
+descriptor-lifecycle review passed at this HEAD and left two suggestions that
+are test gaps here: S6 (no single test covers a cache *hit* whose 256-rounded
+padding must be zeroed on a short source) and S2 (the hit fill writes a copy
+without the `pending`/`card_owned` exclusion `Shadow::update` makes).
+
+Added to `descriptor/host.rs`, `mod cbv_alignment_tests`:
+
+- `a_kept_copy_of_a_short_buffer_is_filled_and_padded_when_the_make_hits_it`
+  (S6). Registers a real title buffer whose span ends 96 bytes past the view
+  (`left = 96`, asserted), seeds the exact key the make path asks for with
+  plain `crate::shadow::exact(address, 96)` — `min(constant_bytes(96), left) &
+  !3`, asserted `== 96` — writes a foreign pattern over all 256 bytes of the
+  kept copy's mapping (`write_head`) and asserts it is there, then drives
+  `make(&View::Constant(address, 96))`. The descriptor must name that same
+  buffer (asserted), its first 96 bytes must be the title's, and `[96, 256)`
+  must be zeros — on the CPU and through the slot on the device (dwords 23 and
+  24). Closing S6 means a hit that returned the copy as it was, or filled it
+  without zeroing the rounded tail, fails here.
+- `a_kept_copy_with_writes_pending_keeps_them_when_the_make_hits_it` (S2). Same
+  registered shape at a different offset; the title's bytes at the address are
+  first rewritten to `0x0bad_0000+i` (so a fill is distinguishable by value),
+  the copy is made with plain `exact`, the range is declared shader-written
+  through the production call `Shadow::writing(address, 96)` (what a submission
+  does after its range's refresh), the fixture asserts
+  `writes_pending_in(...)` is now true, and the shader's result
+  (`0x600d_0000+i`) is left in the copy's mapping. `make` must leave those
+  bytes: a whole-copy fill would put the title's older bytes over what shaders
+  wrote, which is exactly what `Shadow::update` refuses to do for `pending` and
+  `card_owned` ranges. Read on the CPU and then through the slot.
+
+Both use the module's `Registered` RAII guard (span taken out on every exit) and
+`write_head`, whose mapping is released before it returns; `Title` owns its
+memory. The `EXACT` map has no clear API: each test uses its own `(address,
+len)` key (offsets `0x310` and `0x210`, `len` 96 — distinct from B1's `0x110`/256
+and B2c's `0x110`/96), so a kept copy from another test cannot stand in for the
+one these seed, and the fixture asserts its own state before the claim under
+test.
+
+### Predicted at `cd6c891d`
+
+| test | predicted | fails at |
+|---|---|---|
+| `a_kept_copy_of_a_short_buffer_is_filled_and_padded_when_the_make_hits_it` | **GREEN** — `4a5a2271` fills a hit and zeroes the tail; this pins the combination S6 says was untested | would fail at `head[..96]` (unfilled hit) or `head[96..]` (tail not zeroed) |
+| `a_kept_copy_with_writes_pending_keeps_them_when_the_make_hits_it` | **RED** — `fill_copy` (`shadow.rs:8150`) has no `pending`/`card_owned` exclusion | `assert_eq!(head, written)` — the copy holds the title's `0x0bad_0000+i` instead of the shader's `0x600d_0000+i`; the device read repeats it |
+
+The S2 test is the one that must be RED; if it comes back green, the fixture did
+not reach the hit path and the `as_raw(&kept) == as_raw(&seeded.buffer)`
+assertion above the claim is the line to read first.
+
+### Register (recorded, not fixed here)
+
+- **F2** — `read_into`'s `bool` is still dropped by `fill_copy`
+  (`shadow.rs:8163`): a wholly failed read leaves `[0, len)` as it was at a
+  make. Out of scope for this fix; recorded so it is not lost (review S7). No
+  test asserts it here and no production line is touched.
+- **S1/S3/S4/S5** — the review's other non-blocking suggestions (fill cost on
+  every hit under the `EXACT` mutex, no `is_dead()` check, `copied`/`taken`
+  bookkeeping bypassed, `debug_assert` on the fill width) stay as review notes;
+  nothing here depends on them.
+
+### Commands
+
+No test was run for this commit (a Windows-target gate and the game are not run
+from this lane). Build-checked from Linux with the pinned toolchain and the xwin
+SDK:
+
+```
+PATH=$HOME/.cargo/bin:$PATH CARGO_BUILD_JOBS=2 nice -n 19 cargo check \
+  -p victory-gpu --tests --target x86_64-pc-windows-msvc --offline   # from victory-7900xtx
+```
+
+clean, with only the five pre-existing test-build warnings. The gate that
+measures the predictions (the lane's WINEPREFIX and DLL overrides as recorded
+above):
+
+```
+CARGO_BUILD_JOBS=2 nice -n 19 cargo test --profile diag -p victory-gpu --lib \
+  --target x86_64-pc-windows-msvc -- --test-threads=1 --exact \
+  descriptor::host::cbv_alignment_tests::a_kept_copy_with_writes_pending_keeps_them_when_the_make_hits_it
+CARGO_BUILD_JOBS=2 nice -n 19 cargo test --profile diag -p victory-gpu --lib \
+  --target x86_64-pc-windows-msvc -- --test-threads=1 cbv_alignment_tests
+```
