@@ -1,10 +1,12 @@
 # T041 — the terminal record of a write the guards decline: contract and tests
 
-Lane state: **contract and tests landed, production call sites not written.** Worktree
-`worktrees/t041-terminal-decline`, branch `leotux-t041-terminal-decline`, base `86de421b`
-(the run99 candidate), issue `docs/knowledge-base/TODO.md` at master `8d77c5b`. Nothing is
-merged. This lane ran no `cargo test`: the RED below is **predicted** from the code, and
-measuring it is the orchestrator's step, as T040's was.
+Lane state: **contract and tests landed, contract arithmetic corrected after measurement,
+production call sites not written.** Worktree `worktrees/t041-terminal-decline`, branch
+`leotux-t041-terminal-decline`, base `86de421b` (the run99 candidate), issue
+`docs/knowledge-base/TODO.md` at master `8d77c5b`. Nothing is merged. This lane ran no
+`cargo test`: the RED and the contract test's first failure were **measured by the
+orchestrator** at `d32ec02c` (§5.1), and the measured failure's cause was a defect in the
+contract's own arithmetic (§5.2), fixed in `4bd0037b` without touching an assertion.
 
 Inputs read in full: the T041 issue at `8d77c5b` (its own §"T041" at the end of `TODO.md`),
 `leonida-reviews/run99-guard-crash-dig.md` (§5 the protection author, §6 the three gates,
@@ -36,9 +38,11 @@ this log.
 |---|---|---|
 | `0113e507` | `Gate`, `Marks`, `Terminal`, `terminal_at`, `keep_terminal` and the thread's slot — **inert**, no call site | none: no record is written, no decision reads it |
 | `71200cb9` | the contract test, two decline tests (RED) and one taken-write control | none: tests only |
-| this commit | this log | none |
+| `d32ec02c` | this log, before measurement | none |
+| `4bd0037b` | **the contract's page/offset arithmetic**, after the measured failure of §5.2 | none: `Terminal::line` only, no call site |
+| this commit | this log's measured outcome (§5.1-§5.2) | none |
 
-Both source commits are on `origin/leotux-t041-terminal-decline`.
+Every commit is on `origin/leotux-t041-terminal-decline`.
 
 ## 3. The design, as landed (§3 is the contract; §3.1 is what the call sites must keep)
 
@@ -138,12 +142,16 @@ cannot be guarded at all (`11566-11592`, and run97's review §4.1), and a guard-
 fixture cannot reach its precondition (the remap gives the kept pages fresh
 `PAGE_READWRITE`).
 
-### 4.1 `a_terminal_record_names_its_gate_and_carries_its_state` — the contract, GREEN at every commit
+### 4.1 `a_terminal_record_names_its_gate_and_carries_its_state` — the contract, GREEN from `4bd0037b`
 
 One word a gate; a record built by hand (`at = 0x89fcffe8`, run99's address, so the line's
 `page`/`off` arithmetic is checked against a real one); then every field the line must carry,
 and `Marks::default().known == false`. It fails if a field is dropped from the line or two
 gates come to share a word. It touches no fault and no handler.
+
+It did its job before it went green: at `d32ec02c` it failed at `13750` on the `page` field,
+and the failure was a defect in the contract, not a loosened expectation (§5.2). The
+assertion is unchanged by the fix.
 
 ### 4.2 `every_view_refused_decline_leaves_one_terminal_record` — **RED**, gate `EveryViewRefused`
 
@@ -223,6 +231,33 @@ Predicted GREEN and unchanged (none of them edited):
 * `watch::tests::the_off_lock_branch_opening_a_block_leaves_no_record_behind`
 * the full serial gate at its established baseline (nothing but the two new REDs).
 
+### 5.1 Measured at `d32ec02c` (the orchestrator)
+
+* Both intended REDs are **exact**: `every_view_refused_decline_leaves_one_terminal_record`
+  at `watch.rs:13787`, `left: None`, `right: Some(EveryViewRefused)`;
+  `an_unbookmarked_read_only_view_decline_leaves_one_terminal_record` at `:13842`,
+  `left: None`, `right: Some(Tail)`. No compile error, no fixture failure — every premise
+  assertion before them passed.
+* The eleven other controls are green.
+* `a_terminal_record_names_its_gate_and_carries_its_state` **failed** at `13750`: the line
+  said `page=0x89fc0000` and `off=0xffe8` where the assertion expects `page=0x89fcf000`.
+  That is the contract's own arithmetic, not a RED of this ticket.
+
+### 5.2 The cause, and the fix (`4bd0037b`)
+
+`PAGE` in this file is `64 << 10` (`watch.rs:64`) — the 64 KiB block, which `BLOCK` aliases
+(`2039`) — so `at & !(PAGE - 1)` masked run99's store to its **block**, `0x89fc0000`, and
+`off` was computed as the offset in the block, `0xffe8`. The record carries the block in its
+own field; `page` and `off` are the 4 KiB page the address is in, which the file names
+`KERNEL_PAGE` (`watch.rs:66`, `4096`). Fixed to `page = at & !(KERNEL_PAGE - 1)` and
+`off = at & (KERNEL_PAGE - 1)`, with the trap named in a comment at the mask: run99's store
+is `page + 0xfe8`, `block + 0xffe8`.
+
+The assertion is not loosened — it still requires `page=0x89fcf000` and `off=0xfe8`, the
+values a record of that store must carry. The change is 7 insertions and 7 deletions in
+`watch.rs`, net zero lines, so the two RED sites are still `:13787` and `:13842`. No call
+site, no decision, no other field touched.
+
 ## 6. Compile evidence, and the warnings, honestly
 
 Command (twice, once per source commit), `CARGO_BUILD_JOBS=2 nice -n 19`, no `gta6*` unit
@@ -239,6 +274,8 @@ active:
   three from `watch.rs`: `marks_of` (8176), `terminal_at` (8203), `keep_terminal` (8238).
   Those three are exactly the ones only a **call site** can use, so they are unused until the
   production commit; the tests use everything else. The lib build is still the tree's one.
+* At `4bd0037b` (the arithmetic fix): `Finished … in 15.39s`, exit 0, the same three
+  `watch.rs` items unused in the lib-test build and the lib build still the tree's one.
 * `rustfmt --check --edition 2024` on `watch.rs` parses (0 errors); the tree is not
   rustfmt-clean and stays as it was (the pre-existing hunks are unchanged in kind and count).
 
@@ -276,6 +313,11 @@ suite. `git diff --check` clean on both commits.
 7. **`Marks::default()` is `known = false`, not `false` memberships.** Any future consumer
    that treats a default `Marks` as "nothing of the guards'" would misread a `under-lock`
    record. The tests assert both halves of that distinction (§4.1, §4.3).
+8. **`PAGE` is 64 KiB here and `KERNEL_PAGE` is 4 KiB.** The record's `block` is the guard's
+   64 KiB block, its `page` and `off` the 4 KiB page — and the dig's region observations are
+   about the 4 KiB runs inside a block. Anyone reading the line against a crash log should
+   check which one a number is before drawing a conclusion from its alignment; §5.2 is what
+   the other way round cost this lane.
 
 ## 8. Not in this lane
 
