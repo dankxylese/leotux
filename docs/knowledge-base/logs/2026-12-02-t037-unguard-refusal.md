@@ -165,5 +165,26 @@ The exact production branch then passed the new pair **2/2** again
 passed **549 passed, 0 failed, 42 ignored** (`full-a38f1608-serial.log`). No
 production or test edit occurred after that gate.
 
-Two fresh sequential memory-model reviews are the remaining deterministic gate.
-No runtime candidate has been built and no game has been launched.
+Two fresh sequential memory-model reviews **PASSED** at
+`e5e72da4ee59df78b057637b072d4d6d506fb555`
+(`/home/manse/.hermes/cache/scratch/t037-review1-e5e72da4.md` and
+`t037-review2-e5e72da4.md`). Both verified the actual production and control
+bodies, partial/group semantics, unchanged fallback admission and the measured
+mutation. They separately identified pre-existing `set_read_only`/`writable_one`
+ownership-acceptance asymmetries; T037 neither calls nor widens those paths.
+Those observations, the absent-record hardening idea and the missing dedicated
+partial-unguard fixture remain follow-up scope, not this lane's regressions.
+
+T037 merged with T034+T035+T010 master at
+`3f03d7809da0fd1f20c967ec9831cefb02ffa5af`. The new pair passed **2/2** on that
+exact merge (`integ-3f03d780-focused.log`). The full unprefixed suite reported
+**549 passed, 11 failed, 42 ignored** (`integ-3f03d780-full-unprefixed.log`),
+where all eleven are T010's host-backed tests refusing the absent D3D12 device.
+The full prefixed suite reported **557 passed, 3 failed, 42 ignored**
+(`integ-3f03d780-full-prefixed.log`), with exactly the three established
+runner-exposure failures and no new named failure. Conditions are preserved in
+`integ-3f03d780-conditions.txt`.
+
+A fresh final composed review is next. T037 itself has no separate runtime
+request in its done contract; T034, T035 and T010's already queued runtime
+requirements remain separate. No game has been launched.
