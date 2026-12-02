@@ -15,6 +15,7 @@ Open tickets currently selected for implementation, one ID per entry:
 - T034
 - T035
 - T017
+- T036
 - T007
 - T010
 - T020
@@ -37,42 +38,43 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 92 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 100 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 109 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 118 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 128 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 139 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 149 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 170 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 179 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 190 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 199 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 208 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 217 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 226 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 235 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 244 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 253 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 262 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 290 |
-| T035 | Capture and fix the generation collector's runtime disagreement | 10 | 6 | 319 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 345 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 361 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 373 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 385 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 396 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 410 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 429 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 439 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 450 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 460 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 470 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 481 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 492 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 502 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 512 |
-| T032 | Implement DSP convolution | 6 | 5 | 523 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 94 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 102 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 111 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 120 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 130 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 141 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 151 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 172 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 181 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 192 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 201 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 210 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 219 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 228 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 237 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 246 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 255 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 264 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 292 |
+| T035 | Capture and fix the generation collector's runtime disagreement | 10 | 6 | 321 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 347 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 372 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 388 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 400 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 412 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 423 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 437 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 456 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 466 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 477 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 487 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 497 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 508 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 519 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 529 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 539 |
+| T032 | Implement DSP convolution | 6 | 5 | 550 |
 
 ## Ticket rules
 
@@ -341,6 +343,31 @@ Done when: a deterministic RED reproduces the missed dirty page; the corrected
 collector passes focused and full serial gates plus two memory-model reviews;
 and a clean world run has zero disagreements, zero unhandled faults and zero
 descriptor-record losses. Raw fallback remains present for every T017 arm.
+
+## [ ] T036 — Stop reporting 5-second CARD_KINDS totals as per-frame
+
+Session outcome: remove the false per-frame precision from `frame_budget.py`
+and its comparisons, replace it with the every-line CARD_STATS/CARD_PASSES
+basis where available, and prevent T007/T008 from sizing a declaration from
+incompatible drain windows.
+
+Evidence: independent T007 review (deleg_c5e11a49) found `card_kinds()` is
+drained only on the five-second host line while `frames` resets on the roughly
+one-second meter line. Run91's 129,052 pieces / 8,457.6 MB is therefore not a
+per-frame value. The every-line counter in the neighbouring block is 33,587
+pieces (about 2.15 GB), and the claimed 80,736-piece heap contribution exceeds
+it. The run91 minimum of the other series is 2,278, not 24,128.
+
+Scope: synthetic cadence regression first; no rescaling by an assumed 5/1
+ratio. Suppress or clearly label the incompatible metric and exclude it from
+workload comparisons. Preserve valid every-line counters and document that
+historical `compare.whole_*` values cannot support a percentage or KEEP/REVERT
+verdict. Do not change production counters in this measurement ticket.
+
+Done when: the old inflation is RED on a synthetic five-second/one-second
+fixture; corrected output cannot call the drained value per-frame; existing
+frame-budget and tracker tests pass; independent review passes; T007's report
+uses only the corrected basis or leaves T008 sizing to its class census.
 
 ## [ ] T017 — A/B the first structural CPU candidate
 
