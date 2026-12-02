@@ -339,3 +339,26 @@ passed, 0 failed** — the three unaligned cases now report
 `descriptor made: true`, a copy that is not the shadow's, its first 16 bytes
 equal to the title's, and the device reading those bytes; the aligned control
 reports `descriptor made: true` on the `shadow.buffer` it showed before.
+
+## Orchestrator GREEN and baseline comparison
+
+Focused host-backed GREEN at `97ad002a`: **4 passed, 0 failed**. Every
+unaligned case reports `descriptor made: true` and reads the expected title
+bytes on the device, including the last indexable dword of the 128 KiB request;
+the aligned control remains correct (`green-97ad002a.log`).
+
+The full prefixed gate was compared with the pre-production test-only tree,
+not treated as a standalone green number:
+
+- base `63785927`: 540 passed, 6 failed, 42 ignored;
+- production `97ad002a`: 543 passed, 3 failed, 42 ignored.
+
+The production fixed the three intended CBV failures and introduced no new
+failure. The remaining three are identical on the test-only baseline:
+`views_are_made_beside_the_heap_and_copied_in`,
+`a_fresh_table_holds_the_half_views_past_its_range_starts`, and the
+source-tree titlewrite check. Each also fails alone on that baseline under the
+same prefixed runner. This is runner exposure outside T010, not evidence of a
+production regression; the named baseline and logs are preserved for review.
+
+Independent verification and a runtime request remain before merge.
