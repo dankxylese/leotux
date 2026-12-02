@@ -5217,6 +5217,11 @@ impl Shadow {
             let walk = read.nothing_new(from, to, self.start as usize / PAGE, &notes.pages, since);
             drop(read);
             crate::watch::epoch_compare(from, to, since, clean, walk, self.id);
+            if clean && !walk {
+                // The first answer is stale by the verifier's own evidence:
+                // fall through to the walk rather than skipping the write.
+                return false;
+            }
         }
         if clean && crate::watch::epoch() {
             crate::watch::epoch_answered((to - from) as u64);

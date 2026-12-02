@@ -109,7 +109,34 @@ classification stops counting the window is a separate, owner-reviewed decision.
 
 - Branch `leotux-t035-epoch-verifier`, worktree
   `worktrees/t035-epoch-verifier`, based on master `c11047e1`.
-- Tests-only commit; no cargo, no Wine, no game launch in this lane.
-- Next gate: orchestrator runs the two commands above, records the RED, then
-  implements the withheld answer and re-runs the focused test plus the full
-  serial gate (`--all-features -- --test-threads=1`).
+- Tests-only commit `efed5248`; the orchestrator ran the gates. No game launch
+  and no runtime performance claim.
+
+## Measured RED, production, GREEN
+
+At `efed5248`, the focused whole-span test failed at the intended answer
+assertion: `epoch_clean_at` returned clean after its own second opinion found
+the span written (`red-efed5248-whole-span.log`). The cleared-before-read
+control passed. This is the real method and journal writer, not a predicted or
+mocked RED.
+
+Production then changed only `Shadow::epoch_clean_at`: after `epoch_compare`, a
+`clean && !walk` result returns false, so the caller falls through to its walk.
+The collector, counters, guards, note/journal locks and their order are
+unchanged. The focused pair then passed 2/2.
+
+The normal diag serial gate passed **544, ignored 42, failed 0** (586 total).
+The additional all-features serial run was not green: the pre-existing
+`census::tests::guarded_pages_count_each_touch_once_and_let_it_go_on` assertion
+failed, and the shared-state suite later aborted in
+`watch::tests::a_block_the_host_has_unmapped_in_part_is_given_back_by_its_regions`
+at `inplace.rs:471`. Both reproduce at pre-test master `6c0d7c4f` and at the
+T035 tests-only tree with the production return removed. The census test fails
+alone; the unmapped test passes alone. They are baseline-known all-features
+failures, not T035 regressions and not a clean all-features gate. Logs are under
+`run-dirs/review-gates/t035/`.
+
+The remaining gate is fresh-context review of the exact production HEAD. A
+runtime candidate would keep `VICTORY_EPOCH_VERIFY=1` and require no new
+whole-span disagreement to ship a stale answer; queueing it is not launch
+approval.
