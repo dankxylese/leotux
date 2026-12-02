@@ -165,5 +165,18 @@ unprefixed gate and not a production regression.
 The original design log's first-make cost and copied-byte wording was corrected
 to the release behavior: every non-busy make can fill, a busy hit skips, and
 the counter reports justified view bytes rather than actual copy operations.
-A final integrated review is next. Counter engagement remains a separate
-runtime requirement; no game has been launched and no timing claim is made.
+The final integrated review **PASSED** at exact HEAD `3a42f6f1` with no
+blocking or security finding
+(`/home/manse/.hermes/cache/scratch/t010-integrated-review-3a42f6f1.md`). It
+verified T034/T035 merge survival, the composed lock/lifetime rules, and both
+full-suite environments rather than inheriting the branch verdicts. Master was
+fast-forwarded to that exact reviewed tree.
+
+T010 is **runtime-awaiting**, not closed. Candidate
+`run-dirs/leotux-t010/candidate-victory-3a42f6f1.exe` has SHA-256
+`6545ed099525afa243610a97ab6e74fc7e00d02ca53d11af3bccb8a212c83030`; its build
+log and complete conditions are under `run-dirs/leotux-t010/`. The queued run
+follows T035 and T034 with off-lock protection and rate-1 verification. It
+requires world engagement, clean exit, zero faults/disagreements/descriptor
+losses, and rescued > 0. Zero rescued is inconclusive, not a pass. No game has
+been launched and no timing claim is made.
