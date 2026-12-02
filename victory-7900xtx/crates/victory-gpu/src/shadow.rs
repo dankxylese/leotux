@@ -1621,9 +1621,7 @@ mod carded_near_tests {
         near.reaching(from, to).0
     }
 
-    /// The two counters that existed before `scanned`; the reader's third
-    /// element is checked by the tests that need it, so a two-element reader
-    /// still compiles other tests before the production change.
+    /// Visited and copied from the three-element telemetry record.
     fn visited_copied(stats: &[u64]) -> (u64, u64) {
         (stats[0], stats[1])
     }
@@ -1658,7 +1656,9 @@ mod carded_near_tests {
         assert!(reached(&near, 0x0_8000, 0x1_0000).is_empty(), "a request ending where a copy starts does not overlap it");
         assert!(reached(&near, 0x1_2000, 0x1_4000).is_empty(), "a request starting where a copy ends does not overlap it");
         assert!(reached(&near, 0x6_0000, 0x6_1000).is_empty(), "a request past the last copy reaches nothing");
-        assert!(reached(&near, 0x2_0000, 0x2_0000).is_empty(), "an empty request reaches nothing");
+        let (empty, scanned) = near.reaching(0x2_0000, 0x2_0000);
+        assert!(empty.is_empty(), "an empty request reaches nothing");
+        assert_eq!(scanned, 0, "an empty request scans no candidates");
         assert_eq!(ids(&reached(&near, 0x1_1000, 0x1_1800)), vec![a.id], "a request inside one copy reaches exactly it");
     }
 
@@ -1676,7 +1676,9 @@ mod carded_near_tests {
             near.insert(shadow);
         }
         let (from, to) = (0x0fff_0000, 0x1001_0000);
-        let sent = sends(reached(&near, from, to), from, to);
+        let (selected, scanned) = near.reaching(from, to);
+        assert_eq!(scanned, 3, "a copy spanning two buckets is scanned once");
+        let sent = sends(selected, from, to);
         assert_eq!(sent_ids(&sent), vec![a.id, b.id, c.id], "a, b and c, once each, in carding order; d never");
         assert_eq!(
             spans(&sent),
@@ -1775,9 +1777,9 @@ mod carded_near_tests {
         let sent = carded_near(0x0fff_0000, 0x4000_1000);
         assert_eq!(sent_ids(&sent), vec![live.id], "only the live copy is sent to");
         assert_eq!(
-            visited_copied(&card_near_stats()),
-            (1, 1),
-            "the dead hits are neither visited nor copied"
+            card_near_stats(),
+            [1, 1, 18],
+            "seventeen dead hits and the live one are scanned; only the live one is visited/copied"
         );
         let entries = CARDED.lock().unwrap_or_else(|e| e.into_inner()).near.len();
         assert_eq!(entries, 1, "seventeen dead hits exceed the query-side prune's sixteen");
@@ -1815,12 +1817,10 @@ mod carded_near_tests {
         carded(&b);
         let sent = carded_near(0x10_0000, 0x1000);
         assert_eq!(sent_ids(&sent), vec![a.id], "only the copy the request overlaps");
-        let stats = card_near_stats();
-        assert_eq!(visited_copied(&stats), (1, 1), "visited and copied stay exact");
         assert_eq!(
-            stats.get(2).copied(),
-            Some(2),
-            "scanned counts both bucket candidates; visited counts only the exact one"
+            card_near_stats(),
+            [1, 1, 2],
+            "scanned counts both bucket candidates; visited/copied count only the exact one"
         );
     }
 
@@ -1835,14 +1835,14 @@ mod carded_near_tests {
         carded(&a);
         carded(&b);
         assert!(carded_near(0x20_0000, 0x1000).is_empty(), "a request in the gap reaches nothing");
-        assert_eq!(visited_copied(&card_near_stats()), (0, 0), "visited and copied both stay at zero");
+        assert_eq!(card_near_stats(), [0, 0, 0], "nothing was scanned, visited or copied");
         *b.pending.lock().unwrap_or_else(|e| e.into_inner()) = vec![(0x30_0000, 0x31_0000)];
         let sent = carded_near(0x10_8000, 0x20_9000);
         assert_eq!(sent_ids(&sent), vec![a.id], "b is fully pending and copies nothing");
         assert_eq!(spans(&sent), vec![vec![(0x10_8000, 0x11_0000)]], "a's span is cut to the request");
-        assert_eq!(visited_copied(&card_near_stats()), (2, 1), "a and b were visited, only a was copied");
+        assert_eq!(card_near_stats(), [2, 1, 2], "both were scanned/visited, only a was copied");
         assert!(carded_near(0x80_0000, 0x1000).is_empty(), "a later disjoint request adds nothing");
-        assert_eq!(visited_copied(&card_near_stats()), (0, 0), "the reader drained the counters");
+        assert_eq!(card_near_stats(), [0, 0, 0], "the reader drained all three counters");
     }
 
     /// The oracle is the old full walk: `carded_copies` and the old clamp and
@@ -1912,10 +1912,7 @@ mod carded_near_tests {
                 (visited, copied),
                 "request {from:#x}+{len:#x}: visited and copied"
             );
-            // Before the production change the reader has two elements; the
-            // sentinel lets this run and fail on the narrowing assertion
-            // instead of panicking on a missing counter.
-            let scanned = stats.get(2).copied().unwrap_or(u64::MAX);
+            let scanned = stats[2];
             assert!(
                 scanned >= stats[0],
                 "request {from:#x}+{len:#x}: scanned {scanned} is fewer than visited {}",
@@ -1940,9 +1937,9 @@ mod carded_near_tests {
         );
         assert_eq!((seen_visited, seen_copied), (expected_visited, expected_copied), "the counters add up");
         assert_eq!(
-            visited_copied(&card_near_stats()),
-            (0, 0),
-            "one more read drains what the last request added"
+            card_near_stats(),
+            [0, 0, 0],
+            "one more read drains all three counters"
         );
     }
 }
