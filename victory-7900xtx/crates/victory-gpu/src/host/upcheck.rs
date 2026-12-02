@@ -675,6 +675,12 @@ mod tests {
     /// <name>`.
     const LEN: usize = 4 << 20;
 
+    /// [`LEN`] less 4: a copy whose length is not a multiple of 16 — the shape
+    /// of run93's (`0xB585AC`). Its last piece's hashed extent ends on the hash's
+    /// step, which here is the card side's own end, 4 bytes past the copy
+    /// (T038). Its own length, so the tests that copy [`LEN`] are untouched.
+    const ODD: usize = (4 << 20) - 4;
+
     /// Title memory of our own (write-watched, or a view of a section, which
     /// is guarded), and the card copy of the title buffer it is.
     fn title(resource: usize, view: bool) -> (&'static mut [u8], usize, std::sync::Arc<Shadow>) {
@@ -740,13 +746,19 @@ mod tests {
         list.keep(&upload);
     }
 
-    /// What the card's side holds, nothing being in the air.
-    fn card(host: &Host, shadow: &Shadow) -> Vec<u8> {
-        let (held, data) = host.shared_buffer(LEN as u64).unwrap();
+    /// What the card's side holds of `shadow`, `len` bytes from its start,
+    /// nothing being in the air.
+    fn card_of(host: &Host, shadow: &Shadow, len: usize) -> Vec<u8> {
+        let (held, data) = host.shared_buffer(len as u64).unwrap();
         // SAFETY: an open list; live buffers.
-        run(host, |list| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, LEN as u64) }).unwrap();
+        run(host, |list| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, len as u64) }).unwrap();
         // SAFETY: the mapping; the copy has run.
-        unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
+        unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
+    }
+
+    /// [`card_of`] at [`LEN`], for the tests that copy that much.
+    fn card(host: &Host, shadow: &Shadow) -> Vec<u8> {
+        card_of(host, shadow, LEN)
     }
 
     /// (e) of the list in `Host::relay_card_back`'s fetch: a flight's result
@@ -800,6 +812,49 @@ mod tests {
         );
         assert_eq!(look(host), Some(0));
         assert_eq!((wrong, undone), (0, 0), "without VICTORY_FETCH_CHECK=1 most are wrong");
+    }
+
+    /// A copy whose length is not a multiple of 16: the last piece the compare
+    /// hashes ends on the hash's 16-byte step, which is the card side's own end
+    /// (`ODD.next_multiple_of(16) == 4 << 20`) and 4 bytes past the copy's
+    /// length — run93's shape, without the copy's card side being read past
+    /// itself. A write the compare flags in that piece lands it whole.
+    ///
+    /// Before T038's fix this dies in the guard of the fetch's record
+    /// (`a fetch of ... reads past the copy's ...`), because the bound was the
+    /// copy's unrounded length; after it, the piece lands and nothing past the
+    /// copy's length is merged.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_FETCH_CHECK=1 and a process of its own"]
+    fn the_tail_piece_of_an_odd_copy_is_fetched_whole() {
+        assert!(super::torn::on(), "set VICTORY_FETCH_CHECK=1: the fetch's guard is only reached with the check");
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x5555, false, ODD);
+        assert!(shadow.carded(), "the copy is in the card's memory");
+        assert_eq!(shadow.span().1, ODD as u64, "a copy whose length is not a multiple of 16");
+        // The step and the card side end together: the piece's extent is inside
+        // the allocation, and only its last 4 bytes are past the copy.
+        let pad = ODD.next_multiple_of(16);
+        assert_eq!(pad, 4 << 20, "the hash's step is the card side's end here");
+        // What the merge must leave alone, as it stands before the flight.
+        let before = card_of(host, &shadow, pad)[ODD..].to_vec();
+        let result: Vec<u8> = (0..256).map(|i| (i + 1) as u8).collect();
+        let a = host.new_list().unwrap();
+        shadow.refresh(&a, start as u64, ODD as u64);
+        shadow.gpu_writes(&a, start as u64, ODD as u64);
+        write(host, &a, &shadow, ODD - 256, &result);
+        a.close();
+        host.execute_own(&a);
+        settle_now(WHY_SYNC);
+        // The piece came down and was merged: its bytes in title memory, its
+        // extent's end untouched past the copy's length.
+        assert_eq!(title[ODD - 256..ODD], result[..], "the last piece's bytes came back into title memory");
+        let holds = card_of(host, &shadow, pad);
+        assert_eq!(holds[ODD - 256..ODD], result[..], "and are on the card");
+        assert_eq!(&holds[ODD..], &before[..], "the step past the copy's length is not merged");
+        assert_eq!(look(host), Some(0), "the at-rest check finds nothing older");
     }
 
     /// What nobody declared: a shader writes a piece through a view that was
