@@ -13,32 +13,43 @@ Evidence: `run-dirs/leotux-t017/run91-verify-{trace,audit,budget}.{log,json}`
 in world) and `run-dirs/leotux-run89/` (run89, closed normally, 26 windows). Line
 numbers of master `0981039d` in `victory-7900xtx/`.
 
+Revised after the independent review of `79eccf4d`, which found the headline
+magnitude unreproducible: the first version multiplied the blame line's
+declaration rate by the heap's piece count and divided by the
+`card compare by declaration` total, which is not a per-frame figure. §1.1 of the
+report now says why, and nothing in it divides the two.
+
 ## Findings
 
 - **The heap** is `0x88af0000 + 0xae00000` (run91) / `0x89ac0000 + 0xae00000`
   (run89/84/88) — 174.0 MiB, 2,784 pieces of 64 KiB, the same allocation T005 and
   T021 selected, and the title's descriptor/GPU heap (`vVIE`).
-- **It is the hot one for the card compare**: the only declaration of a megabyte
-  or more any blame line names in either run — *a view in a table*, **29.0 ×/frame**
-  in run91 and **17.6 ×/frame** in run89. 29 × 2,784 = **80,736 pieces = 5,291
-  MB/frame**, i.e. **62.6 % of the frame's 129,052 whole-buffer compared pieces**
-  in the run91 window that contains the sample (5,291 of 8,458 MB); 27.5 % in
-  run89's window. Cross-run range 28–63 %.
-- **What shaders actually write there**: 1.56 MB/frame median (max 5.00) in
-  ~24 pieces; 81.5 distinct 64 KiB pieces over a ~5 s window (max 165). The
-  fetched volume is a *floor* on the written set — a store that leaves the bytes
-  as they were is never fetched, and nothing counts that.
-- **Expected compare reduction**: the key's compare falls ≥99.5 % (at ten times
-  the fetched floor), and the frame's whole-buffer compare falls 62.6 % in
-  run91's window (8,458 → 3,167 MB) and 27.5 % in run89's. The residue is
-  thousands of small (<2 MB) whole-buffer declarations, not this heap.
-- **Verdict: GO for one class** — untyped `buffer_store_dword`/`_dwordx2`/
-  `_dwordx4` through a descriptor the code names — **conditional on a class
-  census as T008's first step**, because *which* instruction class produces this
-  heap's writes is measured by nothing in either run. NO-GO in the same ticket for
-  typed/format stores, byte/short and atomics, image stores, raw-address stores.
-- **T008 is justified** on that verdict, and not as a journal built without the
-  census.
+- **It is the only declaration of a megabyte or more** any blame line names in
+  either run — *a view in a table*, **29.0 declarations/frame** in run91 and
+  **17.6** in run89. Each declaration is the whole copy.
+- **The magnitude is bracketed, not measured.** 29.0 × 2,784 = 80,736 pieces
+  (5,291 MB) is a *pre-join upper bound* on the key's declared span; the floor is
+  one span (2,784 pieces, 174 MB). The frame's every-line count of compared
+  pieces never exceeds 45,101 (run91) / 48,578 (run89), and the product exceeds
+  that — which is itself the proof that the bound cannot be read as a measurement.
+- **No share of the frame is quotable.** CARD_KINDS (drained inside the
+  five-second gate) and CARD_STATS[2] (drained every line) have the same
+  increments but different drain cadences and a frame count reset per line; their
+  ratio in one window runs 1.00–19.16 (run91, median 4.58 over twelve windows) and
+  1.15–13.21 (run89, median 5.09 over nineteen). Neither is a per-frame total to
+  divide by; the pin at 41,843–41,924 is within 0.4 % of 15 × 2,784 = 41,760, a
+  cadence shape of the same kind and not a capacity ceiling.
+- **What shaders actually write there**: 1.56 MB/frame (median) in ~24 pieces in
+  run91; 3.42 MB/frame in ~52 pieces in run89; distinct fetched pieces per ~5 s
+  window 81.5 (run91) and 121 (run89). A store that leaves the bytes unchanged is
+  never fetched, so these are floors.
+- **Verdict: conditional GO for one class** — untyped `buffer_store_dword`,
+  `_dwordx2`, `_dwordx3`, `_dwordx4` through a descriptor the code names. It is a
+  GO on mechanism and access, **not on a measured win**: the per-key compare census
+  and the store-class census come first. NO-GO in the same ticket for typed/format
+  stores, byte/short and atomics, image stores, raw-address stores.
+- **T008 is justified only as that conditional ticket**, with the per-key compare
+  census ahead of the journal.
 
 ## Store-class coverage, briefly
 
@@ -47,10 +58,11 @@ MUBUF stores and atomics (declared per view via `stored_views`, whole-buffer
 within a view — the residual this ticket prices); typed MUBUF
 `buffer_store_format_*` (lowered); MTBUF `tbuffer_store_format_*` (**refused** by
 the lowering, so such a shader is dropped, not mis-written); image stores (a
-separate texture path, invisible to the buffer declaration today either); raw
-`global_store_*`/`s_store_*` through `crate::memory`, gated per page by an
-`ALLOW_UNORDERED_ACCESS` copy + `watch::writes`; and `stored_views = None` as the
-fail-closed floor.
+separate texture path, invisible to the buffer declaration today either);
+`ds_write_*` (lowered to the host's LDS, reaching no copy of ours, with GDS
+refused); raw `global_store_*`/`s_store_*` through `crate::memory`, gated per page
+by an `ALLOW_UNORDERED_ACCESS` copy + `watch::writes`; and `stored_views = None`
+as the fail-closed floor.
 
 Also recorded: `stored_views` counts MTBUF stores (`emit/mod.rs:1013`) although
 the lowering refuses them (`lower.rs:12950`) — that branch is dead, and T008 must
@@ -58,16 +70,16 @@ not read it as MTBUF coverage.
 
 ## Measurement caveats found
 
-- **Two counters printed in the same census block disagree.** CARD_KINDS
-  ("card compare by declaration") reads 129,052 in run91's 06:30:33 window while
-  CARD_STATS[2] ("pieces compared on the card") reads 33,587. CARD_STATS[2] also
-  pins at 41,843–41,924 in ten windows across the two runs (the compare's results
-  capacity) while CARD_KINDS moves from 24,128 to 346,735. The report uses
-  CARD_KINDS only, the figure `scripts/frame_budget.py` parses. Which counter is
-  wrong is not established here; it should not be rediscovered.
+- The `card compare by declaration` line is **not** pieces per frame: its counter
+  accumulates for five seconds while the divisor is the frames since the last
+  printed line. Only ratios inside one line are quoted from it.
+- The every-line `CARD_STATS[2]` figure is the only per-frame total candidate, and
+  it pins at 41,843–41,924 (within 0.4 % of 15 × 2,784) — the same cadence shape,
+  not a capacity limit.
 - The declaration rate is a five-second `wide_write` sample of a drifting
-  quantity (29.0 in a run with 2.0× the copies of the 17.6 one), so only
-  per-window shares are quoted.
+  quantity: 29.0 in run91 against 17.6 in run89, and run89 is the *heavier*
+  workload (7,040 title copies a frame against 4,743), so it is a per-frame rate,
+  not a session average.
 - run91 crashed (T034's guard bug) after 2 m 03 s; all compare windows are before
   the crash and its verifier had zero disagreements.
 
@@ -80,6 +92,5 @@ write still reaches title memory through the fetch and the landing.
 
 ## Pending
 
-- Orchestrator: T007 stays open in `TODO.md` until this report is reviewed; T008
-  should be queued with the class census as its first deliverable if the verdict
-  is accepted.
+- Orchestrator: T007 stays open in `TODO.md` until this revision is re-reviewed;
+  T008 stays conditional on its two censuses.

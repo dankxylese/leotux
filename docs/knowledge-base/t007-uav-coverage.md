@@ -17,14 +17,17 @@ Line numbers are of `0981039d` in `victory-7900xtx/`.
 **Short answer.** The hot heap is `0x88af0000 + 0xae00000` (run91), the same
 174.0 MiB `MEM_MAPPED` allocation T005 and T021 selected. It is declared written
 **as a whole, 29.0 times a frame** in run91 (17.6 in run89) — the only
-declaration of a megabyte or more either run's log names — and that is **80,736
-of the frame's 129,052 whole-buffer compared pieces: 62.6 % of the frame's card
-compare in the window that contains the sample** (5,291 of 8,458 MB); 27.5 % in
-run89's window. Shaders are measured to write about **1.6 MB a frame** of it.
-**GO for one store class** — untyped `buffer_store_dword`/`_dwordx2`/`_dwordx4`
-through a descriptor the code names — **conditional on a one-line class census
-as T008's first step** (§7). Not GO in the same ticket for typed/format stores,
-atomics, image stores or raw-address stores.
+declaration of a megabyte or more either run's log names. Those declarations are
+worth up to **80,736 pieces of declared span a frame (5,291 MB)** — but that is a
+**pre-join upper bound, not the compare's cost**: the frame's own every-line count
+of compared pieces never exceeds 45,101 in run91 (48,578 in run89), and the
+per-declaration census cannot be divided by it (§1.1). What shaders actually
+write there is measured: **1.6 MB a frame** in run91 (3.4 MB in run89).
+**Conditional GO for one store class** — untyped
+`buffer_store_dword`/`_dwordx2`/`_dwordx3`/`_dwordx4` through a descriptor the
+code names — with the class census **and** a per-key compare census as T008's
+first step (§7), because nothing in either run sizes the win. Not GO in the same
+ticket for typed/format stores, atomics, image stores or raw-address stores.
 
 ## 1. The heap, and why it is the hot one
 
@@ -38,27 +41,37 @@ memory in both runs: `host copies in the card's memory: 1 copies 174 MB`.
 
 **Heat, as the compare sees it.** `wide_write` (`host.rs:3318`) counts every
 declaration of a megabyte or more, keyed by range and by what declared it, and
-`log_blame` (`host.rs:3392-3412`) prints it divided by the window's frames. Over
-both runs the only range of a megabyte or more any blame line names is this heap:
+`log_blame` (`host.rs:3392-3412`) prints it divided by the frames of its own
+drain. Over both runs the only range of a megabyte or more any blame line names
+is this heap:
 
-| run | line | declared | by | window's whole-buffer compare |
+| run | line | range | declared by | rate |
 | --- | --- | --- | --- | --- |
-| run91 | 06:30:31.9 | `0x88af0000+0xae00000` | a view in a table, **29.0 ×/frame** | 129,052 pieces, 8,457.6 MB (06:30:33.9, 2.1 s later) |
-| run89 | 17:24:21.8 | `0x89ac0000+0xae00000` | a view in a table, **17.6 ×/frame** | 178,333 pieces, 11,687.3 MB (17:24:19.7, 2.1 s earlier) |
+| run91 | 06:30:31.9 | `0x88af0000+0xae00000` | a view in a table | **29.0 declarations/frame** |
+| run89 | 17:24:21.8 | `0x89ac0000+0xae00000` | a view in a table | **17.6 declarations/frame** |
 
-29.0 × 2,784 = **80,736 pieces = 5,291 MB/frame** — 62.6 % of the pieces and of
-the MB in the run91 window; 17.6 × 2,784 = 48,998 pieces = 3,211 MB — 27.5 % in
-run89's. Both are single samples of a drifting rate (`wide_write`'s table is
-drained every five seconds), so the honest range across two runs is **28–63 % of
-the frame's whole-buffer compare for one allocation**. The sampled run91 window is
-not an outlier among world windows — the median of the 12 windows with any compare
-at all is 129,828 pieces, and 80,736 is 62.2 % of that — but a share cannot be
-carried across all 20 windows, because the 20-window median `frame_budget.py`
-prints (70,956) also counts 8 menu windows at 0. The per-window share is the only
-form that is true.
+Each declaration is the whole copy — the range the line names is exactly the
+copy's span, so each is 2,784 pieces of declared span. 29.0 × 2,784 = **80,736
+pieces, 5,291 MB a frame**; 17.6 × 2,784 = 48,998 pieces, 3,211 MB. Two things
+keep that product from being the compare's cost, and both are measured:
 
-Three independent sources agree on the same conclusion, and none of them is this
-census:
+1. **Declarations are not ranges.** All of a copy's overlapping declarations in
+   one submission are joined into one span before a compare is built
+   (`host.rs:5170-5182`), so a plan may hash the copy once for several
+   declarations. How many ranges the 29 declarations become is not in any trace.
+2. **The every-line counter contradicts the product.** The number of pieces the
+   compare actually takes is printed every line (`host copies in the card's
+   memory`, `CARD_STATS[2]`): in run91 it never exceeds **45,101** a frame
+   (48,578 in run89) and pins at **41,843–41,924**. 80,736 is 1.8× that.
+
+So 80,736 pieces / 5,291 MB is an **upper bound on the key's declared span, not
+a measurement of what the compare hashes**, and it cannot be divided by a
+per-frame total to give a share (§1.1). What it does establish is the object: one
+allocation, the only one of a megabyte or more, declared decades of times a frame
+as a whole, against a frame whose entire compare is on the order of 10⁴ pieces.
+
+Three independent sources say the same thing, and the last of them names the
+join that makes a declaration unlike a compare pass:
 
 - `shadow.rs:4185-4192` (why a snapshot is grown rather than re-copied): *"the
   world declares overlapping views of its 174 MB heap dozens of times, from
@@ -76,6 +89,39 @@ census:
 T021's numbers (23.8 refreshes/frame, 9.0 ms, 22,008 blocks walked) are the CPU
 side of the same 174 MiB and a different cost. Nothing here adds to them; the two
 sides share only the address and the piece size.
+
+### 1.1 Why no share can be quoted
+
+`CARD_KINDS` (`card compare by declaration`) and `CARD_STATS[2]` (`host copies in
+the card's memory`) are incremented at the *same* two sites with the *same*
+quantity (`r.span.pieces`, `host.rs:5459-5460`, `host.rs:5926-5927`), so they
+measure one thing. They are drained at different cadences: `card_stats()` is
+taken before the five-second gate (`host.rs:10984`) and `card_kinds()` inside it
+(`host.rs:11091`), and both are divided by `frames`, which is reset at every
+printed line (`host.rs:10868-10882`). Their ratio in one window therefore ranges
+from **1.00 to 19.16** across run91's twelve windows with data (median 4.58) and
+from **1.15 to 13.21** across run89's nineteen (median 5.09) — not a constant, so
+neither can be scaled to the other, and at least one of them is wrong as a
+per-frame figure.
+
+Three consequences fix this ticket's language:
+
+- the `card compare by declaration` figures (129,052 etc.) are **not** a
+  per-frame total and are not used as one here; only their *ratios* inside one
+  line (left-out declarations against declared ones) are quoted;
+- the every-line `CARD_STATS[2]` figure is the only candidate for a per-frame
+  total, so **the key's share of the frame's compare is unmeasured**;
+- the pin at 41,843–41,924 is within 0.4 % of **15 × 2,784 = 41,760**, the shape
+  a whole-heap-sized range makes in an accumulation of about fifteen frames. That
+  is consistent with the heap costing the compare *one to a few* heap spans a
+  frame after joining, not 29 — but it is an inference from a coincidence and is
+  not used as a number here.
+
+The one form that is true is a bracket: the key costs the compare **at least one
+span (2,784 pieces, 174 MB) and at most its declared span (80,736 pieces,
+5,291 MB) per frame**, and the frame's whole compare is at most 45,101 pieces
+(run91). Sizing the key inside that bracket is a counter, not an argument —
+part of T008's first step (§7).
 
 ## 2. What a declaration is, and what the compare does with it
 
@@ -104,7 +150,9 @@ consequences fix this whole ticket:
    reading the range's bytes and writing one result dword per piece; the hashes
    it compares against are 16 bytes a piece (`shadow.rs:597-602`). Declarations
    of one copy are joined inside a submission but not across submissions, so
-   the heap's 29 declarations cost 29 dispatches over 174 MB each.
+   the heap costs, per frame, between one dispatch over 174 MB (if the
+   declarations fall in one submission) and 29 — the number of joined ranges is
+   not in any trace (§1.1).
 
 `CARD_KINDS` (`shadow.rs:558-572`) is the census: [0] pieces compared under
 declarations that reach the end of their copy, [1] under spans that end inside
@@ -126,13 +174,13 @@ this ticket.
 | 5 | `buffer_atomic_*` — add/and/or/xor/smin/smax/umin/umax/swap/cmpswap | yes | same view | same as 1 |
 | 6 | `image_store`, `image_atomic_*` into a texture whose bytes lie in this allocation | only if a texture view's memory is a page of it | the *texture* path (`resource::host_copy`, `texture::upload_from`), not the buffer's | **not covered by the buffer declaration at all** — today either |
 | 7 | `global_store_*` / `global_atomic_*` and `s_store_*`, raw 40-bit address (`SLOT_MEMORY`) | yes, gated | `Lower::memory_flat` (`lower.rs:4095-4180`) when the address traces to `MEMORY`; a `global_store_*` whose address comes from a root parameter, or a `flat_store_*` without the `global_` prefix, is refused (`lower.rs:2564-2569`, `lower.rs:6534`). `crate::memory` (`memory.rs:1-60`) places a page only if `watch::writes` accepts it and the copy's resource has `ALLOW_UNORDERED_ACCESS` (`memory.rs:298-330`); pages of buffers whose results come back are declared per page (`memory.rs:776-793`) | per page, through `gpu_writes` on that page |
-| 8 | `ds_write_*`, LDS/GDS, and `buffer_*` with the `lds`/`tfe` bit | no | the lowering refuses the access (`lower.rs:12953-12957`) | n/a |
+| 8 | `ds_write_*` (LDS), and `buffer_*` with the `lds`/`tfe` bit | no | `ds_write_*` is **lowered**, to the host's LDS (`lower.rs:6031-6300`); a global-data-share access is refused (`if *gds { return Err("GDS") }`, `lower.rs:6044-6046`), and a buffer access with the `lds` or `tfe` bit is refused (`lower.rs:12947-12949`) | n/a — LDS and GDS reach no copy of ours |
 | 9 | VGPR spill / scratch stores | no | scratch memory, not title memory | n/a |
 | 10 | an instruction the decoder does not name, or a store whose descriptor is fetched, a phi, per-lane or select | anywhere | `stored_views` is `None` (`emit/mod.rs:1045-1050`) ⇒ **every** view the shader names is declared | fail-closed, whole |
 | 11 | a title buffer copy done **on** the card (`place::Placed`) | yes | `batch.placed` → `shadow.placed_copy` (`host.rs:6772-6773`): the destination's bytes are known, not compared | exact (bytes known) |
 | 12 | the host's own writes: fills, landings, `VICTORY_EXACT_BACK` puts; the title's CPU stores through the guards; kernel/DirectStorage writes | yes | `titlewrite`, `land`, `watch` (`kernel_written`, 0 seen in both runs) | n/a — not shader writes |
 
-Classes 1–5 are one mechanism in the translator: a MUBUF access names a
+Classes 1–3 and 5 are one mechanism in the translator: a MUBUF access names a
 descriptor, `resource::Resources::descriptors` records the site, and
 `stored_views` turns those sites into `(root parameter, table dword offset)`
 pairs — or into `None` when it cannot. Class 6 is a different object graph;
@@ -151,16 +199,18 @@ stores are handled.
 **What is exact.** Which *views* a shader's code can store through. A view the
 code cannot store through is not declared, and its pieces are not hashed:
 `VICTORY_CARD_COMPARE_NARROW` is on by default (`draw.rs:4901-4908`) and the
-census says so on every compare line. It engages: run91's 20 windows give a
-median **87 declarations/frame left out (2.7 MB), max 418 (4,801 MB)**; run89
-156.5 (1,056 MB), max 389 (5,235 MB).
+census says so on every compare line. It engages, and the same census line
+shows it — read as relative sizes only, since that line carries the cadence
+mismatch of §1.1: run91's 20 windows give a median **87 declarations left out
+(2.7 MB), max 418 (4,801 MB)**; run89 156.5 (1,056 MB), max 389 (5,235 MB).
 
 **What is coarse, and is this ticket's whole subject.** Inside a view the code
 *does* store through, the declaration is the view's span. For a root view there
 is no size at all, and for a table view of the whole buffer the span is the
 buffer. Both set `whole = true`. So a pass that binds a whole-heap UAV view and
-stores four bytes into it costs 2,784 hashed pieces, and the world does that
-29 times a frame.
+stores four bytes into it declares 2,784 pieces, and the world makes 29 such
+declarations a frame — before the per-submission join, which is what the compare
+actually pays.
 
 **What is deliberately generous.** `may_write` (`draw.rs:4910-4929`) treats a
 descriptor within eight dwords of a named one as stored through, because the
@@ -203,7 +253,9 @@ hashed. Every rule below is a way to be silently wrong, and each must hold:
    lists, so a marks buffer written by those lists is ordered before it; the
    clear of the marks the compare consumed must be inside the same list, after
    the reads, or a piece marked between the compare and the clear is lost. This
-   is the same class of error T021 §7.2 forbids for the CPU-side dirty set.
+   is the same class of error T021 §7.1 forbids for the CPU-side dirty set
+   (a note that lands after the asking is picked up by the next refresh, never
+   lost to the clear).
 6. **The escape hatches stay.** `VICTORY_CARD_COMPARE_NARROW=0` restores the
    older rule, `VICTORY_WRITE_SKIP=0` declares every view of every shader (fixed
    as a dead switch in `4f8860ce`), and `stored_views = None` still declares
@@ -211,48 +263,61 @@ hashed. Every rule below is a way to be silently wrong, and each must hold:
 
 ## 6. Expected compare reduction
 
-One key, both runs, in the pieces and MB the census prints. The cost being
-removed is 29 compare dispatches a frame, each reading the heap's 174 MB:
+Two measured quantities bracket it, and no third one closes the bracket:
 
-| | run91 | run89 |
-| --- | ---: | ---: |
-| declarations of the heap per frame | 29.0 | 17.6 |
-| pieces hashed for it per frame | **80,736** | **48,998** |
-| MB hashed for it per frame | **5,291** | **3,211** |
-| its share of the window's whole-buffer compare | **62.6 %** | **27.5 %** |
-| what shaders actually wrote (measured floor, fetched) | 1.56 MB/frame in ~24 pieces (median; max 5.00 MB) | not separated by key |
-| distinct pieces fetched over a ~5 s window | 81.5 (median), 165 (max) | — |
+| per frame | run91 | run89 | source |
+| --- | ---: | ---: | --- |
+| whole-heap declarations | 29.0 | 17.6 | blame line (per-frame denominator) |
+| declared span of those declarations (ceiling) | **80,736 pieces, 5,291 MB** | **48,998 pieces, 3,211 MB** | 29.0 (17.6) × 2,784 |
+| one span, i.e. the floor if joining takes the declarations to one range | 2,784 pieces, 174 MB | 2,784 pieces, 174 MB | the copy's span |
+| pieces the frame's compare actually took | ≤ 45,101 (pin 41,843–41,924) | ≤ 48,578 (pin 41,843–41,924) | `CARD_STATS[2]`, every line |
+| pieces the key's shaders were found to have **written** (floor) | 1.56 MB in ~24 pieces (median; max 5.00 MB) | 3.42 MB in ~52 pieces (median; max 5.41 MB) | `traffic`, per copy |
+| distinct pieces fetched for it over a ~5 s window | 81.5 (median), 165 (max) | 121 (median), 158 (max) | same |
 
-The floor is a floor: a store that leaves the bytes as they were is not fetched,
-so the pieces *written* exceed the pieces *differed*. Nothing in either trace
-counts written-but-identical pieces. Even so, the bound is wide enough to be
-decisive: at **ten times** the fetched floor — 240 pieces, 15.7 MB — the key's
-compare falls by **99.7 %**, and the frame's whole-buffer compare falls from
-8,458 MB to 3,167 MB (−62.6 %) in run91's window and from 11,687 MB to 8,476 MB
-(−27.5 %) in run89's.
+**What is being removed is the span minus what was written.** The compare hashes
+a whole span to find the pieces in the last two rows; a complete journal replaces
+that with the written pieces themselves. Wherever the key sits in
+[2,784, 80,736] pieces, its compare falls to a floor of **24 pieces (run91)** or
+**52 (run89)** — **≥98 %** of the key's own compare even if it costs only one
+span (24 of 2,784; 52 of 2,784), and **≥99.8 %** if it costs the whole ceiling.
 
-What is left is not this heap: it is thousands of small whole-buffer
-declarations. The largest per-(start,len) compare keys printed in run91 are
-0.65–1.84 MB/frame each (the descriptor ranges and 640 KB copies), and the
-counters name 523 distinct compared ranges in one window. A journal for this
-class would cover those too, one view at a time, but no census sizes their
-written fraction.
+**What cannot be quoted is the frame-level reduction**, because the key's share
+of the frame is unmeasured (§1.1): the frame's compare takes at most 45,101
+pieces (run91) / 48,578 (run89) a frame, and whether the key is 2,784 of those or
+41,900 is exactly what no counter answers. A journal landed without that number
+cannot show that it removed anything measurable — hence the two censuses in §7.
+
+The written floor is a floor in the other direction too: a store that leaves the
+bytes as they were is not fetched, so the pieces *written* exceed the pieces
+*differed*, and nothing in either trace counts written-but-identical pieces. The
+journal's size is therefore bounded above by the same ceiling the compare's cost
+is.
 
 **Cost side.** One mark per store site, in the same list as the store. The number
-of shader stores into this heap is unmeasured (only its result volume is, §8.3);
+of shader stores into this heap is unmeasured (only its result volume is, §8.4);
 the shape of what does land is measured and is dominated by single dwords —
 `landed per frame: 125 pieces, 122 with a new byte; of their 1060 pages of 4 KiB
 390 with a new byte (1.5 MB), 0.8 MB in blocks of 32 bytes with one, 0.67 MB put
 as dwords` (run91, all copies). The only figure on record for what the compare
 costs the card is `5f775e49`'s: **5–10 ms of the card's frame at 41,919 pieces
-(2.56 GiB)**, in a lighter trace. Scaling that to run91's 8,458 MB window is
-about 15–31 ms/frame and is an **extrapolation across workloads**, not a measurement;
-run91's own card clock line cannot attribute the compare.
+(2.56 GiB)**, in a lighter trace — and note that its 41,919 is the same order as
+run91's every-line pin, which is corroboration that a frame's compare is on the
+order of 10⁴ pieces and not 10⁵. Scaling those milliseconds to run91's workload
+is an **extrapolation across workloads**, not a measurement; run91's own card
+clock line cannot attribute the compare.
 
 ## 7. Verdict
 
-**GO — one class: untyped `buffer_store_dword`, `_dwordx2`, `_dwordx3`,
-`_dwordx4` through a descriptor the code names (root or table view).**
+**Conditional GO — one class: untyped `buffer_store_dword`, `_dwordx2`,
+`_dwordx3`, `_dwordx4` through a descriptor the code names (root or table
+view).**
+
+It is a GO on *mechanism and access*, not on a measured win: the mechanism is
+small, the class is already identified by the translator, and the object it would
+narrow is the only declaration of a megabyte or more in either run. It is
+**conditional** because neither the class's share of this heap's writes nor the
+heap's share of the frame's compare is measured — the two censuses in conditions
+1 and 2 come first, and a T008 that skips either cannot show a net gain.
 
 Grounds:
 
@@ -261,29 +326,33 @@ Grounds:
 - the byte offset already exists as an SSA value at the store
   (`lower.rs:13005-13100`), so the mark is one extra write of a value the shader
   has, not a new index computation;
-- the streamed piece of the comparison fits the existing barrier and ordering
-  (§5.5), and the compare list is already ours;
-- the measured object is large: 5.3 GB/frame of card reads for one allocation,
-  62.6 % of the frame's whole-buffer compare in the window that contains the
-  sample, and the written volume is two to three orders of magnitude smaller.
+- the streaming piece fits the existing barrier and ordering (§5.5), and the
+  compare list is already ours;
+- the object is the largest single declaration there is: 29.0 whole-copy
+  declarations a frame against a written floor of 24 pieces — two to three orders
+  of magnitude between the declared span and the bytes that were found changed,
+  at either end of the [2,784, 80,736]-piece bracket of §6.
 
 **Conditions, in order.**
 
-1. **The class's share of the heap's actual writes is unmeasured, and must be
-   counted before anything else is built.** If the 29 declaring shaders write
-   through typed stores or atomics, this class covers nothing and the compare is
-   unchanged. The cheapest census is one line: carry the instruction class in
-   `stored_views` (it is already walking those instructions,
-   `emit/mod.rs:1004-1017`) and print it beside `wide_write`'s entry. This is
-   T008's first step, and a T008 that skips it cannot show engagement.
-2. **Per-stage completeness, not per-shader.** A pipeline is journaled only when
+1. **A per-key compare census, before any production change.** `CARD_STATS[2]` is
+   not keyed by copy and `CARD_KINDS` is not a per-frame figure (§1.1), so the
+   key's pieces per frame — and therefore the size of the win — must be counted:
+   one u64 per (copy, frame line) in `card_before`'s plan, printed beside
+   `wide_write`'s entry. Without it, "the compare fell" cannot be shown.
+2. **A store-class census.** If the 29 declaring shaders write through typed
+   stores or atomics, this class covers nothing and the compare is unchanged. The
+   cheapest census is one line: carry the instruction class in `stored_views` (it
+   is already walking those instructions, `emit/mod.rs:1004-1017`) and print it
+   beside `wide_write`'s entry.
+3. **Per-stage completeness, not per-shader.** A pipeline is journaled only when
    every stage that stores through the view was instrumented (§5.1).
-3. **Fallback measured, not assumed.** The fraction of declarations that fall
+4. **Fallback measured, not assumed.** The fraction of declarations that fall
    back to whole must be reported per frame; the design must be shown to win at
    the measured rate, as T021 §4.1 required for the CPU-side index. Mapping
    activity is high (895 views/s mapped, 526 unmapped, 70,349 alive in run91),
    so a fallback that fires often is a live possibility.
-4. **Equality and no-miss tests before any runtime run**: over random store
+5. **Equality and no-miss tests before any runtime run**: over random store
    sequences the journaled compare must fetch the same pieces as the whole-span
    compare, and a piece stored with the bytes unchanged must still be visited.
 
@@ -302,70 +371,90 @@ Grounds:
 - **raw-address stores (class 7)** — already gated per page by `memory.rs` and
   declared per page; a store-side journal would have to reproduce that gate.
 
-**T008 is justified** on this verdict, with condition 1 as its first deliverable.
-It is not justified as "implement a GPU write journal" without the class census:
-the mechanism is cheap and the object is large, but which instruction class
-produces the heap's writes is the one thing neither run measures.
+**T008 is justified only as that conditional ticket**: mechanism chosen, class
+restricted, and the two censuses as its first deliverables. It is not justified as
+"implement a GPU write journal for one covered store class" with the win already
+sized — nothing in either run sizes it, and the review of this report is what
+established that.
 
 ### The cheapest falsifiable checks, in order
 
-1. **Class census** — one ordinary approved run with the class carried in
+1. **Per-key compare census** — one u64 per (copy, frame line) beside the plan,
+   printed per frame. It sizes the win and is what makes any later claim
+   falsifiable; without it T008 cannot show a reduction it did not assume.
+2. **Class census** — one ordinary approved run with the class carried in
    `stored_views` and printed for the ≥1 MB declarations. Falsifies the GO if
    untyped dword stores are not the dominant class for this heap.
-2. **Unit equality** — random store sequences through one view, journaled versus
+3. **Unit equality** — random store sequences through one view, journaled versus
    whole-span: same fetched pieces, and strictly fewer compared pieces at least
    once.
-3. **No-miss on identical bytes** — a store that rewrites the same bytes must
+4. **No-miss on identical bytes** — a store that rewrites the same bytes must
    still be visited (the compare cannot tell it wrote nothing); assert the piece
    is in the journal.
-4. **Fallback** — a shader whose `stored_views` is `None`, a class-2 store, and a
+5. **Fallback** — a shader whose `stored_views` is `None`, a class-2 store, and a
    cached pre-instrumentation shader must each produce a whole declaration; the
    compare must then equal today's block for block.
-5. **Ordering** — a mark written by a submission's list must be visible to that
+6. **Ordering** — a mark written by a submission's list must be visible to that
    submission's compare, and a mark written after the compare must not be
    cleared by it.
-6. **Replay** — 29 declarations × 2,784 pieces with the measured 24–81 dirty
-   pieces, through both paths, reporting pieces and ns; it must beat the whole
-   span at the measured fallback rate.
-7. **Runtime A/B is not this ticket's** — T008's text puts net-GPU validation in
+7. **Replay** — the measured bracket (one 2,784-piece span to the 80,736-piece
+   ceiling) with the measured written floor (24 pieces run91, 52 run89), through
+   both paths, reporting pieces and ns at each end; it must beat the whole span at
+   the measured fallback rate and at the measured key size, not at an assumed
+   one.
+8. **Runtime A/B is not this ticket's** — T008's text puts net-GPU validation in
    T018, and T017's protocol plus the user's separate green light govern it.
 
 ## 8. What cannot be counted, and the smallest counters that would
 
-1. **Which instruction class writes this heap.** No counter keys stores by class
-   or by view. The one-line extension in §7.1 closes it.
-2. **Two census figures printed side by side disagree.** `card compare by
-   declaration` (CARD_KINDS) and the neighbouring `host copies in the card's
-   memory` line (CARD_STATS[2], "pieces compared on the card") are not the same
-   quantity, as their doc comments claim. In run91's 06:30:33 window they read
-   129,052 and 33,587. The CARD_STATS figure also pins at 41,843–41,924 in ten
-   windows across the two runs (three in run91, seven in run89) — the compare's
-   results capacity — while CARD_KINDS moves freely from 24,128 to 346,735. This
-   note uses CARD_KINDS only — the figure `scripts/frame_budget.py:45-51` parses
-   and the one the switch's own commit documents. Which counter is wrong and why
-   is not established here; it does not move the decision, but it should not be
-   discovered again by the next ticket.
-3. **Pieces actually written.** `traffic` counts what was *fetched* (differed),
+1. **The key's pieces per frame.** This is the number the whole decision turns
+   on and no counter answers it. The two candidates are both unusable (§1.1);
+   one u64 per (copy, frame line) taken where `card_before` builds the plan
+   (`host.rs:5188-5205`) and printed beside `wide_write`'s entry closes it. It is
+   T008's first deliverable, ahead of the journal.
+2. **Which instruction class writes this heap.** No counter keys stores by class
+   or by view. The one-line extension in §7.2 closes it.
+3. **Why the two census figures disagree.** `card compare by declaration`
+   (`CARD_KINDS`) and `host copies in the card's memory` (`CARD_STATS[2]`,
+   "pieces compared on the card") are incremented at the same two sites with the
+   same quantity (`host.rs:5459-5460`, `host.rs:5926-5927`), but they are drained
+   at different cadences — `card_stats()` before the five-second gate
+   (`host.rs:10984`), `card_kinds()` inside it (`host.rs:11091`) — and both are
+   divided by a `frames` count that is reset at every printed line
+   (`host.rs:10868-10882`). Their ratio in one window runs 1.00–19.16 in run91
+   (median 4.58 over twelve windows) and 1.15–13.21 in run89 (median 5.09 over
+   nineteen), so it is not a constant that could be corrected for; CARD_KINDS[0]
+   itself ranges 2,278–346,735 across run91's twenty windows. Neither figure
+   is used as a per-frame total here; only ratios inside one line are quoted.
+   The pin at 41,843–41,924 is within 0.4 % of 15 × 2,784 = 41,760 — the shape a
+   whole-heap-sized range makes in an accumulation of about fifteen frames, i.e.
+   a cadence artefact of the same kind, not a capacity ceiling.
+4. **Pieces actually written.** `traffic` counts what was *fetched* (differed),
    not what was stored; a store that changes nothing is invisible. The fetched
    volume is therefore a floor on the journal's size, and the true written set is
-   between 24 and "as many as today", unmeasured inside that.
-4. **A per-declaration compare time.** The card's clock line attributes nothing,
+   between that floor (24 pieces run91, 52 run89) and "as many as the span", with
+   nothing measuring where inside.
+5. **A per-declaration compare time.** The card's clock line attributes nothing,
    and the compare is inside the same queue as everything else. A counter beside
    the compare list's fence would price it; the 5–10 ms figure in §6 is another
    workload's.
-5. **This allocation's share of the fetched pieces.** `traffic` is per copy and
-   does separate the heap (81.5 pieces/window), but CARD_KINDS[2]/[3] is not
-   keyed by range, so "174.7 pieces fetched under whole declarations" cannot be
-   split between this heap and the rest.
+6. **This allocation's share of the fetched pieces.** `traffic` is per copy and
+   does separate the heap (81.5 distinct pieces a window in run91, 121 in run89),
+   but the every-line compare counters are not keyed by range, so how much of the
+   frame's compare and of its fetches this heap owns cannot be read.
 
 ## 9. Limits
 
+- **The magnitude is bracketed, not measured.** The key's declared span (80,736
+  pieces / 5,291 MB a frame in run91) is an upper bound on its compare cost and
+  its single-span cost (2,784 pieces / 174 MB) a lower one; no counter places it
+  inside. Every statement about the win in this note is conditional on T008's
+  per-key census.
 - **Two samples, two runs, five seconds each.** The declaration rate is a
   five-second count of a drifting quantity: 29.0 in run91 against 17.6 in run89,
   and run89 is the *heavier* workload (7,040 title copies a frame against 4,743,
-  27.6 submissions against 19.8), so the rate does not follow the workload. The
-  share of the frame's compare is quoted per window; 28–63 % is the honest
-  cross-run bound.
+  27.6 submissions against 19.8), so the rate does not follow the workload. Both
+  rates are per-frame under their own denominator; neither is a session average.
 - **run91 crashed** (T034's guard bug) 2 m 03 s in. Its compare windows are all
   before the crash and its verifier had zero disagreements, but it is a short
   window of a scene, not a session.
@@ -373,7 +462,7 @@ produces the heap's writes is the one thing neither run measures.
   reads. Whether it moves a frame depends on the card's bandwidth headroom and on
   what else runs in the same queue — T018's question.
 - **The class choice is a bet on the measured shape, not on the class mix.**
-  §7.1 is what turns it into a measurement.
+  §7.2 is what turns it into a measurement.
 - **Nothing here touches the CPU-side cycle** of T005/T021/T006, and the GPU
   journal does not replace it: a shader write still arrives in title memory
   through the fetch and the landing, which the guards and the journal never see.
