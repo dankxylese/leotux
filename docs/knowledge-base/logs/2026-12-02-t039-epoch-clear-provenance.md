@@ -1,8 +1,9 @@
 # T039: the epoch premise lapse, and the provenance that names it
 
-Lane state: **production-ready** (design → seams → tests → implementation; the
-orchestrator runs focused GREEN and the full serial gate next — this is not a
-GREEN claim).
+Lane state: **production-ready + T5 fixture fix** (design → seams → tests →
+implementation → slot reset; the orchestrator runs focused GREEN and the full
+serial gate next — this is not a GREEN claim, and the next rate-1 run is
+correctness-only, §13).
 
 Branch `leotux-t039-epoch-clear-provenance`, worktree
 `worktrees/t039-epoch-clear-provenance`, base `2aca0f88` (T034+T035+T010+T037, no
@@ -266,9 +267,11 @@ the added fields on the existing line — measured against these tests.
 | `56e774de` | `Why::FaultOpened`, the variant that exists | none (tests) |
 | `cd196ea7` | §6, the measured compile blocker | none (docs) |
 | `b5eb4482` | **the implementation**: marker, capture, report, line, declaration | production provenance, no decision changed |
-| this commit | §10, state `production-ready` | none (docs) |
+| `0adade46` | §10–§11, state `production-ready` | none (docs) |
+| `f16fc711` | T5 forgets its slot before the `None` read — **the last commit that changes code** | none: `cfg(test)`, one zeroing store |
+| this commit | §11's audit of T5, §13, the state line | none (docs) |
 
-Measure the branch head; only this log's wording follows `b5eb4482`.
+Measure the branch head; only this log follows `f16fc711`.
 
 Files touched, and nothing else: `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
 `victory-7900xtx/crates/victory-gpu/src/shadow.rs`, this log. `git diff --check`
@@ -360,10 +363,13 @@ target — metadata only: nothing is linked and no test ran (the `.exe` in
    (slot 0) and the assertion reads `Unknown` instead of `None`. Each marked
    block has a 1/8192 chance; the exact count in the suite is unknown, so the
    order is a few per cent per full serial run. A focused run (`--exact`, one
-   test, fresh process) is deterministic and unaffected. **Not fixed here**:
-   the mandate is not to edit a measured test. The fix I would propose is a
-   `#[cfg(test)] fn forget_clear(block)` that stores 0 in the slot, called once
-   at the top of T5 — same assertion, deterministic, no production effect.
+   test, fresh process) is deterministic and unaffected. **Fixed in
+   `f16fc711`** (fixture only): `#[cfg(test)] fn forget_clear(block)` stores
+   zero in that one slot and T5 calls it before the read. The assertion is
+   unchanged; only the state it reads is now one the test made. The rest of T5
+   was audited and needs nothing: the `By(why)` reads in the table, the
+   `Unknown` read after the deliberate collision and the `By(EveryView)` read of
+   the second block all follow a write this test made to the same slot.
 2. **The named clear is the last recorded, not necessarily the window's.** One
    slot per block: a later clear of the *same* block (after the walk, before the
    line) overwrites it. The window is two journal reads wide, and the line says
@@ -373,7 +379,8 @@ target — metadata only: nothing is linked and no test ran (the `.exe` in
    every call (~9,681 a frame at verify rate 1, the run96 setting): an estimate
    of ~0.7 MB of stores a frame, not a measurement. `Bits::any`/`all` keep their
    loads and orderings; the delegating caller's extra `Word` local is dead on
-   that path.
+   that path. **This is why the next rate-1 run is correctness-only, never a
+   timing baseline — §13.**
 4. **The loud gate widens in tests only** (`cfg!(test)`), so a test's report does
    not depend on how many the suite has counted; production still prints the
    first 64 and then powers of two.
@@ -396,4 +403,29 @@ Controls, unchanged and expected green at the same commit:
     watch::whole_span_verifier_tests::a_span_whose_block_is_cleared_before_the_read_is_not_a_disagreement
     watch::whole_span_verifier_tests::a_whole_span_answer_is_shipped_when_both_opinions_agree
     watch::whole_span_verifier_tests::a_whole_span_answer_is_not_shipped_after_its_second_opinion_disagrees
+
+## 13. The next rate-1 run is correctness-only — never a timing baseline
+
+The provenance costs the refresh path, by design and by estimate:
+
+- `published()` writes a ~72-byte thread-local on every call — ~9,681 a frame at
+  verify rate 1, the run96 setting — which is roughly 0.7 MB of stores a frame;
+- `unpublish()` adds one relaxed store a clear (a few hundred a frame,
+  ungated by `diagnostics`);
+- `epoch_compare` builds the report and its field strings on the rare branch,
+  only when the loud gate is open.
+
+None of it is a lock, a barrier or a shared cache line, and none of it changes a
+decision — but none of it is free either. So the next `VICTORY_EPOCH_VERIFY_RATE=1`
+run exists to read `class=`/`block=`/`clear=` on a premise lapse, which is a
+**correctness** observation, and its frame times, per-range milliseconds and
+ask counts are **not** a baseline for anything: not against run94 or run96, not
+against the next run of the same tree. A timing comparison needs a tree without
+T039's capture, or a run with `VICTORY_EPOCH_VERIFY` off, and must say which it
+is. Anything else reads this cost as a regression or as noise, and it is neither
+— it is the instrument.
+
+State: **production-ready + fixture fix** (HEAD `f16fc711` is the last code
+commit; this log is the only change after it). Awaiting the orchestrator's
+focused GREEN and full serial gate.
 
