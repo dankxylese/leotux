@@ -14759,4 +14759,61 @@ mod whole_span_verifier_tests {
             "and the width it implies: run98's narrowest window, the note the very next asking"
         );
     }
+
+    /// T040 (3): `read_at` is the asking counter at the clean answer, not the
+    /// range's take. Here a real asking is minted between the take and the call
+    /// — what any other thread's asking does — so the counter the answer is
+    /// computed at is `since + 1`, not `since`, and a note one asking after it
+    /// must report `read_at = since + 1` and `window = 1`.
+    ///
+    /// The two previous tests cannot see the difference: there nothing mints
+    /// between the take and the call, so `read_at == since` either way, and an
+    /// implementation that carried `since` through would pass both. Here it
+    /// reads `Some(since)` where the counter was at `since + 1`, and its window
+    /// is one asking too wide (`Some(2)`) — both assertions fail, at runtime,
+    /// for exactly the reason the other note test does: no capture yet.
+    #[test]
+    fn the_read_at_is_the_asking_at_the_clean_answer_not_the_ranges_take() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        // The range's take: what the copy was last taken whole at, and what the
+        // answer is asked at — the take is not the read.
+        let since = next_asking();
+        // A real asking between the take and the call, as another thread's would
+        // be: the counter the clean answer is computed at moves past `since`.
+        let at_the_answer = next_asking();
+        assert_ne!(at_the_answer, since, "the fixture must mint a real asking between the take and the call");
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let written_at = at_the_answer + 1;
+        let _write = arm_window_note(block, written_at);
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a note in the window still withholds the clean answer (T035)");
+        assert_eq!(
+            journal().first_write_after(span, span + BLOCK, since),
+            Some((block, written_at)),
+            "the note is one asking after the counter the answer was computed at, two after the take"
+        );
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Note, "one note in the span: the note class");
+        assert_eq!(
+            window_of(Some((block, written_at)), Some(at_the_answer)),
+            Some(1),
+            "the arithmetic, independently of the capture: one asking between the counter and the note"
+        );
+        assert_eq!(
+            report.read_at,
+            Some(at_the_answer),
+            "read_at must be the ASKED counter as the clean answer was computed — one relaxed load right after it, not the range's take carried through (T040)"
+        );
+        assert_eq!(
+            report.window,
+            Some(1),
+            "and the width that follows: the note one asking after the counter. A `since` pass-through reports Some(2) here, one asking too wide"
+        );
+    }
 }
