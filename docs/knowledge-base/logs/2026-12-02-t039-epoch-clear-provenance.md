@@ -187,15 +187,23 @@ fails at the report assertion, because `epoch_report_in_test()` returns `None`:
     the verifier made no provenance report for the refusal: epoch_compare neither
     captures the words its decision read nor classifies the lapse (T039)
 
-T5 fails at its first assertion, `last_clear` returning `LastClear::None` for a
-block a clear has just marked, because no mark is stored:
+T5 passes its first assertion (`last_clear` of an unmarked block is
+`LastClear::None`, which the inert `last_clear` also answers) and fails at the
+first table entry, because no mark is stored:
 
-    the marker at a block names the site that cleared it: FaultTold
+    the marker names the site that cleared the block: Beside
 
 Both are assertion failures of the feature that is missing — not compile
 failures and not setup errors. The test binary installs no tracing subscriber,
 so no formatted `epoch_compare` line appears in the RED log; the report is the
 evidence, not a log string.
+
+The mechanism half of every one of these tests is expected to pass at this
+commit, including T2's `unpublished == [64 + 37]`-shaped refusal and T4's
+`published(span, span + 64 * BLOCK)` after the republish: what is red is only
+the provenance. If any of `!answer`, the `EPOCH` deltas or `first_write_after`
+fails instead, the seam or the fixture is wrong and that is not this ticket's
+RED.
 
 ## 6. Not in this lane
 
@@ -211,10 +219,37 @@ the added fields on the existing line — measured against these tests.
 
 | commit | what | behaviour |
 |---|---|---|
-| `1dd7f5c` | this design and the site table | none (docs) |
-| `43836b9` | `Why`, `unpublish`, the 20 sites | none: same clear, reason discarded |
-| `71d4f2d` | test seams and the inert contract | none: `#[cfg(test)]`, or returns nothing |
-| `5b1f8a2` | T1–T8 and this section | tests only |
+| `d343a62b` | this design and the site table | none (docs) |
+| `b52330cd` | `Why`, `unpublish`, the 20 sites | none: same clear, reason discarded |
+| `7e3369ed` | test seams and the inert contract | none: `#[cfg(test)]`, or returns nothing |
+| `a98fad40` | T1–T8 (282 added lines, tests only) | none |
+| the commit after `a98fad40` | this section, state `tests-ready` | none (docs) |
+
+Files touched, and nothing else: `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
+`victory-7900xtx/crates/victory-gpu/src/shadow.rs`, this log. `git diff --check`
+clean. `rustfmt --check` at base `2aca0f88` already reported **697** hunks
+(433 in `watch.rs`, 264 in `shadow.rs`) — the tree is not rustfmt-clean — and at
+this commit **716**: the lane adds 19 of the same kind (long `assert!` lines, as
+its neighbours have), and no line of the file was reformatted. None of the
+rustfmt output is a parse error, which is the syntax check this lane can make
+without cargo.
 
 State: **tests-ready**. Orchestrator runs RED, then this lane resumes for the
 implementation.
+
+## 8. The tests, by exact name
+
+    watch::whole_span_verifier_tests::a_clear_in_the_window_is_reported_as_a_premise_lapse_at_its_block
+    watch::whole_span_verifier_tests::a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block
+    watch::whole_span_verifier_tests::a_landing_beside_in_the_window_is_reported_as_beside_and_not_as_an_unpublished_block
+    watch::whole_span_verifier_tests::a_republish_before_the_report_does_not_falsify_the_words_the_walk_read
+    watch::whole_span_verifier_tests::the_last_clear_marker_names_its_site_or_unknown_but_never_another_blocks
+    watch::whole_span_verifier_tests::a_clear_in_the_window_reaches_the_path_that_holds_the_copys_notes
+    watch::whole_span_verifier_tests::a_note_in_the_window_is_reported_as_a_note_and_not_a_premise_lapse
+
+Controls, unchanged and expected green at the same commit:
+
+    watch::whole_span_verifier_tests::a_span_whose_block_is_cleared_before_the_read_is_not_a_disagreement
+    watch::whole_span_verifier_tests::a_whole_span_answer_is_shipped_when_both_opinions_agree
+    watch::whole_span_verifier_tests::a_whole_span_answer_is_not_shipped_after_its_second_opinion_disagrees
+
