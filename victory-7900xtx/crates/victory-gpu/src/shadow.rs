@@ -5185,10 +5185,10 @@ impl Shadow {
     ///
     /// `held`, the copy's notes when the caller holds them, is what the
     /// verifier's walk reads (`VICTORY_EPOCH_VERIFY=1`): they are not taken
-    /// twice, and where the caller holds none they are taken here and
-    /// released before the journal's read, which is the order every refresh
-    /// keeps — the notes' lock is never held while the journal's is waited
-    /// for, and the journal's is never held while the notes' is taken.
+    /// twice. Where the caller holds none, the guard taken here can live
+    /// across the journal's read and `epoch_compare`; no journal path takes a
+    /// copy's notes. The required order is the other direction: the notes'
+    /// lock is never taken while the journal's is held.
     fn epoch_clean_at(&self, from: usize, to: usize, since: u64, took: u64, held: Option<&CopyNotes>) -> bool {
         if since == 0 {
             dirty_remember(self.id, took, from, to);
@@ -5199,6 +5199,17 @@ impl Shadow {
             dirty_remember(self.id, took, from, to);
         }
         if crate::watch::epoch_sample(from, to) {
+            // (Tests only: the write that lands between the answer just
+            // computed and the second opinion that checks it — the window
+            // run92's whole-span disagreement is in. Made by the journal's own
+            // `note`, never by a mocked answer: `crate::watch::arm_window_note`.)
+            #[cfg(test)]
+            if held.is_none() {
+                // Only the unheld fixture may take the journal here. With
+                // `held: Some`, the caller already holds the notes lock, and
+                // notes-before-journal is the forbidden acquisition order.
+                crate::watch::window_note_in_test();
+            }
             let mine;
             let notes = match held {
                 Some(notes) => notes,
@@ -5211,6 +5222,11 @@ impl Shadow {
             let walk = read.nothing_new(from, to, self.start as usize / PAGE, &notes.pages, since);
             drop(read);
             crate::watch::epoch_compare(from, to, since, clean, walk, self.id);
+            if clean && !walk {
+                // The first answer is stale by the verifier's own evidence:
+                // fall through to the walk rather than skipping the write.
+                return false;
+            }
         }
         if clean && crate::watch::epoch() {
             crate::watch::epoch_answered((to - from) as u64);
@@ -7123,6 +7139,15 @@ impl Shadow {
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
+    }
+
+    /// [`Shadow::epoch_clean_at`] as `nothing_new` asks it with the copy's
+    /// notes taken here (`held: None`): the whole-span answer for `[from, to)`
+    /// at `since`, with the sampled second opinion and its comparison, for a
+    /// test of the verifier's two reads (T035). `took` is the copy's take
+    /// count the answer is remembered against.
+    pub(crate) fn epoch_clean_at_in_test(&self, from: usize, to: usize, since: u64, took: u64) -> bool {
+        self.epoch_clean_at(from, to, since, took, None)
     }
 
     /// What shaders wrote goes into title memory ([`put_changed`]).
