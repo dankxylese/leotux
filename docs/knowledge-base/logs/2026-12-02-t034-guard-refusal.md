@@ -219,3 +219,31 @@ restored and verified, and the refusal test passed again. Logs are under
 The remaining gate is fresh-context review of the exact committed production
 HEAD. T034's broader run91 guard-refusal diagnosis is not closed by this one
 slice, and no runtime run is approved.
+
+## Final integration and review
+
+Current master was advanced to exact integration
+`2d5c38752d58f6ace952b23523a9c0e18ff827ae`, containing T034 and T035's final
+reviewed state. Its unprefixed normal diagnostic serial gate passed
+**547/0/42** (`run-dirs/review-gates/t034/integ-2d5c3875-full-serial.log`), and
+a fresh combined memory-model review **PASSED** that exact HEAD with no
+blocking or security finding (`/home/manse/.hermes/cache/scratch/t034-t035-final-
+review-2d5c3875.md`). The review confirmed that fallback admission and every
+foreign/title-owned negative control remained unchanged.
+
+The line references earlier in this log belong to the original T034 branch;
+at the composed HEAD the off-lock rescue is `watch.rs:7268-7299`, the
+`writable_one` bit clear is 5617-5620 and the new assertions are 10322-10340.
+Symbol names, rather than the old line numbers, are the stable references.
+
+Nonblocking residual coverage remains as the review recorded it: the test proves
+record creation, while existing handler tests cover fallback admission; a
+one-refusal-then-clean follow-up could pin consumption in one fixture. A record
+made for an unusual non-read-only refusal is fail-closed and inert, not an
+admission path. These do not replace runtime evidence.
+
+T034 is **runtime-awaiting**, not closed. Candidate
+`run-dirs/leotux-t034/candidate-victory-2d5c3875.exe` (SHA-256
+`7750adc9be85e26bf8d385609120622269e234c78c3912cc8b0d8666c7afc0d7`) is queued
+behind the standalone T035 correctness run with off-lock protection and rate-1
+verification. No game has been launched and no FPS verdict is allowed.
