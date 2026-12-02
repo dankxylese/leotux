@@ -1,84 +1,85 @@
-# T011: carded range index for `send_copied` — design and red tests
+# T011: carded range index for `send_copied` — design, red tests, production
 
 Date: 2026-12-02
 Base: `0981039d` (`docs: open T034 for run91 title guard crash`)
 Branch: `leotux-t011-carded-range-index`
 Worktree: `worktrees/t011-carded-range-index`
 
+## Commits
+
+| Commit | What |
+| --- | --- |
+| `612975d88e882c0540f202ba46cf616f43811a81` | design note and seven tests; no production |
+| `7a1d34ccbedb29da8db48d49241a33c707318b77` | production: `Carded`/`CardedNear`, `sends`, `carded_near`, counters; one fixture correction |
+
+Both pushed to `origin/leotux-t011-carded-range-index`. No `TODO.md` edit.
+
 ## What this session did
 
-Design only, plus the failing tests for the seam. No production code, no
-`TODO.md` edit, no build, no Wine run, no game run.
+First the design and the failing tests for the seam, then the minimal production
+change against that design. No build, no Wine run, no game run, no A/B.
 
-- Wrote `docs/knowledge-base/t011-carded-range-index.md`: the design note.
-  It records the current seam (`shadow::send_copied`, `shadow.rs:1027-1040`),
-  the six guarantees that loop already makes, the bucket range index, the
-  `CARDED` struct that keeps the list and index under one lock, the
-  `reaching`/`sends`/`carded_near` split, the visited/copied counters, the
-  teardown/prune rules, and the production diff surface. Line numbers there
-  are of `0981039d`.
-- Added `shadow::carded_near_tests` in
-  `victory-7900xtx/crates/victory-gpu/src/shadow.rs`. Seven tests, written
-  against the intended interface, not against a model of it.
+- `docs/knowledge-base/t011-carded-range-index.md`: the design note. It
+  records the old seam, the six guarantees that loop already made, the bucket
+  range index, the `CARDED` struct that keeps list and index under one lock,
+  the `reaching`/`sends`/`carded_near` split, the visited/copied counters, the
+  teardown/prune rules, and the production diff surface.
+- `shadow::carded_near_tests`: seven tests, written against the interface, not
+  against a model of it.
+- Production in `shadow.rs` and one log line in `host.rs`; see below.
 
 ## The design in one paragraph
 
-`CARDED` becomes `Mutex<Carded>` where `Carded { list, near }`. `near` stores
-each carded copy's `[start, start + len)` in 1 MiB buckets (bucket → entry
-indices, entries appended in carding order). `CardedNear::reaching(from, to)`
-collects only the buckets the request touches, sorts and dedupes the entry
-indices, upgrades the live `Weak`s, and returns them in carding order.
-`sends` then applies the old clamp and `outside(..., pending)` expression to
-that smaller set; `carded_near` is the pair plus `CARD_NEAR_STATS[visited,
-copied]`, and `send_copied` becomes a loop over its result. One lock, no
-second structure to keep consistent, no lock held while bytes are copied.
-Dead entries are skipped on upgrade and pruned by `card_dirty` after its
-existing `retain`, or amortized by the query path.
+`CARDED` is `Mutex<Carded>` where `Carded { list, near }`. `near` stores each
+carded copy's `[start, start + len)` in 1 MiB buckets (bucket -> entry indices,
+entries appended in carding order). `CardedNear::reaching(from, to)` collects
+only the occupied buckets the request touches, sorts and dedupes the entry
+indices, keeps only exact range overlaps, upgrades the live `Weak`s, and
+returns them in carding order. `sends` then applies the old clamp and
+`outside(..., pending)` expression to that smaller set; `carded_near` is the
+pair plus `CARD_NEAR_STATS[visited, copied]`, and `send_copied` loops over its
+result. One lock, no second structure to keep consistent, no lock held while
+bytes are copied. Dead entries are skipped on upgrade and pruned by
+`card_dirty` after its existing `retain`, or amortized by the query path.
 
-## Tests and the RED
+## The RED, as the orchestrator measured it
 
-Seven tests in `carded_near_tests`:
+The design commit was compiled by the orchestrator and failed at exit 101 with
+only `E0432` unresolved imports: `CardedNear`, `card_near_stats`,
+`carded_near`, `carded_reset`, `sends`.
 
-| Test | Gate |
-| --- | --- |
-| `disjoint_copies_are_not_reached` | disjoint ranges, touching edges, empty request |
-| `an_overlapping_request_reaches_every_copy_once` | overlap, nesting, one copy across blocks, no duplicate |
-| `the_order_is_the_order_they_were_carded` | carding order against descending starts |
-| `pending_ranges_are_left_out` | pending subtracted; fully pending sends nothing |
-| `teardown_drops_the_dead_and_keeps_the_live` | dead `Arc`, prune, live order after prune |
-| `disjoint_requests_visit_nothing_and_visited_is_counted_apart_from_copied` | counters: zero on disjoint, visited vs copied, drain |
-| `no_request_misses_a_copy_the_full_walk_reaches` | oracle against `carded_copies` over 64 deterministic queries, order + spans + counters, and at least one query narrower than the full list |
+Log: `/home/manse/A.Projects/GTA6-Emulation/run-dirs/review-gates/t011/red-612975d8.log`.
 
-The RED is the compiler's, as with T021's counter tests (`9f2a58a2`): the
-interface does not exist on this tree. Missing names the tests import or
-call: `CardedNear`, `CardedNear::{insert, insert_expired, reaching,
-prune_dead, len}`, `sends`, `carded_near`, `card_near_stats`, `carded_reset`.
-The tests are not `#[ignore]`d; they are meant to turn green with the
-production change and nothing else.
+That is the compiler RED the tests intended; none of the seven was run, because
+the interface did not exist. The production commit supplies all five imports (and
+the methods the tests call through them).
 
-The teardown test inserts `Weak::new()` through `insert_expired` rather than
-dropping a real `Arc`: `Shadow::unbacked` leaks its `Arc` on purpose so the
-fake COM pointers it holds are never released. The index sees the same failed
-`upgrade` either way, and the production change carries the same
-`#[cfg(test)]` hook.
+## The fixture defect found on the way
 
-The last test uses the current full walk as its oracle: `carded_copies()` plus
-the same clamp and `outside` expression as `send_copied` today. It requires
-identical copy ids, spans, order and accumulated counters on every query, so a
-range index that misses a copy, duplicates one, reorders them, or neglects
-`pending` fails it. It also requires `visited < all.len()` for at least one
-query, so an index that simply returns every entry cannot pass.
+While checking the production change with a scratch rustc mock of the new
+index, `disjoint_requests_visit_nothing_and_visited_is_counted_apart_from_copied`
+failed. The cause was the test, not the index: `carded_near` takes `(dst, len)`,
+but two calls passed an end-like value as the length.
 
-The seed and query sequence were checked offline: of 64 queries, 40 reach no
-copy and 24 reach a strict subset, so the `narrowed` assertion is satisfied
-deterministically and the disjoint counter test is not vacuous.
+- gap request: `carded_near(0x20_0000, 0x20_1000)` spans to `0x402000`, which
+  reaches the copy at `0x30_0000`; corrected to `(0x20_0000, 0x1000)`.
+- overlap request: `carded_near(0x10_8000, 0x31_1000)` spans to `0x419000`;
+  corrected to `(0x10_8000, 0x20_9000)` for the intended `0x108000..0x311000`.
+- later disjoint request: `(0x80_0000, 0x80_1000)` shortened to
+  `(0x80_0000, 0x1000)`.
+
+No assertion, scope or expected value changed; the other five tests are
+untouched. The correction is in the production commit so a GREEN run does not
+record a false failure. The mock then passed all seven (7/7).
 
 ## Verification
 
 Not run, by the brief: no `cargo`, no Wine tests, no game. The crate is
-Windows-only, and this checkout is on Linux. Nothing here claims a test
-result. The first run of these tests will be the production ticket's gate on
-the Windows host:
+Windows-only, and this checkout is on Linux. The only local execution was a
+scratch rustc mock of `CardedNear`, `sends`, `carded_near` and the seven tests
+(7/7), which is not a repository gate. Nothing here claims the crate's GREEN.
+
+The requested GREEN is the orchestrator's on the Windows host:
 
 ```
 cargo test -p victory-gpu carded_near_tests -- --test-threads=1
@@ -86,35 +87,56 @@ cargo test -p victory-gpu carded_near_tests -- --test-threads=1
 
 `--test-threads=1` is required for the same reason the sparse-walk fixtures
 require it: `CARDED`, `TOUCHED` and the counters are process-global, and the
-global tests take `alone()` and reset them.
+global tests take `alone()` and reset them. The full gate and the return-all
+mutation (make `reaching` return every entry; only the no-missed-update /
+narrowing test must fail) are also the orchestrator's.
 
 ## Gates from the TODO, and where they stand
 
-| T011 "done when" | This session |
+| T011 "done when" | Where |
 | --- | --- |
 | overlapping test | `an_overlapping_request_reaches_every_copy_once` |
 | disjoint test | `disjoint_copies_are_not_reached` |
-| multi-shadow test | same overlap test: `a`, `b`, `c` nest, each once |
+| multi-shadow test | overlap test: `a`, `b`, `c` nest, each once |
 | pending-write test | `pending_ranges_are_left_out`, plus the global counter case |
 | teardown test | `teardown_drops_the_dead_and_keeps_the_live` |
 | no missed update | `no_request_misses_a_copy_the_full_walk_reaches` |
-| counters visited vs copied | `CARD_NEAR_STATS`, pinned by the two counter tests |
-| upchecked A/B | **not done** — production and runtime work, outside this brief |
+| counters visited vs copied | `CARD_NEAR_STATS`, printed by the card log line |
+| upchecked A/B | **not done** — runtime work, outside this brief |
+
+## Invariants the production change keeps
+
+- **Exact overlap.** Buckets are coarse; `reaching` keeps `start < to &&
+  end > from` before upgrading. A same-bucket non-overlap is not sent.
+- **Ordering.** Entries are append-only in carding order; hits are sorted by
+  entry index; pruning compacts without reordering. The parity test compares
+  ids and spans in that order.
+- **Pending.** Selection is independent of `pending`; `sends` applies the old
+  clamp and `outside` expression. A fully pending copy is visited and not
+  copied, which is what the counters show.
+- **Teardown.** Failed `Weak::upgrade` is skipped and counted; `prune_dead`
+  rebuilds buckets only when something was removed, and `card_dirty` calls it
+  only when its list actually lost an entry.
+- **Locking.** `CARDED` is released before `sends` takes a copy's `pending`
+  lock; no lock is held while `Shadow::copy` runs.
+- **No duplicate.** A copy spanning several buckets appears once because the
+  hit indices are deduped before upgrade.
+
+## Files changed
+
+- `victory-7900xtx/crates/victory-gpu/src/shadow.rs` — index, selection,
+  counters, prune, `carded_reset`; tests and the fixture correction.
+- `victory-7900xtx/crates/victory-gpu/src/host.rs` — the two near counters in
+  the existing card log line.
+- `docs/knowledge-base/t011-carded-range-index.md` — design note, now marked
+  implemented.
+- `docs/knowledge-base/logs/2026-12-02-t011-carded-range-index.md` — this file.
 
 ## Next
 
-1. Implement the diff in §6 of the design note; run the seven tests on the
-   Windows host.
-2. Deliberately break `reaching` (return every entry) once and confirm only
-   the no-missed-update/narrowing test fails; restore.
-3. Upchecked A/B on the 7900 XTX with the usual relay settings; compare
-   `visited` with the carded count and `copied` with the old path's sends,
-   then the last-30 submit-lane median with run84's 4.5 ms.
-4. Only then update `TODO.md` — this session leaves it untouched, as briefed.
-
-## Files
-
-- `docs/knowledge-base/t011-carded-range-index.md` (new)
-- `victory-7900xtx/crates/victory-gpu/src/shadow.rs` (tests only, after
-  `outside`)
-- `docs/knowledge-base/logs/2026-12-02-t011-carded-range-index.md` (this file)
+1. Orchestrator GREEN on `carded_near_tests`, then full gate and return-all
+   mutation.
+2. Upchecked A/B on the 7900 XTX with the usual relay settings; compare
+   `visited` with the carded count and `copied` with the old path's sends, then
+   the last-30 submit-lane median with run84's 4.5 ms.
+3. Only after the A/B update `TODO.md`; this session leaves it untouched.
