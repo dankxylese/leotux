@@ -8007,6 +8007,263 @@ fn writable(at: usize) -> bool {
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
+// ---------------------------------------------------------------------------
+// T041 — the record of a write the guards decline.
+//
+// A `Fault` record exists only for a store the guards *took*: `on_write` notes
+// it inside `if opened != 0`, and a decline writes nothing at all
+// ([`crate::faultbook`], run99's dig §6). So a run that ends in one of
+// `on_write`'s `EXCEPTION_CONTINUE_SEARCH` returns ends with no record of which
+// return it was — run99's fatal store did, 2.5 s after the fault book's window
+// closed, and the book would have written nothing even with the window open.
+//
+// This is the contract for that record: one per declined write, taken at the
+// return site, naming the gate and the state the decision saw. **Nothing calls
+// it yet** — the call sites are the next commit — so a test that drives a
+// decline and reads the record fails on the missing record, not on a type.
+//
+// The shape holds the constraints the call sites must keep: no guard or journal
+// lock (the shard's sets are read with a `try_lock` and answer `known = false`
+// when it is held — a fault may be on a thread that holds it), no change to any
+// decision, counter or protection, no dependence on the fault book's window (a
+// decline ends the process, so the record is kept unconditionally), and no
+// allocation on the fault's path beyond the record itself.
+// ---------------------------------------------------------------------------
+
+/// Which of `on_write`'s `EXCEPTION_CONTINUE_SEARCH` returns ended a store.
+///
+/// The return site, not the cause: causes that end at the same site are told
+/// apart by [`Terminal`]'s fields. run99's three candidates map onto them as
+/// (*unbookmarked fault* → `Tail` with `marks.known`, `!marks.desynced`,
+/// `!refused`; *refused give-back* → `EveryViewRefused` with `refused`;
+/// *given back but not at the fault's address* → `Tail` with `opened > 0` and
+/// `!writable`). `dig`'s "broke on an unwritable page" is not a return site —
+/// that `break` falls through to `Tail` — so it is `Tail` with `loops < 3` and
+/// `opened > 0`, not a gate of its own.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Gate {
+    /// The tail: the last look opened nothing, and `came_back` found no
+    /// mapping change to wait for either.
+    Tail = 0,
+    /// A give-back of the open was refused and `open_every_view` could not open
+    /// every view of the page.
+    EveryViewRefused = 1,
+    /// The `desynced` fallback's all-view open could not open every view.
+    FallbackRefused = 2,
+    /// A fault on a thread that holds a shard's lock: nothing is opened there
+    /// (waiting for it would be waiting for itself).
+    UnderLock = 3,
+    /// Not a write the guards take: not an access violation, a read, or a write
+    /// whose mapping-change wait refused it.
+    NotWrite = 4,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Gate {
+    /// The word the record's line names it by, one per gate.
+    fn id(self) -> &'static str {
+        match self {
+            Gate::Tail => "tail",
+            Gate::EveryViewRefused => "every-view-refused",
+            Gate::FallbackRefused => "fallback-refused",
+            Gate::UnderLock => "under-lock",
+            Gate::NotWrite => "not-write",
+        }
+    }
+}
+
+/// The shard's sets for the block the fault was in, as the record read them.
+///
+/// `known` is false when the shard's lock was held elsewhere (or poisoned) when
+/// the record was taken: the record never waits for it, so the memberships are
+/// then unknown rather than false. A gate the record names with `known` false is
+/// one decided on a shard another thread was in, which is itself worth reading.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Marks {
+    pub(crate) known: bool,
+    pub(crate) protected: bool,
+    pub(crate) clean: bool,
+    pub(crate) absent: bool,
+    pub(crate) held: bool,
+    pub(crate) desynced: bool,
+    pub(crate) foreign: bool,
+    pub(crate) left_alone: bool,
+    pub(crate) aliased: bool,
+}
+
+/// One write the guards declined: the address and block of the fault, the gate
+/// it was declined at, and the state the decision saw.
+///
+/// `regions_all` and `regions_any` are [`regions_of`]'s two answers with nothing
+/// given back: `any` is "the block has a committed region of ours at all", and
+/// `all` is "every one of them is writable now". A block of the guards' that is
+/// read-only therefore reads `any = true, all = false`; one with nothing of ours
+/// in it reads `any = false`. `elsewhere` is the census's count of the block's
+/// pages shown at other addresses (`VICTORY_VIEW_GUARD=0`: always 0, the census
+/// is not consulted). `loops` is the ordinal (1-based) of the retry loop's pass
+/// the decline was decided on, and 3 when all three passes ran and opened
+/// nothing; it is 0 for the gates before the loop (`UnderLock`, `NotWrite`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Terminal {
+    pub(crate) at: usize,
+    pub(crate) block: usize,
+    pub(crate) gate: Gate,
+    pub(crate) loops: u8,
+    pub(crate) opened: usize,
+    pub(crate) refused: bool,
+    pub(crate) writable: bool,
+    pub(crate) bit: bool,
+    pub(crate) in_flight: bool,
+    pub(crate) marks: Marks,
+    pub(crate) regions_all: bool,
+    pub(crate) regions_any: bool,
+    pub(crate) elsewhere: usize,
+    pub(crate) changes: u64,
+    pub(crate) thread: u32,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Terminal {
+    /// The line the record ends up in: the gate first, then every field the
+    /// decision saw, so one line of a run's log answers which return it was and
+    /// what was true there. (The page is printed as well as the block: run99's
+    /// read-only run began 0xf000 into its block, and the offset is part of what
+    /// the line is read for.)
+    fn line(&self) -> String {
+        let marks = &self.marks;
+        format!(
+            "gate={} at={:#x} page={:#x} block={:#x} off={:#x} loops={} opened={} refused={} writable={} bit={} \
+             in-flight={} regions={}/{} elsewhere={} changes={} thread={} marks={{known={} protected={} clean={} \
+             absent={} held={} desynced={} foreign={} left-alone={} aliased={}}}",
+            self.gate.id(),
+            self.at,
+            self.at & !(PAGE - 1),
+            self.block,
+            self.at - self.block * BLOCK,
+            self.loops,
+            self.opened,
+            self.refused,
+            self.writable,
+            self.bit,
+            self.in_flight,
+            self.regions_all,
+            self.regions_any,
+            self.elsewhere,
+            self.changes,
+            self.thread,
+            marks.known,
+            marks.protected,
+            marks.clean,
+            marks.absent,
+            marks.held,
+            marks.desynced,
+            marks.foreign,
+            marks.left_alone,
+            marks.aliased,
+        )
+    }
+}
+
+/// The shard's sets for `block`, read without waiting: the lock is tried, and a
+/// shard another thread is in answers `known = false` rather than being waited
+/// for. Nothing is inserted, removed or noted, and no `Held` is made — its end
+/// does work of its own.
+#[cfg_attr(not(test), allow(dead_code))]
+fn marks_of(block: usize) -> Marks {
+    let Ok(g) = GUARDS[shard_of(block)].try_lock() else {
+        return Marks::default();
+    };
+    Marks {
+        known: true,
+        protected: g.protected.contains(block),
+        clean: g.clean.contains(block),
+        absent: g.absent.contains(block),
+        held: g.held.contains(block),
+        desynced: g.desynced.contains(&block),
+        foreign: g.foreign.contains(&block),
+        left_alone: g.left_alone(block),
+        aliased: g.aliased.contains(block),
+    }
+}
+
+/// The record of a write at `at` (block `at / BLOCK`) that `on_write` declined
+/// at `gate`, after `loops` passes of its retry loop, with `opened` blocks of the
+/// last open brought back and `refused` whether it refused one of its range.
+///
+/// Reads the state and decides nothing: it takes no guard lock ([`marks_of`]
+/// tries and says so), no journal lock, and the census's read lock only where
+/// `open_fault`'s alias census already reads it on a fault (`pages_of`,
+/// `shown_elsewhere`). It changes no protection, no counter and no decision, and
+/// the record it keeps is kept for the thread to hand out, not for a window.
+#[cfg_attr(not(test), allow(dead_code))]
+fn terminal_at(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, refused: bool) -> Terminal {
+    let regions = regions_of(block, false);
+    let terminal = Terminal {
+        at,
+        block,
+        gate,
+        loops,
+        opened,
+        refused,
+        writable: writable(at),
+        bit: PROTECTED.any(block, block + 1),
+        in_flight: IN_FLIGHT.any(block, block + 1),
+        marks: marks_of(block),
+        regions_all: regions.all,
+        regions_any: regions.any,
+        elsewhere: elsewhere(block * BLOCK, BLOCK).len(),
+        changes: changes(),
+        // SAFETY: a question about this thread.
+        thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+    };
+    keep_terminal(&terminal);
+    terminal
+}
+
+thread_local! {
+    /// T041: the first terminal record this thread took, and how many it took. The first is kept whole,
+    /// so a second decline on the same thread cannot hide the record a test is reading.
+    #[cfg_attr(not(test), allow(dead_code))]
+    static TERMINAL: std::cell::Cell<Option<Terminal>> = const { std::cell::Cell::new(None) };
+    #[cfg_attr(not(test), allow(dead_code))]
+    static TERMINALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps `terminal` for this thread, if this thread has not kept one already.
+#[cfg_attr(not(test), allow(dead_code))]
+fn keep_terminal(terminal: &Terminal) {
+    let _ = TERMINAL.try_with(|slot| {
+        if slot.get().is_none() {
+            slot.set(Some(*terminal));
+        }
+    });
+    let _ = TERMINALS.try_with(|n| n.set(n.get() + 1));
+}
+
+/// The terminal record this thread's last declined write left, if any.
+#[cfg(test)]
+fn terminal_in_test() -> Option<Terminal> {
+    TERMINAL.try_with(|slot| slot.get()).ok().flatten()
+}
+
+/// How many declined writes this thread's handler made since [`forget_terminal`].
+#[cfg(test)]
+fn terminals_in_test() -> u32 {
+    TERMINALS.try_with(|n| n.get()).unwrap_or(0)
+}
+
+/// Clears what this thread's earlier declines left (there is one record a
+/// process, so nothing of production ever clears it).
+#[cfg(test)]
+fn forget_terminal() {
+    let _ = TERMINAL.try_with(|slot| slot.set(None));
+    let _ = TERMINALS.try_with(|n| n.set(0));
+}
+
 /// Whether a write fault to a block a protection call's open left read-only
 /// with no bit of ours is opened by the handler ([`desynced_block`],
 /// [`read_only_block`]); `=0`: declined, as it was before the fallback
