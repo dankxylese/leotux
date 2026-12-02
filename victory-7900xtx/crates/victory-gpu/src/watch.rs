@@ -7710,8 +7710,7 @@ pub(crate) fn install() {
     let _ = watched_range();
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-        EXCEPTION_POINTERS,
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
@@ -7759,7 +7758,12 @@ pub(crate) fn install() {
                 {
                     EXCEPTION_CONTINUE_EXECUTION
                 }
-                None => EXCEPTION_CONTINUE_SEARCH,
+                None => {
+                    // (An exception that carried no address is recorded as `at = 0`: the gate
+                    // says what it was, and there is nothing else to say of where.)
+                    let at = if r.NumberParameters >= 2 { r.ExceptionInformation[1] } else { 0 };
+                    terminal_decline(at, at / BLOCK, Gate::NotWrite, 0, 0, false)
+                }
             };
         }
         let at = r.ExceptionInformation[1];
@@ -7775,7 +7779,7 @@ pub(crate) fn install() {
             return match ours {
                 _ if !PROTECTED.any(block, block + 1) && writable(at) => EXCEPTION_CONTINUE_EXECUTION,
                 Some(exit) => fail(exit),
-                None => EXCEPTION_CONTINUE_SEARCH,
+                None => terminal_decline(at, block, Gate::UnderLock, 0, 0, false),
             };
         }
         if ours.is_none()
@@ -7789,7 +7793,14 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
+        // (The pass a decline was decided on — 3 when all three ran and opened
+        // nothing, the pass it broke on otherwise — and what the last open of
+        // them brought back and refused. The record's, no decision's: nothing
+        // below reads either to choose.)
+        let mut passes = 0u8;
+        let (mut opened_last, mut refused_last) = (0usize, false);
         for _ in 0..3 {
+            passes += 1;
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
@@ -7806,6 +7817,8 @@ pub(crate) fn install() {
             // its lookups, and asks Windows with none held.)
             let mapping_before = changes();
             let (opened, noted, _, refused) = open_fault(at, at + 1, Some(block), false);
+            opened_last = opened;
+            refused_last = refused;
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
             // (After the write access is back, and after the fault's own time
@@ -7830,7 +7843,7 @@ pub(crate) fn install() {
                     if moved && came_back_with_record(block) {
                         return EXCEPTION_CONTINUE_EXECUTION;
                     }
-                    return EXCEPTION_CONTINUE_SEARCH;
+                    return terminal_decline(at, block, Gate::EveryViewRefused, passes, opened, refused);
                 }
                 if opened == 0 {
                     journal_write(at, journaled);
@@ -7975,7 +7988,7 @@ pub(crate) fn install() {
                     // trusted; every view that did not come back is recorded,
                     // so its own next fault is this handler's, and none of them
                     // is left clean.)
-                    return EXCEPTION_CONTINUE_SEARCH;
+                    return terminal_decline(at, block, Gate::FallbackRefused, passes, opened_last, refused_last);
                 }
             }
         }
@@ -7985,7 +7998,9 @@ pub(crate) fn install() {
         match ours {
             Some(exit) => fail(exit),
             None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
-            None => EXCEPTION_CONTINUE_SEARCH,
+            // (After `came_back`'s answer: what the record reads is the state at the return, and a
+            // `came_back` that opened the block is no decline at all.)
+            None => terminal_decline(at, block, Gate::Tail, passes, opened_last, refused_last),
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -8040,7 +8055,6 @@ fn writable(at: usize) -> bool {
 /// `!writable`). `dig`'s "broke on an unwritable page" is not a return site —
 /// that `break` falls through to `Tail` — so it is `Tail` with `loops < 3` and
 /// `opened > 0`, not a gate of its own.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub(crate) enum Gate {
@@ -8060,7 +8074,6 @@ pub(crate) enum Gate {
     NotWrite = 4,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Gate {
     /// The word the record's line names it by, one per gate.
     fn id(self) -> &'static str {
@@ -8080,7 +8093,6 @@ impl Gate {
 /// the record was taken: the record never waits for it, so the memberships are
 /// then unknown rather than false. A gate the record names with `known` false is
 /// one decided on a shard another thread was in, which is itself worth reading.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Marks {
     pub(crate) known: bool,
@@ -8106,7 +8118,6 @@ pub(crate) struct Marks {
 /// is not consulted). `loops` is the ordinal (1-based) of the retry loop's pass
 /// the decline was decided on, and 3 when all three passes ran and opened
 /// nothing; it is 0 for the gates before the loop (`UnderLock`, `NotWrite`).
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Terminal {
     pub(crate) at: usize,
@@ -8126,7 +8137,6 @@ pub(crate) struct Terminal {
     pub(crate) thread: u32,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Terminal {
     /// The line the record ends up in: the gate first, then every field the
     /// decision saw, so one line answers which return it was and what was true there.
@@ -8172,7 +8182,6 @@ impl Terminal {
 /// shard another thread is in answers `known = false` rather than being waited
 /// for. Nothing is inserted, removed or noted, and no `Held` is made — its end
 /// does work of its own.
-#[cfg_attr(not(test), allow(dead_code))]
 fn marks_of(block: usize) -> Marks {
     let Ok(g) = GUARDS[shard_of(block)].try_lock() else {
         return Marks::default();
@@ -8195,11 +8204,12 @@ fn marks_of(block: usize) -> Marks {
 /// last open brought back and `refused` whether it refused one of its range.
 ///
 /// Reads the state and decides nothing: it takes no guard lock ([`marks_of`]
-/// tries and says so), no journal lock, and the census's read lock only where
-/// `open_fault`'s alias census already reads it on a fault (`pages_of`,
-/// `shown_elsewhere`). It changes no protection, no counter and no decision, and
-/// the record it keeps is kept for the thread to hand out, not for a window.
-#[cfg_attr(not(test), allow(dead_code))]
+/// tries and says so — and a fault on a thread *inside* the guards reads none of
+/// their sets at all, so `under-lock` records `known = false` by construction),
+/// no journal lock, and the census's read lock only where `open_fault`'s alias
+/// census already reads it on a fault (`pages_of`, `shown_elsewhere`). It changes
+/// no protection, no counter and no decision, and the record it keeps is kept for
+/// the thread to hand out, not for a window.
 fn terminal_at(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, refused: bool) -> Terminal {
     let regions = regions_of(block, false);
     let terminal = Terminal {
@@ -8212,7 +8222,7 @@ fn terminal_at(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, re
         writable: writable(at),
         bit: PROTECTED.any(block, block + 1),
         in_flight: IN_FLIGHT.any(block, block + 1),
-        marks: marks_of(block),
+        marks: if gate == Gate::UnderLock { Marks::default() } else { marks_of(block) },
         regions_all: regions.all,
         regions_any: regions.any,
         elsewhere: elsewhere(block * BLOCK, BLOCK).len(),
@@ -8224,17 +8234,34 @@ fn terminal_at(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, re
     terminal
 }
 
+/// [`terminal_at`], its line printed, and the handler's answer: a call site reads
+/// `return terminal_decline(...)` and nothing of the decision moves with it.
+///
+/// Unconditional, and outside every window: a decline is the one event that can
+/// end the process, so its line is printed where it happens and not kept for a
+/// forty-frame capture — which is why run99's fatal was not caught. A decline the
+/// title's own handler then answers (`skip_null_faults`) prints too: the handler
+/// cannot know whether this one is the last, and the line before the end names
+/// the one that was. Nothing is counted, nothing is stored, and no switch of the
+/// fault book's is read.
+///
+/// `at` is the exception's address where the system gave one
+/// (`NumberParameters >= 2`); a `not-write` record with `at = 0` may be an
+/// exception that carried no address at all.
+fn terminal_decline(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, refused: bool) -> i32 {
+    let terminal = terminal_at(at, block, gate, loops, opened, refused);
+    tracing::warn!(terminal = %terminal.line(), "a write the guards declined (T041)");
+    windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH
+}
+
 thread_local! {
     /// T041: the first terminal record this thread took, and how many it took. The first is kept whole,
     /// so a second decline on the same thread cannot hide the record a test is reading.
-    #[cfg_attr(not(test), allow(dead_code))]
     static TERMINAL: std::cell::Cell<Option<Terminal>> = const { std::cell::Cell::new(None) };
-    #[cfg_attr(not(test), allow(dead_code))]
     static TERMINALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Keeps `terminal` for this thread, if this thread has not kept one already.
-#[cfg_attr(not(test), allow(dead_code))]
 fn keep_terminal(terminal: &Terminal) {
     let _ = TERMINAL.try_with(|slot| {
         if slot.get().is_none() {
