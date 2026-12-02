@@ -11,7 +11,12 @@ Worktree: `worktrees/t011-carded-range-index`
 | --- | --- |
 | `612975d88e882c0540f202ba46cf616f43811a81` | design note and seven tests; no production |
 | `7a1d34ccbedb29da8db48d49241a33c707318b77` | production: `Carded`/`CardedNear`, `sends`, `carded_near`, counters; one fixture correction |
+| `0539663e6b74e657f0e21059b04e0d2e48392a9b` | initial RED and requested GREEN recorded |
+| `85c2272cc4af7738a72b74ceba294f5a67eb2f8e` | initial GREEN, full gate and first mutations recorded |
 | `6918ede01d8be669f737bd9fc01237dad12eab89` | review follow-up phase 1: scanned tests, prune-hook coverage, comments/design; no counter change |
+| `81b21581e1bf94e921be0e4b7fcf3da7b209f17c` | phase-1 RED recorded |
+| `f0c589c40fc5d23789f32632543f12349e27d4de` | production: return and expose deduped `scanned` candidates |
+| `f541e9d11befbd9a48a5cf786b79068cc2042a2d` | tests-only: exact scanned edge counts and no sentinel |
 
 All pushed to `origin/leotux-t011-carded-range-index`. No `TODO.md` edit.
 
@@ -127,7 +132,7 @@ narrowing test must fail) are also the orchestrator's.
 
 - `victory-7900xtx/crates/victory-gpu/src/shadow.rs` — index, selection,
   counters, prune, `carded_reset`; tests and the fixture correction.
-- `victory-7900xtx/crates/victory-gpu/src/host.rs` — the two near counters in
+- `victory-7900xtx/crates/victory-gpu/src/host.rs` — the three near counters in
   the existing card log line.
 - `docs/knowledge-base/t011-carded-range-index.md` — design note, now marked
   implemented.
@@ -135,12 +140,12 @@ narrowing test must fail) are also the orchestrator's.
 
 ## Next
 
-1. Orchestrator GREEN on `carded_near_tests`, then full gate and return-all
-   mutation.
-2. Upchecked A/B on the 7900 XTX with the usual relay settings; compare
-   `visited` with the carded count and `copied` with the old path's sends, then
-   the last-30 submit-lane median with run84's 4.5 ms.
-3. Only after the A/B update `TODO.md`; this session leaves it untouched.
+1. Build and hash the exact reviewed candidate and queue a matched upchecked
+   A/B. No launch is approved by this log.
+2. Require mechanism engagement and correctness first, then compare the
+   submitting-thread cost with the matched control; run84's 4.5 ms is context,
+   not a standalone matched baseline.
+3. Only after that A/B make the merge/keep/revert decision and update `TODO.md`.
 
 ## Orchestrator gates and mutation
 
@@ -210,7 +215,26 @@ A local scratch rustc mock of the same production/tests reproduced exactly
 this: 8 passed, 2 failed, the two failures above. That is not the repository
 gate and is not claimed as GREEN.
 
-Phase 2 (not this commit): make `reaching` return `(selected, scanned)`, add
-the third `CARD_NEAR_STATS` element and reader element, print it after
-visited/copied, and drain all three in `carded_reset`. No change to ordering,
-pending, lock scope, or selection.
+Phase 2 is implemented at `f0c589c4`: `reaching` returns `(selected, scanned)`,
+`CARD_NEAR_STATS` and its reader have three elements, the card log prints
+scanned after visited/copied, and `carded_reset` drains all three. Ordering,
+pending, lock scope and exact selection are unchanged. `f541e9d1` then removed
+the RED-only sentinel and pinned dedup, dead-hit inclusion, empty/drain and
+same-bucket non-overlap counts directly. No production bytes changed in that
+last commit.
+
+## Phase-2 gates and reviews
+
+- Focused restored GREEN: **10 passed, 0 failed**. Full serial gate at
+  `f541e9d1`: **552 passed, 0 failed, 42 ignored**.
+- Bucket-only full scan with exact filtering retained: **7 passed, 3 failed** —
+  cross-bucket dedup (4 vs 3), zero-scan disjointness (`[0,0,2]` vs `[0,0,0]`),
+  and the full-walk narrowing assertion. Return-all without exact filtering:
+  **5 passed, 5 failed**, including exact disjointness and candidate counts.
+  Applied patches and logs are under `run-dirs/review-gates/t011/`.
+- Independent production review passed at `f0c589c4`; fresh review of the
+  strengthened tests passed at `f541e9d1`. Both found no blocking correctness
+  or security issue and neither approves a performance claim.
+- The design note now records the executed mutations rather than the earlier
+  plan, and its stale sentinel/line-number wording is retired. Runtime A/B
+  remains queued separately and requires its own explicit green light.
