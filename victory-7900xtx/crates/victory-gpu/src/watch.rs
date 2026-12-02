@@ -14048,4 +14048,286 @@ mod whole_span_verifier_tests {
         assert!(published(SPAN, SPAN + BLOCK), "the fixture's block is published");
         (SPAN, block, room)
     }
+
+    /// T039's fixture: `blocks` blocks from the same 4 MiB title address, every
+    /// bit published and none beside. Run96's span shape is `blocks == 64`: one
+    /// `Bits` word over 4 MiB of 64 KiB blocks, starting at a word boundary.
+    /// `span` is page aligned, `first` its first block, `room` the copy's CPU
+    /// side.
+    fn published_run(blocks: usize) -> (usize, usize, Vec<u8>) {
+        const SPAN: usize = 0x0040_0000;
+        let room = vec![0u8; blocks * BLOCK];
+        let first = SPAN / BLOCK;
+        for block in first..first + blocks {
+            PUBLISHED.clear(block);
+            BESIDE.clear(block);
+        }
+        for block in first..first + blocks {
+            PUBLISHED.set(block);
+        }
+        assert!(
+            published(SPAN, SPAN + blocks * BLOCK),
+            "the fixture's {blocks} blocks are published and none is beside"
+        );
+        (SPAN, first, room)
+    }
+
+    /// T039's report of the refusal just made: what the loud line is to say
+    /// about it beside `page` and `written_at`.
+    fn epoch_report() -> EpochReport {
+        epoch_report_in_test().expect(
+            "the verifier made no provenance report for the refusal: epoch_compare neither captures the words its \
+             decision read nor classifies the lapse (T039)",
+        )
+    }
+
+    /// T039 (T1): run96's mechanism, through the real method. The answer is
+    /// clean at the take; one block stops being published in the verifier's
+    /// window; the walk refuses; and the journal has no note anywhere in the
+    /// span. The line this made before T039 said only `page=0x0 written_at=0`
+    /// — no class, no block, no site — which is why the event cost a run to
+    /// attribute, and why the dig enumerated three sites where there are
+    /// twenty.
+    #[test]
+    fn a_clear_in_the_window_is_reported_as_a_premise_lapse_at_its_block() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let before = [
+            EPOCH[2].load(Relaxed),
+            EPOCH[4].load(Relaxed),
+            EPOCH[6].load(Relaxed),
+            EPOCH[0].load(Relaxed),
+            EPOCH[1].load(Relaxed),
+        ];
+        let _clear = arm_window_clear(block, Why::FaultOpen);
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a block that stopped being published in the window is not answered clean");
+        assert_eq!(
+            journal().first_write_after(span, span + BLOCK, since),
+            None,
+            "run96's fields: the journal has no note in the span at any read"
+        );
+        assert_eq!(EPOCH[2].load(Relaxed) - before[0], 1, "the whole-span verifier compared the span once");
+        assert_eq!(EPOCH[4].load(Relaxed) - before[1], 1, "the refusal is counted where it always was");
+        assert_eq!(EPOCH[6].load(Relaxed) - before[2], 1, "and once on the loud line");
+        assert_eq!(EPOCH[0].load(Relaxed) - before[3], 0, "a withheld answer is not counted as answered");
+        assert_eq!(EPOCH[1].load(Relaxed) - before[4], 0, "and none of its bytes are answered clean");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Premise, "no note in the span: the lapse is the premise's, not a note's");
+        assert_eq!((report.first, report.last), (block, block + 1), "the span the report names");
+        assert_eq!(report.unpublished, vec![block], "the one block that stopped being published");
+        assert_eq!(report.block, Some(block), "the report names that block");
+        assert_eq!(report.clear, LastClear::By(Why::FaultOpen), "and the site that cleared it, from the marker");
+    }
+
+    /// T039 (T2): run96's own span shape — sixty-four blocks, one `Bits` word,
+    /// and the clear at a block that is neither the span's first nor its
+    /// lowest. The journal has no note in the span beyond the one that grew the
+    /// summaries to it, so the refusal is the premise's alone. A report that
+    /// looked at the span's first block, or at one block and called it the
+    /// span, cannot produce this.
+    #[test]
+    fn a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean over all sixty-four blocks");
+        assert!(journal().untouched(from, to, since), "and the journal is quiet, not only the bits");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _clear = arm_window_clear(target, Why::Unguard);
+        let answer = shadow.epoch_clean_at_in_test(from, to, since, 0);
+        assert!(!answer, "one unpublished block of sixty-four is enough to withhold the answer");
+        assert_eq!(journal().first_write_after(from, to, since), None, "run96's fields: no note in the span");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Premise, "no note in the span");
+        assert_eq!((report.first, report.last), (first, first + 64), "the whole span, not the block");
+        assert_eq!(
+            report.unpublished,
+            vec![target],
+            "exactly one block of the sixty-four, and not the first: a report of the span's first block cannot name this"
+        );
+        assert_eq!(
+            report.beside, None,
+            "the decision refused on PUBLISHED and its short-circuit never read BESIDE: the report must not claim it did"
+        );
+        assert!(report.beside_blocks.is_empty(), "and nothing is reported beside");
+        assert_eq!(report.block, Some(target), "the report names the block that failed");
+        assert_eq!(report.clear, LastClear::By(Why::Unguard), "and the site that cleared it");
+        let word = report.published.expect("the PUBLISHED word the walk refused on").bits;
+        assert_eq!(word & (1 << 37), 0, "in the captured word itself, block thirty-seven's bit was clear");
+        assert_eq!(word & !(1 << 37), u64::MAX, "and every other bit of the span's word was set");
+    }
+
+    /// T039 (T3): the other bit — a landing beside the guard, in `put_beside`'s
+    /// order. Its refusal has the same *shape* as a cleared `PUBLISHED` bit
+    /// (clean, then not published, no note, `page=0x0`), which is exactly why
+    /// run96's line could not tell the two apart. The report must: every block
+    /// is still published here, and `BESIDE` is what the walk refused on.
+    #[test]
+    fn a_landing_beside_in_the_window_is_reported_as_beside_and_not_as_an_unpublished_block() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _landing = arm_window_beside(target);
+        let answer = shadow.epoch_clean_at_in_test(from, to, since, 0);
+        assert!(!answer, "a block that landed beside its guard is not answered clean");
+        assert_eq!(journal().first_write_after(from, to, since), None, "and no note was made for it");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Premise, "no note in the span");
+        assert!(report.unpublished.is_empty(), "every block was still published: nothing of PUBLISHED moved");
+        assert_eq!(report.beside_blocks, vec![target], "the landing beside the guard, at its block");
+        assert_eq!(report.beside.map(|word| word.bits & (1 << 37)), Some(1 << 37), "the BESIDE word the decision read");
+        assert_eq!(report.block, Some(target), "the report names that block");
+        assert_eq!(
+            report.clear,
+            LastClear::By(Why::Beside),
+            "a landing beside is not a clear: the two reasons must not read the same in the report"
+        );
+    }
+
+    /// T039 (T4): the report must carry the words its decision read, not a read
+    /// made when the line is written. Here the block is published again between
+    /// the walk and the report — what `publish` does to a span on its next
+    /// asking — so a report that read the bits again would say nothing was
+    /// wrong about a block that had just refused the walk.
+    #[test]
+    fn a_republish_before_the_report_does_not_falsify_the_words_the_walk_read() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _clear = arm_window_clear(target, Why::Unguard);
+        let _republish = arm_window_republish(target);
+        let answer = shadow.epoch_clean_at_in_test(from, to, since, 0);
+        assert!(!answer, "the answer was withheld on what the walk saw");
+        assert!(
+            published(from, to),
+            "the block was published again after the walk: the bits now say nothing is wrong"
+        );
+        let report = epoch_report();
+        assert_eq!(
+            report.unpublished,
+            vec![target],
+            "the words the decision read, not the words now: a republish after the walk must not falsify the report"
+        );
+        assert_eq!(report.block, Some(target), "the block is still named");
+        assert_eq!(report.clear, LastClear::By(Why::Unguard), "and the marker stands, as no republish clears it");
+    }
+
+    /// T039 (T5): the marker's table, through the production write path. Every
+    /// site leaves its own reason, and a slot that has another block's mark
+    /// reports unknown rather than that block's reason — an attribution must
+    /// not alias the way a count may.
+    #[test]
+    fn the_last_clear_marker_names_its_site_or_unknown_but_never_another_blocks() {
+        // (A block of no fixture's: 256 GiB, past every copy and every bit this
+        // module touches, so the marks made here cannot be read by another test.)
+        const SCRATCH: usize = 1 << 22;
+        assert_eq!(last_clear(SCRATCH), LastClear::None, "a block no clear has marked");
+        let mut names = std::collections::BTreeSet::new();
+        for why in Why::ALL {
+            unpublish(SCRATCH, why);
+            assert_eq!(last_clear(SCRATCH), LastClear::By(why), "the marker names the site that cleared the block: {why:?}");
+            assert!(names.insert(why.name()), "two sites report the same name: {}", why.name());
+        }
+        assert_eq!(names.len(), Why::ALL.len(), "every site has a name of its own");
+        // (One word a slot: a second block hashing to it overwrites the first's
+        // mark, and neither may be reported as the other.)
+        let other = SCRATCH + CLEARED_SLOTS;
+        unpublish(SCRATCH, Why::FaultTold);
+        unpublish(other, Why::EveryView);
+        assert_eq!(
+            last_clear(SCRATCH),
+            LastClear::Unknown,
+            "a slot overwritten by another block's clear reports unknown, never that block's reason"
+        );
+        assert_eq!(last_clear(other), LastClear::By(Why::EveryView), "and the block whose mark is there is named");
+    }
+
+    /// T039 (T7): the clear on the path that already holds the copy's notes
+    /// (`held: Some`, which `Shadow::nothing_new` reaches and the note seam
+    /// cannot be armed on). A clear takes no lock, so the seam is legal here; a
+    /// seam that copied the note's `held.is_none()` guard never fires, the walk
+    /// finds the span published, and the answer is shipped.
+    #[test]
+    fn a_clear_in_the_window_reaches_the_path_that_holds_the_copys_notes() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _clear = arm_window_clear(target, Why::ApplyRuns);
+        let answer = shadow.epoch_clean_at_held_in_test(from, to, since, 0);
+        assert!(!answer, "the withheld answer does not depend on who took the notes lock");
+        let report = epoch_report();
+        assert_eq!(report.unpublished, vec![target], "and the report names what the held path's walk saw");
+        assert_eq!(report.block, Some(target), "the block");
+        assert_eq!(report.clear, LastClear::By(Why::ApplyRuns), "and the site");
+    }
+
+    /// T039 (T8): the other class, in the same window and the same shape — a
+    /// note the journal made after the take, which is run92's event. Without a
+    /// class field a report could call every refusal a premise lapse, and every
+    /// test above would still pass.
+    #[test]
+    fn a_note_in_the_window_is_reported_as_a_note_and_not_a_premise_lapse() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let _write = arm_window_note(block, next_asking());
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a note in the window still withholds the answer");
+        assert!(
+            journal().first_write_after(span, span + BLOCK, since).is_some(),
+            "the journal has a note in the span after the take: this is run92's class, not run96's"
+        );
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Note, "a note in the span is the note class, never the premise's");
+    }
 }
