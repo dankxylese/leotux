@@ -13679,6 +13679,225 @@ mod tests {
         assert_eq!(probe.declined(), 1, "no open before it: not the guards' to take");
         drop(probe);
     }
+
+    // -----------------------------------------------------------------------
+    // T041 — the terminal decline record (`on_write`'s `EXCEPTION_CONTINUE_SEARCH`
+    // returns). The contract is landed inert: `terminal_at` builds the record and
+    // keeps it for the thread, and nothing calls it yet, so the two decline tests
+    // here read `None` — a missing record at runtime, not a missing type. The
+    // call sites are the next commit; these assertions do not change with it.
+    // -----------------------------------------------------------------------
+
+    /// The contract itself: one word a gate, and a line that names every field a
+    /// record is read for. No fault, no handler, nothing of the guards' — the
+    /// shape the two decline tests below read back off a real one.
+    #[test]
+    fn a_terminal_record_names_its_gate_and_carries_its_state() {
+        let ids: Vec<&str> = [
+            Gate::Tail,
+            Gate::EveryViewRefused,
+            Gate::FallbackRefused,
+            Gate::UnderLock,
+            Gate::NotWrite,
+        ]
+        .iter()
+        .map(|gate| gate.id())
+        .collect();
+        assert_eq!(
+            ids,
+            vec!["tail", "every-view-refused", "fallback-refused", "under-lock", "not-write"],
+            "one word a gate, so a run's log names one thing and not two"
+        );
+        // A record built by hand: the fields a decline must leave, and what its
+        // line says of them. (`Marks::default()` is what an unread shard answers:
+        // unknown, never "nothing of the guards'".)
+        let record = Terminal {
+            at: 0x89fc_ffe8,
+            block: 0x89fc,
+            gate: Gate::Tail,
+            loops: 3,
+            opened: 0,
+            refused: false,
+            writable: false,
+            bit: false,
+            in_flight: false,
+            marks: Marks::default(),
+            regions_all: false,
+            regions_any: true,
+            elsewhere: 0,
+            changes: 4,
+            thread: 7,
+        };
+        let line = record.line();
+        for field in [
+            "gate=tail",
+            "at=0x89fcffe8",
+            "page=0x89fcf000",
+            "block=0x89fc",
+            "off=0xffe8",
+            "loops=3",
+            "opened=0",
+            "refused=false",
+            "writable=false",
+            "bit=false",
+            "in-flight=false",
+            "regions=false/true",
+            "elsewhere=0",
+            "changes=4",
+            "thread=7",
+            "marks={known=false",
+        ] {
+            assert!(line.contains(field), "the line does not say {field}: {line}");
+        }
+        assert!(!Marks::default().known, "an unread shard says so rather than saying nothing of the guards'");
+    }
+
+    /// T041, a give-back refused on a block a plan has guarded and its all-view
+    /// repair refusing too: the store ends at `on_write`'s every-view return
+    /// (`refused`, with nothing opened). The record must name that gate and the
+    /// two fields that tell it from the tail — `refused`, and a `desynced` record
+    /// left by the refusal. This is the run99 candidate no `Fault` record can
+    /// express: a give-back that was asked for and did not come back.
+    #[test]
+    fn every_view_refused_decline_leaves_one_terminal_record() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: guarded and read-only");
+        // (Every give-back of the block refused: the open's and the all-view
+        // repair's after it, so the decline is the every-view return and not the
+        // tail's.)
+        seams::arm_failed_give_back_always(block);
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view; the probe opens the page once the guards decline.
+        unsafe { (at as *mut u32).write(0x7411_0001) };
+        assert_eq!(
+            probe.declined(),
+            1,
+            "the store must be declined: one let through onto a page the repair could not open faults for ever"
+        );
+        // SAFETY: the store the probe's open let through.
+        assert_eq!(unsafe { (at as *const u32).read() }, 0x7411_0001);
+        let record = terminal_in_test();
+        assert_eq!(
+            record.map(|terminal| terminal.gate),
+            Some(Gate::EveryViewRefused),
+            "a write the guards declined must leave one terminal record naming the gate it declined at (T041)"
+        );
+        let record = record.expect("the gate assertion named the record's absence");
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        assert_eq!((record.block, record.at), (block, at), "the block and the address the record is of");
+        assert_eq!(record.loops, 1, "the decline was decided in the retry loop's first pass, on its refusal");
+        assert_eq!(
+            (record.opened, record.refused),
+            (0, true),
+            "nothing came back, and a give-back of the open was refused: the two fields that tell this gate from the tail's"
+        );
+        assert!(
+            !record.writable && !record.bit && !record.in_flight,
+            "the state it was decided on: read-only, no bit of ours, no call in flight"
+        );
+        assert!(record.marks.known, "the record read the shard it was decided in");
+        assert!(
+            !record.marks.protected && !record.marks.clean && record.marks.desynced,
+            "the open took the entry out and the refusal left its record: {:?}",
+            record.marks
+        );
+        assert!(
+            record.regions_any && !record.regions_all,
+            "an owned region of a view is there and read-only still: the give-back that did not come"
+        );
+        drop(probe);
+    }
+
+    /// T041, a page of a tracked view made read-only with no write of the title's
+    /// ever having opened it, and no bit, entry or record of the guards': the
+    /// state run99's dig calls the unbookmarked fault. It is declined — correctly;
+    /// a page read-only for a reason of its own is not the guards' to open — and
+    /// the record's job is to name *which* refusal it was, not to make it a bug.
+    /// Nothing `Fault` writes can say this: the store was never taken.
+    #[test]
+    fn an_unbookmarked_read_only_view_decline_leaves_one_terminal_record() {
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        assert_eq!(protection_of(view), PAGE_READONLY);
+        // (The premises, before the store: nothing of the guards' holds it.)
+        assert!(!PROTECTED.all(block, block + 1), "the premise: no bit of ours");
+        assert!(!guarded(block, |g| g.protected.contains(block)), "the premise: no entry");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "the premise: no refusal record");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards refuse it.
+        unsafe { (view as *mut u32).write(1) };
+        assert_eq!(probe.declined(), 1, "no open before it: not the guards' to take");
+        let record = terminal_in_test();
+        assert_eq!(
+            record.map(|terminal| terminal.gate),
+            Some(Gate::Tail),
+            "a write the guards declined must leave one terminal record naming the gate it declined at (T041)"
+        );
+        let record = record.expect("the gate assertion named the record's absence");
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        assert_eq!((record.block, record.at), (block, view), "the block and the address the record is of");
+        assert_eq!(record.loops, 3, "all three passes ran and opened nothing");
+        assert_eq!(
+            (record.opened, record.refused),
+            (0, false),
+            "nothing was opened and nothing was refused: the walk found nothing of the guards' to ask for"
+        );
+        assert!(
+            !record.writable && !record.bit && !record.in_flight,
+            "read-only, no bit of ours, no call in flight"
+        );
+        assert!(
+            record.marks.known
+                && !record.marks.protected
+                && !record.marks.clean
+                && !record.marks.desynced
+                && !record.marks.foreign
+                && !record.marks.absent
+                && !record.marks.aliased
+                && !record.marks.left_alone,
+            "nothing of the guards' holds the block: {:?}",
+            record.marks
+        );
+        assert!(
+            record.regions_any && !record.regions_all,
+            "an owned region of a view is there, read-only: the page was not someone else's"
+        );
+        assert_eq!(record.elsewhere, 0, "one view of these bytes: the census shows no second address");
+        drop(probe);
+    }
+
+    /// T041's control: a store the guards take leaves no terminal record. The
+    /// window's state, with its give-back coming back — the fallback opens the
+    /// block and the store goes on. A decline recorded here would be the run70/75
+    /// crash by another name, and a record kept here would make the record
+    /// useless (one a store, not one a decline).
+    #[test]
+    fn a_taken_write_leaves_no_terminal_record() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (_views, view, gap) = window_left_read_only();
+        forget_terminal();
+        let at = gap * BLOCK + 16;
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler's fallback.
+        unsafe { (at as *mut u32).write(0x7411_0003) };
+        assert_eq!(probe.declined(), 0, "the fallback takes the write: a decline here is the run70/75 crash");
+        assert!(writable(at), "opened");
+        assert_eq!(terminals_in_test(), 0, "a store the guards took is no terminal record");
+        assert!(terminal_in_test().is_none(), "nor a record's state");
+        drop(probe);
+    }
 }
 
 #[cfg(test)]
