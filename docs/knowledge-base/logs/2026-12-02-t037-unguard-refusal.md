@@ -1,6 +1,6 @@
 # T037: refused unguard give-backs — measured RED
 
-Lane state: **RED-proven, tests only**. Branch `leotux-t037-unguard-refusal`,
+Lane state: **review — production GREEN and full serial gate passed**. Branch `leotux-t037-unguard-refusal`,
 worktree `worktrees/t037-unguard-refusal`. Runtime tree `victory-7900xtx`.
 The preserved tests were based on the reviewed T034+T035 integration
 `1aa47ca89432d80e425c9d67328ef861a82ebf29`; no production line changed for this
@@ -144,3 +144,26 @@ plus this ticket's pair), and two fresh memory-model reviews. The exact command
 shapes, mutation and residual risks are in
 `/home/manse/.hermes/cache/scratch/t037-production-findings.md`. No runtime
 candidate or game launch is authorized by this lane.
+
+## Orchestrator GREEN, mutation and full gate
+
+At production HEAD `a38f160815417c47cfaffbd7f9bc8a1ca1e1582b`, the focused
+unprefixed diagnostic serial gate passed all **14/14** selected cases
+(`run-dirs/review-gates/t037/green-a38f1608-focused.log`): the new refusal and
+success pair, T034's off-lock pair, the existing fallback/remap/partial-run
+controls, and every named title-owned/foreign negative control. In particular,
+the refused unguard now leaves fallback-eligible provenance, successful
+give-backs leave none, partial-run answers still open only blocks that came
+back, and no title/foreign read-only refusal was widened.
+
+A disposable detached tree reverted only `df647088`, leaving every test intact.
+The success control passed and the refusal test reproduced the exact original
+RED at `watch.rs:10459` (`mutation-control-success.log` and
+`mutation-red-without-unguard-record.log`). The disposable tree was removed.
+The exact production branch then passed the new pair **2/2** again
+(`post-mutation-green-a38f1608.log`) and the full normal diagnostic serial gate
+passed **549 passed, 0 failed, 42 ignored** (`full-a38f1608-serial.log`). No
+production or test edit occurred after that gate.
+
+Two fresh sequential memory-model reviews are the remaining deterministic gate.
+No runtime candidate has been built and no game has been launched.
