@@ -1,9 +1,9 @@
 # T039: the epoch premise lapse, and the provenance that names it
 
-Lane state: **production-ready + T5 fixture fix** (design → seams → tests →
-implementation → slot reset; the orchestrator runs focused GREEN and the full
-serial gate next — this is not a GREEN claim, and the next rate-1 run is
-correctness-only, §13).
+Lane state: **runtime-awaiting** (design → seams → tests → implementation →
+fixtures → focused GREEN 10/10 → full prefixed serial 564/3/42 → two independent
+memory-model reviews PASS). Not merged. The next rate-1 run is correctness-only,
+never a timing baseline (§13).
 
 Branch `leotux-t039-epoch-clear-provenance`, worktree
 `worktrees/t039-epoch-clear-provenance`, base `2aca0f88` (T034+T035+T010+T037, no
@@ -270,10 +270,12 @@ the added fields on the existing line — measured against these tests.
 | `0adade46` | §10–§11, state `production-ready` | none (docs) |
 | `f16fc711` | T5 forgets its slot before the `None` read | none: `cfg(test)`, one zeroing store |
 | `2809fe9b` | §11's audit of T5, §13, the state line | none (docs) |
-| `5eb2c898` | T2's word assertion, corrected — **the last commit that changes code** | none: tests only |
-| this commit | §14, the focused-GREEN evidence | none (docs) |
+| `5eb2c898` | T2's word assertion, corrected | none: tests only |
+| `86da4dde` | §14, the focused-GREEN evidence — **the reviewed HEAD** | none (docs) |
+| `7c0b89c8` | review 2 §12.3: the `class=premise` gloss in three strings and the `EPOCH` doc; `block`'s word scope | none: comments and two literals |
+| this commit | §15, the close record | none (docs) |
 
-Measure the branch head; only this log follows `5eb2c898`.
+Measure the branch head; only this log follows `7c0b89c8`.
 
 Files touched, and nothing else: `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
 `victory-7900xtx/crates/victory-gpu/src/shadow.rs`, this log. `git diff --check`
@@ -427,8 +429,8 @@ T039's capture, or a run with `VICTORY_EPOCH_VERIFY` off, and must say which it
 is. Anything else reads this cost as a regression or as noise, and it is neither
 — it is the instrument.
 
-State: **production-ready + fixture fix** (focused GREEN 9/10 at `2809fe9b`; the
-tenth a test assertion, corrected in `5eb2c898` — see §14).
+State at that point: production-ready + fixture fix; focused GREEN 9/10 at
+`2809fe9b`, the tenth a test assertion, corrected in `5eb2c898` (§14).
 
 ## 14. The T2 word assertion, corrected (measured)
 
@@ -453,9 +455,101 @@ untouched, and no other assertion in any test changed. The capture half of the
 report is now *evidenced* rather than assumed: the run produced the exact word
 run96's span shape should.
 
-State: **production-ready; focused GREEN 9/10 at `2809fe9b`, the tenth a test
-assertion, corrected in `5eb2c898`** — the last commit that changes code. Not
-GREEN: the focused gate must be re-run on the corrected tree, then the full
-serial gate. §13 stands: the next rate-1 run is correctness-only, never a timing
-baseline.
+State at that point: focused GREEN 9/10 at `2809fe9b`, the tenth a test
+assertion, corrected in `5eb2c898`. The gates were then re-run on the corrected
+tree and passed — §15. §13 stands: the next rate-1 run is correctness-only,
+never a timing baseline.
+
+## 15. Close: the measured gates, the reviews, and runtime-awaiting
+
+State: **runtime-awaiting**. Reviewed HEAD `86da4dde`; the only change after it
+is `7c0b89c8`, review 2 §12.3's wording correction (doc comments and two string
+literals — see below). **Not merged.**
+
+| gate | result | evidence |
+|---|---|---|
+| RED, tests-only tree `cd196ea7` | **valid**: seven cases exit 101 for the intended reason, three controls `0` with `1 passed` each | `run-dirs/review-gates/t039/red-*.log`, `red-summary.json` (18:32) |
+| focused GREEN, `86da4dde` | **10/10**, each `--exact` in its own process, `1 passed; 0 failed` | `green-*.log`, `green-summary.json` (18:50) |
+| full prefixed serial, `86da4dde` | **564 passed, 3 failed, 42 ignored** | `full-86da4dde-serial-prefixed.log` (18:51) |
+| conditions | HEAD, production SHA, worktree, both command shapes, drivers, environment, result | `run-dirs/review-gates/t039/conditions-86da4dde.txt` (19:02) |
+| review 1 | **PASS** | `leonida-reviews/t039-review1.md` |
+| review 2 (final) | **PASS** | `leonida-reviews/t039-review2.md` |
+
+RED, in the reviewers' words: six of the seven panic at `watch.rs:14086` inside
+the `epoch_report()` helper, i.e. *after* their mechanism assertions (`!answer`,
+the `EPOCH[2]/[4]/[6]` deltas, T1's `first_write_after == None`) had passed, and
+T5 at its first table entry (`left: None`, `right: By(Beside)`). No compile
+error in any log. Its timestamps (18:32) precede `b5eb4482` (18:40:11), and
+nothing between the test commits and it changes code.
+
+The full serial's three failures are exactly the established runner-exposure
+baseline — `descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in`,
+`descriptor::tests::a_fresh_table_holds_the_half_views_past_its_range_starts`,
+`titlewrite::tests::sites_are_not_written_into_the_source_tree` — in files this
+lane does not touch. The declared baseline sentence is
+`run-dirs/review-gates/t037/integ-3f03d780-conditions.txt:15-17`: "Expected full
+prefixed: 557 passed, 3 failed, 42 ignored; failures must be exactly the three
+established runner-exposure baseline names", and
+`integ-3f03d780-full-prefixed.log:764` shows that line. `2aca0f88` is `3f03d780`
+plus one docs commit, so the code and test set are the same; **564 = 557 + 7**,
+and the seven are exactly T1–T5, T7, T8 (609 total against the base's 602).
+
+Review 1's substance survived review 2's independent re-derivation. Two review 1
+items do not: its residual 5 (`epoch_clean_at_held_in_test` is not `#[cfg(test)]`)
+is void — the method sits inside `#[cfg(test)] impl Shadow` and no production
+build carries it — and its baseline citation named
+`t037/green-a38f1608-conditions.txt` where the sentence and the 557 figure are in
+`t037/integ-3f03d780-conditions.txt`. Review 2 §8 records both; nothing else in
+review 1 was contradicted.
+
+### Carried forward to the T034 run
+
+1. **The beside leg is read from the fields, not from `class`.** `class=premise`
+   means "no note anywhere", which is true on both legs. A beside-leg refusal
+   prints `published_at_walk=none`, `unpublished=0`, `beside>=1`; a
+   `PUBLISHED`-leg refusal prints a failing `published_at_walk` and
+   `beside_at_walk=not-read`. Read the leg from those.
+2. **On that leg `clear=` names an older clear of the same block.** The bit is
+   still set, so the named clear predates the block's last publish; it is the
+   last clear *recorded* for that block, and it is not that refusal's cause. On
+   the `PUBLISHED` leg the named clear is the in-window one in all but two
+   bounded cases (the failing store not yet visible to this core; a distant
+   block aliasing the slot, which reads `unknown`). A later clear of the same
+   block, before the line is written, also overwrites the slot.
+3. **`class` and `clear` are formatting evidence only.** No decision, no counter
+   and no run criterion reads them: `EPOCH[4]`/`[6]` still increment on
+   `clean && !walk` before and independently of the report, the answer is still
+   withheld and the ordinary copy still taken. A mislabelled line cannot make a
+   disagreeing run pass, and a correct one cannot make a clean run fail. The
+   T034 run's criteria — zero disagreements, zero unhandled faults, zero
+   descriptor losses — are untouched by this ticket.
+
+### The wording correction after the reviewed HEAD (`7c0b89c8`)
+
+Review 2 §12.3: the strings that glossed `class=premise` as "a block that
+stopped being published" now say "stopped being published, or landed beside its
+guard and is still published" (`Class`, the loud message, `epoch_line`), and the
+same false gloss in the `EPOCH` doc — a fourth occurrence review 2's R1 did not
+list — is corrected the same way. `EpochReport.block` now says "exactly one
+block of the word it read", not "of the span", and records that a span wider
+than one word names the first failing word only (review 2 R4).
+
+That commit is doc comments and two string literals, nothing else: no executable
+code, no counter, no test, no assertion (`git diff` 18 added, 11 removed, every
+line a `///` or inside the two literals). No gate is claimed for it. The
+reviewed mechanism and the measured evidence above are unchanged by it; if the
+orchestrator wants a gate naming the new HEAD, it is a re-run of the same two
+commands, not a new measurement of anything.
+
+### Named, not done
+
+Review 2 §12.4's two optional mutations — a capture taken from the clean read
+(⇒ T2 fails) and `held.is_none()` copied around the clear (⇒ T7 fails) — are
+argued from the assertions in review 2 §6 and are not measured. Review 2 §6's
+coverage gaps stand open: no span wider than one word, `Why::from_u8`'s `None`
+arm unreachable through `unpublish`, `Why::ALL`'s arity not asserted against the
+enum. None of them blocks the T034 run.
+
+Next: the T034 diagnostic run, whose `class=`/`block=`/`clear=` fields are what
+this lane was built to produce — and whose timings are not a baseline (§13).
 
