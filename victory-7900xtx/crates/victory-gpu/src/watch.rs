@@ -3425,6 +3425,12 @@ impl LastClear {
 /// short-circuit never reached it — `published()` asks `PUBLISHED` first and
 /// `BESIDE` only if that answered yes — and the report says so rather than
 /// pretending the word was read.
+///
+/// `read_at`/`window` are the note window's measure (T040): the asking counter
+/// as the clean answer was computed, and the askings between that and the
+/// note, so a `class=note` line can say whether it was the very next asking or
+/// a reader delayed across other threads' writing sections. Both are inert in
+/// this contract — carried, defaulted to `None`, and printed nowhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EpochReport {
     pub class: Class,
@@ -3458,6 +3464,32 @@ pub(crate) struct EpochReport {
     /// same block between the window and the line overwrites the slot, so this
     /// is the last one recorded, not necessarily the one in the window.)
     pub clear: LastClear,
+    /// The asking counter as it stood immediately after the clean answer was
+    /// computed ([`ASKED`], one relaxed load — the capture T040 adds next).
+    /// `None` until then: this contract carries the field and nothing loads
+    /// it, so no refusal's report changes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub read_at: Option<u64>,
+    /// How wide the two-read window was, in askings: the note's asking less
+    /// `read_at` ([`window_of`]). `Some` only where both are known — a named
+    /// note and a captured counter — so a `class=premise` line, which has no
+    /// note to measure from, carries `None`. `window == 1` is the narrowest
+    /// window there is: the note was the very next asking, and the reader lost
+    /// the journal's hand-off once; a larger one is a reader delayed across
+    /// other threads' writing sections (run98 §6.2). `None` until the capture
+    /// lands.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub window: Option<u64>,
+}
+
+/// [`EpochReport::window`] from the note the comparison found and the asking
+/// counter it captured after the clean answer: `written_at - read_at`, or
+/// `None` where either is missing or the note's asking is not after the
+/// counter's (a note the read already held cannot make a window — it is the
+/// agreeing pair, not a refusal).
+fn window_of(note: Option<(usize, u64)>, read_at: Option<u64>) -> Option<u64> {
+    let (_, written_at) = note?;
+    written_at.checked_sub(read_at?)
 }
 
 /// The last site that cleared `block`'s [`PUBLISHED`] bit, as far as the marker
@@ -3535,6 +3567,12 @@ fn epoch_report(start: usize, end: usize, note: Option<(usize, u64)>) -> EpochRe
         ([one], []) | ([], [one]) => Some(*one),
         _ => None,
     };
+    // (No capture yet (T040): the field the line and the tests will read is
+    // carried and left `None`. The implementation adds one relaxed load of
+    // [`ASKED`] right after the clean answer, carries it here, and then
+    // `window_of` answers a note's width from it. Nothing in this comparison
+    // loads the counter, and the line prints neither.)
+    let read_at: Option<u64> = None;
     EpochReport {
         class: match note {
             Some(_) => Class::Note,
@@ -3549,6 +3587,8 @@ fn epoch_report(start: usize, end: usize, note: Option<(usize, u64)>) -> EpochRe
         beside_blocks,
         block,
         clear: block.map_or(LastClear::None, last_clear),
+        read_at,
+        window: window_of(note, read_at),
     }
 }
 
