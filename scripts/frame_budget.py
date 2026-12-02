@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Report comparable frame-budget metrics from VIctory trace logs."""
+"""Report comparable frame-budget metrics from VIctory trace logs.
+
+Two bases, never mixed. Per-frame series come from counters the host drains on
+the same meter line it divides by ("every second"); the declaration compare
+block ("card compare by declaration") is drained on the five-second line and
+divided by one second's frames, so it is reported as raw totals under
+`drained.last30`, marked `"per_frame": false`, and kept out of comparisons.
+"""
 
 import argparse
 import hashlib
@@ -49,6 +56,19 @@ COMPARE_RE = re.compile(
     r"\((?P<precise_mb>" + NUMBER + r") MB\), of them fetched " + NUMBER +
     r" and " + NUMBER + r";"
 )
+# CARD_STATS drains on each meter tick and divides by that tick's frames, so
+# "pieces compared on the card" is a rate; its text prints only at five seconds.
+CARD_COPIES_RE = re.compile(
+    r"host copies in the card's memory: [0-9]+ copies [0-9]+ MB, their bytes "
+    r"from before [0-9]+ MB; per frame: " + NUMBER + r" MB sent up in "
+    r"[0-9]+ ranges, (?P<pieces>[0-9]+) pieces compared on the card, "
+    r"[0-9]+ of them fetched \(" + NUMBER + r" MB\)"
+)
+
+# A series the host prints with "per frame:" only because it divides by one
+# line's frames, while the counter behind it drained over several.
+DRAINED_SCOPE = "drained.last30"
+PER_FRAME_SCOPE = "per_frame.last30"
 
 SUBMIT_TERMS = (
     "writes_under_flights_ms",
@@ -120,6 +140,12 @@ def parse_trace(path, world_draws):
     guard = {term: [] for term in GUARD_TERMS}
     workload = {term: [] for term in WORKLOAD_TERMS}
     compare = {term: [] for term in COMPARE_TERMS}
+    # Meter ticks since the previous declaration line. The card-clock line is
+    # printed on every tick; the FPS text is printed only on the five-second
+    # declaration drain and therefore cannot measure the drain's cadence.
+    drain_frame_samples = []
+    meter_lines_since_drain = 0
+    card_pieces = []
 
     for line in text.splitlines():
         match = FRAME_RE.search(line)
@@ -134,6 +160,7 @@ def parse_trace(path, world_draws):
             continue
         match = CLOCK_RE.search(line)
         if match:
+            meter_lines_since_drain += 1
             clock_samples += 1
             if latest_frame_ms is None:
                 dropped_before_first_fps += 1
@@ -166,12 +193,19 @@ def parse_trace(path, world_draws):
             compare["whole_mb"].append(float(match.group("whole_mb")))
             compare["precise_pieces"].append(int(match.group("precise_pieces")))
             compare["precise_mb"].append(float(match.group("precise_mb")))
+            drain_frame_samples.append(meter_lines_since_drain)
+            meter_lines_since_drain = 0
+            continue
+        match = CARD_COPIES_RE.search(line)
+        if match:
+            card_pieces.append(int(match.group("pieces")))
+            continue
 
     telemetry_samples = sum(
         len(values)
         for family in (submit, guard, workload, compare)
         for values in family.values()
-    )
+    ) + len(card_pieces)
     if not frames and not telemetry_samples:
         raise ReportError("%s contains no complete FPS or telemetry samples" % path)
 
@@ -199,13 +233,27 @@ def parse_trace(path, world_draws):
           for term in GUARD_TERMS),
         *((("workload." + term), "last30", workload[term], 30)
           for term in WORKLOAD_TERMS),
-        *((("compare." + term), "last30", compare[term], 30)
-          for term in COMPARE_TERMS),
     ):
         selected = values[-window:]
         metrics[scoped_key(name, scope, len(selected), window)] = summary(
             values, window=window
         )
+
+    # Drained over several meter lines and divided by one: raw totals, said so.
+    for term in COMPARE_TERMS:
+        selected = compare[term][-30:]
+        record = summary(compare[term], window=30)
+        record["per_frame"] = False
+        record["drain_frame_samples"] = list(drain_frame_samples[-30:])
+        key = scoped_key("compare." + term, DRAINED_SCOPE, len(selected), 30)
+        metrics[key] = record
+
+    # The every-tick drain (printed only at five seconds): the per-frame basis.
+    selected = card_pieces[-30:]
+    record = summary(card_pieces, window=30)
+    record["per_frame"] = True
+    metrics[scoped_key("card.pieces_compared", PER_FRAME_SCOPE,
+                       len(selected), 30)] = record
 
     report = {
         "trace": {
@@ -231,6 +279,18 @@ def number_text(value):
     return str(value)
 
 
+def record_basis(record):
+    """Why a series is not a rate, for the text report; None when it is one."""
+    if record.get("per_frame") is not False:
+        return None
+    samples = record.get("drain_frame_samples") or []
+    if samples:
+        return "basis=drained over %d drain(s), each %s meter lines, not per frame" % (
+            len(samples), ",".join(str(count) for count in samples)
+        )
+    return "basis=drained, not per frame"
+
+
 def text_report(report):
     trace = report["trace"]
     lines = [
@@ -245,17 +305,33 @@ def text_report(report):
         if "p90" in record:
             fields.append("p90=" + number_text(record["p90"]))
             fields.append("fps_median=" + number_text(record["fps_median"]))
+        basis = record_basis(record)
+        if basis:
+            fields.append(basis)
         lines.append(key + ": " + " ".join(fields))
     lines.extend((
         "p90 = sorted[int(0.9*(n-1))]",
         "busy_ms = frame_ms*busy_pct/100",
         "pair = latest preceding FPS",
+        "drained = per_frame false: totals over meter lines, never a rate",
     ))
     return "\n".join(lines) + "\n"
 
 
 def canonical_metric_key(key):
     return re.sub(r"\(n=[0-9]+\)\]$", "]", key)
+
+
+def comparable(record):
+    """Whether a metric record has a per-frame basis, so may be compared."""
+    return record is not None and record.get("per_frame") is not False
+
+
+def comparable_median(record):
+    """The median of a record that may be compared; None when it may not."""
+    if record is None or record.get("per_frame") is False:
+        return None
+    return record["median"]
 
 
 def comparison_report(old_analysis, new_analysis):
@@ -274,6 +350,10 @@ def comparison_report(old_analysis, new_analysis):
     for key, old_record in old_metrics.items():
         new_record = new_metrics.get(key)
         if new_record is None:
+            continue
+        # A drain is not a change: without a per-frame basis there is nothing
+        # to subtract, so it stays out of the delta table (T036).
+        if not (comparable(old_record) and comparable(new_record)):
             continue
         old_value = old_record["median"]
         new_value = new_record["median"]
@@ -304,8 +384,8 @@ def comparison_report(old_analysis, new_analysis):
     for term in ("submissions", "title_copies", "checked_mb"):
         key = "workload.%s[last30]" % term
         workload_values[term] = (
-            old_metrics[key]["median"],
-            new_metrics[key]["median"],
+            comparable_median(old_metrics.get(key)),
+            comparable_median(new_metrics.get(key)),
         )
 
     ratios = []

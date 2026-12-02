@@ -31,7 +31,10 @@ Two-trace JSON: {"reports": {"old": <single-trace object>, "new": ...},
                  "comparison": {"deltas": {...}, "workload": {...},
                                 "verdict": "matched-workload" | ...}}
   deltas: one entry per compared metric under the same "<name>[<scope>]" key,
-  each {"old", "new", "delta"} where delta = new - old.
+  each {"old", "new", "delta"} where delta = new - old. Only per-frame series
+  are compared: a metric whose record says "per_frame": false is omitted from
+  deltas and from workload, so a five-second drain can never be read as a
+  change or move a verdict.
   workload: {"world_n": {"old", "new"}, then "draws", "submissions",
   "title_copies", "checked_mb", each {"old", "new", "ratio"}}.
   verdict: "matched-workload" only when both sides' world n >= 5 and every ratio
@@ -51,8 +54,36 @@ Scopes (exact names):
                                            blocks_readonly
   workload.<term>[last30]                  submissions, title_copies,
                                            title_copies_mb, checked_mb, guard_faults
-  compare.<term>[last30]                   whole_pieces, whole_mb, precise_pieces,
-                                           precise_mb
+  compare.<term>[drained.last30]           whole_pieces, whole_mb, precise_pieces,
+                                           precise_mb — NOT per frame, see below
+  card.pieces_compared[per_frame.last30]   the every-tick CARD_STATS drain, per frame
+
+  compare.<term>[drained.last30]
+      The printed totals verbatim, in file order: never rescaled. The record
+      carries "per_frame": false and "drain_frame_samples": [K, ...], the
+      number of meter lines each drain covered, measured in the trace (0 when
+      two drains are adjacent). Its text-mode line must say "not per frame" on
+      that line, so a reader cannot take the number for a rate. The series is
+      omitted from `deltas` and from `workload`; it never moves a verdict.
+      Anything rederived from a historical compare.whole_* value (a share of
+      frame time, a percentage, a keep/revert verdict) is not evidence.
+  card.pieces_compared[per_frame.last30]
+      From the "host copies in the card's memory: ... per frame:
+      ... pieces compared on the card, ..." line (CARD_STATS), which the host
+      drains on every meter tick but prints only on the five-second line:
+      the only per-frame compare basis in the report. "per_frame": true. The
+      printed sample is real, but a stall in one of the other four seconds is
+      invisible in this series; clock_samples records the full tick coverage.
+
+Cadence (T036, pinned): the host drains CARD_KINDS ("card compare by
+declaration") only on its five-second line, and divides that total by the
+frames of the last ~1 s meter line. The four numbers on that line are therefore
+totals over a measured, variable number of meter lines, divided by one line's
+frame count (one line may be a 3-frame stall), so they are not rates and no
+fixed divisor -- 5, or 5 s / 1 s, or the run's mean fps -- recovers the
+per-frame value. The reference traces under run-dirs/ show 3-5 lines per
+completed drain; adjacent drains measure 0. Neither is a hard bound in either
+direction.
 
 Statistics (pinned): median = statistics.median; p90 = sorted[int(0.9*(n-1))].
 
@@ -62,10 +93,11 @@ Clock rows before the first frame sample are counted in
 trace.dropped_before_first_fps and dropped. No timestamp or block join.
 
 Text mode (no --json) must print, verbatim, one line per metric using the scope
-labels above, plus these three definition literals:
+labels above, plus these four definition literals:
   "p90 = sorted[int(0.9*(n-1))]"
   "busy_ms = frame_ms*busy_pct/100"
   "pair = latest preceding FPS"
+  "drained = per_frame false: totals over meter lines, never a rate"
 and is byte-identical between two runs over the same input.
 
 Fixtures are generated inline from literals; no game log is committed and no
@@ -87,6 +119,8 @@ TOOL = os.path.join(REPO, "scripts", "frame_budget.py")
 WORLD_SCOPE = "world.draws>=500"
 PAIRED_ALL = "paired.latest_fps.all"
 PAIRED_LAST20 = "paired.latest_fps.last20"
+DRAINED_SCOPE = "drained.last30"      # over a 5 s drain of meter lines, not a frame
+PER_FRAME_SCOPE = "per_frame.last30"  # the every-tick CARD_STATS drain basis
 
 # The recorded run84 frame samples: (fps, ms/frame, draws/frame). Numbers only,
 # taken from the documented baseline so the all/world anchors are pinned.
@@ -131,10 +165,11 @@ REQUIRED_METRICS = [
     ("workload.title_copies_mb", "last30"),
     ("workload.checked_mb", "last30"),
     ("workload.guard_faults", "last30"),
-    ("compare.whole_pieces", "last30"),
-    ("compare.whole_mb", "last30"),
-    ("compare.precise_pieces", "last30"),
-    ("compare.precise_mb", "last30"),
+    ("compare.whole_pieces", DRAINED_SCOPE),
+    ("compare.whole_mb", DRAINED_SCOPE),
+    ("compare.precise_pieces", DRAINED_SCOPE),
+    ("compare.precise_mb", DRAINED_SCOPE),
+    ("card.pieces_compared", PER_FRAME_SCOPE),
 ]
 
 REQUIRED_TEXT = [
@@ -154,9 +189,11 @@ REQUIRED_TEXT = [
     "workload.guard_faults[",
     "compare.whole_mb[",
     "compare.precise_mb[",
+    "card.pieces_compared[",
     "p90 = sorted[int(0.9*(n-1))]",
     "busy_ms = frame_ms*busy_pct/100",
     "pair = latest preceding FPS",
+    "drained = per_frame false: totals over meter lines, never a rate",
 ]
 
 
@@ -257,6 +294,33 @@ def compare_line(whole_pieces, whole_mb, precise_pieces, precise_mb, index=0):
     return _plain(index, "victory_gpu::host", message)
 
 
+def card_stats_line(pieces, ranges=120, sent_mb="45.9", fetched=5,
+                    fetched_mb="0.3", index=0):
+    """CARD_STATS, drained every tick but printed only at five seconds.
+
+    ``card_stats()`` drains on every meter tick and divides by that tick's
+    frames, so "pieces compared on the card" is a rate even though this text
+    appears only on the five-second line, unlike the CARD_KINDS block above.
+    """
+    message = (
+        "host copies in the card's memory: 1200 copies 3200 MB, their bytes "
+        "from before 2900 MB; per frame: %s MB sent up in %d ranges, %d pieces "
+        "compared on the card, %d of them fetched (%s MB) with 0.1 more waits "
+        "for the card (0.2 ms)" % (sent_mb, ranges, pieces, fetched, fetched_mb)
+    )
+    return _plain(index, "victory_gpu::host", message)
+
+
+def card_passes_line(index=0):
+    """The every-line CARD_PASSES line: valid per-frame, and not the kinds."""
+    return _plain(
+        index, "victory_gpu::host",
+        "our passes over copies in the card's memory per frame: 0 hash passes "
+        "over 0 pieces after ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 "
+        "joins them: now off), 2 compare passes",
+    )
+
+
 DECOYS = [
     _plain(0, "victory_gpu::queue::behind",
            "submissions prepared by a thread of ours, per frame "
@@ -273,6 +337,38 @@ DECOYS = [
            "texture refreshes per frame, all threads: 4.0 ms, of them 0.0 ms "
            "waiting for a texture another thread is refreshing"),
 ]
+
+
+# ------------------------------------------------- T036 cadence fixture (rates)
+#
+# One meter line per ~1 s, and the host's five-second line lands after a
+# variable number of them. These synthetic windows stay inside the 3-5 range
+# measured in the reference traces under run-dirs/; that range is evidence,
+# not a host limit.
+# Each line compares CARD_WHOLE_PER_FRAME pieces under whole-buffer declarations
+# and CARD_PRECISE_PER_FRAME under precise spans -- a rate that does not change
+# between the two traces.
+CARD_WHOLE_PER_FRAME = 700
+CARD_PRECISE_PER_FRAME = 30
+# What the every-tick CARD_STATS drain says: both kinds together, per frame.
+CARD_STATS_PER_FRAME = CARD_WHOLE_PER_FRAME + CARD_PRECISE_PER_FRAME
+
+# (frames reported by each ~1 s line, 0-based indices of the five-second lines)
+# The old trace has a mid-run three-line drain and a four-line drain ending on
+# a 3-frame stall: that drain's total is divided by 3 frames against a
+# 700-piece rate. Its five windows are [5, 3, 5, 4, 5].
+OLD_CADENCE = (
+    [14, 14, 15, 13, 10, 15, 14, 5, 14, 16, 15, 13, 14, 15, 14, 15, 3, 14,
+     13, 14, 15, 14],
+    [4, 7, 12, 16, 21],
+)
+# Same 700-piece rate, a different measured cadence ([4, 4, 5, 5, 4]), so the
+# drained medians differ while the per-frame CARD_STATS rate is identical.
+NEW_CADENCE = (
+    [15, 14, 14, 15, 13, 14, 15, 14, 14, 15, 16, 14, 14, 15, 15, 14, 14, 15,
+     14, 14, 15, 13],
+    [3, 7, 12, 17, 21],
+)
 
 
 # -------------------------------------------------------------------- harness
@@ -445,10 +541,10 @@ class FrameBudgetTests(unittest.TestCase):
             ("workload.title_copies_mb", "last30", 3.85),
             ("workload.checked_mb", "last30", 5303.20),
             ("workload.guard_faults", "last30", 350),
-            ("compare.whole_pieces", "last30", 133436),
-            ("compare.whole_mb", "last30", 8744.90),
-            ("compare.precise_pieces", "last30", 76),
-            ("compare.precise_mb", "last30", 5.00),
+            ("compare.whole_pieces", DRAINED_SCOPE, 133436),
+            ("compare.whole_mb", DRAINED_SCOPE, 8744.90),
+            ("compare.precise_pieces", DRAINED_SCOPE, 76),
+            ("compare.precise_mb", DRAINED_SCOPE, 5.00),
         ):
             with self.subTest(metric=name):
                 record = metric(report, name, scope)
@@ -525,6 +621,10 @@ class FrameBudgetTests(unittest.TestCase):
                  (submissions + 1.0, title_copies + 100, checked_mb + 500))):
             lines.append(copystat_line("%.1f" % subs, copies, "3.9",
                                        "%.1f" % checked, 350, index=10 + i))
+        # Keep the compare-delta assertion non-vacuous: one drained block and
+        # one every-tick CARD_STATS drain on each side, with a real zero delta.
+        lines.append(compare_line(133436, "8744.9", 76, "5.0", index=20))
+        lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=21))
         return self.trace(name, lines)
 
     def test_06_comparison_deltas_ratios_and_verdict(self):
@@ -551,11 +651,24 @@ class FrameBudgetTests(unittest.TestCase):
                             ("submit.card_copies_ms", "last30"),
                             ("submit.planning_ms", "last30"),
                             ("guard.protect_change_ms", "all_threads.last30"),
-                            ("compare.whole_mb", "last30"),
-                            ("compare.precise_mb", "last30")):
+                            ("card.pieces_compared", PER_FRAME_SCOPE)):
             with self.subTest(delta=name):
                 keys = [key for key in delta if key.startswith("%s[" % name)]
                 self.assertTrue(keys, "no delta for %s in %s" % (name, sorted(delta)))
+        card_key = next(key for key in delta
+                        if key.startswith("card.pieces_compared["))
+        self.assertIsNotNone(delta[card_key]["delta"],
+                             "CARD_STATS must produce a measured delta, not null")
+        self.assertAlmostEqual(delta[card_key]["delta"], 0.0, places=2)
+        # A five-second drain is not a change: the series is still reported on
+        # each side, never offered for comparison (T036).
+        self.assertEqual(
+            [key for key in delta if key.startswith("compare.")], [],
+            "a drained compare total cannot appear in the delta table")
+        self.assertIs(
+            metric(report["reports"]["old"], "compare.whole_mb",
+                   DRAINED_SCOPE).get("per_frame"), False,
+            "each side must still report the drained total, labelled not per frame")
 
         workload = comparison["workload"]
         self.assertEqual(workload["world_n"]["old"], 6)
@@ -610,7 +723,7 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertEqual(metric(report, "frame_ms", "all")["n"], 1)
         self.assertEqual(metric(report, "submit.writes_under_flights_ms",
                                 "last30")["n"], 1)
-        self.assertEqual(metric(report, "compare.whole_mb", "last30")["n"], 1)
+        self.assertEqual(metric(report, "compare.whole_mb", DRAINED_SCOPE)["n"], 1)
         if "partial" in report["trace"]:
             self.assertIsInstance(report["trace"]["partial"], int)
             self.assertGreaterEqual(report["trace"]["partial"], 1)
@@ -627,6 +740,7 @@ class FrameBudgetTests(unittest.TestCase):
         lines.append(guard_line("32.75", "0.5", 625, index=31))
         lines.append(copystat_line("25.4", 5032, "3.85", "5303.2", 350, index=32))
         lines.append(compare_line(133436, "8744.9", 76, "5.0", index=33))
+        lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=34))
         path = self.trace("full.log", lines)
 
         first = self.run_tool(path)
@@ -656,6 +770,208 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertEqual(metric(report, "submit.planning_ms", "last30")["n"], 1)
         self.assertIn("last30(n=1)", metric_key(report, "submit.planning_ms",
                                                 "last30"))
+
+    # ------------------------------- 9: a five-second drain is not a per-frame rate
+
+    def card_cadence_trace(self, name, meter_frames, drains):
+        """A trace whose declaration block drains on the five-second lines.
+
+        Returns ``(path, expected)``; ``expected`` holds what the host would
+        print, computed here from the per-frame rate and the measured drain
+        windows. That is the independent side: the test never reuses the
+        tool's arithmetic to decide whether the tool is right.
+        """
+        lines = []
+        expected = {
+            "windows": [], "whole_pieces": [], "whole_mb": [],
+            "precise_pieces": [], "precise_mb": [],
+        }
+        start = 0
+        for i, frames in enumerate(meter_frames):
+            # The host's every-second meter tick is the card-clock line. Keep
+            # the older synthetic FPS-per-tick layout here too; test_11 pins
+            # the real layout, where FPS text prints only on drain lines.
+            lines.append(clock_line("35.0", 50, "20.0", index=i))
+            lines.append(frame_line("%.1f" % frames, "%.1f" % (1000.0 / frames),
+                                    3000, index=i))
+            if i not in drains:
+                continue
+            window = meter_frames[start:i + 1]
+            start = i + 1
+            expected["windows"].append(len(window))
+            # CARD_KINDS accumulated one line at a time; the host divides the
+            # whole drain by the frames of this one line.
+            compared = float(sum(window))
+            whole = int(round(CARD_WHOLE_PER_FRAME * compared / frames))
+            precise = int(round(CARD_PRECISE_PER_FRAME * compared / frames))
+            expected["whole_pieces"].append(whole)
+            expected["whole_mb"].append(round(whole * 65536.0 / 1e6, 1))
+            expected["precise_pieces"].append(precise)
+            expected["precise_mb"].append(round(precise * 65536.0 / 1e6, 1))
+            lines.append(compare_line(
+                whole, "%.1f" % expected["whole_mb"][-1],
+                precise, "%.1f" % expected["precise_mb"][-1], index=i))
+            lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=i))
+            lines.append(card_passes_line(index=i))
+        # The workload gate's own inputs: identical on both sides, so the gate
+        # can only move on a series that is not workload.
+        for extra in range(3):
+            lines.append(copystat_line("20.0", 1000, "3.9", "5000.0", 350,
+                                       index=100 + extra))
+        return self.trace(name, lines), expected
+
+    def test_09_declaration_compare_drains_are_not_per_frame(self):
+        path, expected = self.card_cadence_trace("cadence.log", *OLD_CADENCE)
+        report = self.report(path, "--json")
+
+        # The totals are still reported, verbatim and in file order: nothing is
+        # thrown away, and nothing is silently divided.
+        drained = metric(report, "compare.whole_pieces", DRAINED_SCOPE)
+        key = metric_key(report, "compare.whole_pieces", DRAINED_SCOPE)
+        self.assertEqual(drained["n"], len(expected["whole_pieces"]))
+        self.assertAlmostEqual(drained["median"],
+                               statistics.median(expected["whole_pieces"]),
+                               places=2)
+        self.assertGreater(drained["median"], 2.0 * CARD_WHOLE_PER_FRAME,
+                           "the fixture must print a multi-second total")
+
+        # Every number on that line says it is not a rate, and names the drain
+        # it came from: the cadence is measured per drain, never assumed to be 5.
+        for name in ("whole_pieces", "whole_mb", "precise_pieces", "precise_mb"):
+            with self.subTest(term=name):
+                record = metric(report, "compare." + name, DRAINED_SCOPE)
+                self.assertIs(record.get("per_frame"), False,
+                              "compare.%s is a five-second drain, not a rate" % name)
+                self.assertEqual(
+                    record.get("drain_frame_samples"), expected["windows"],
+                    "the record must carry the measured meter lines per drain")
+
+        # ... and the key itself says so, because that is what a reader copying
+        # a line out of the text report keeps.
+        self.assertIn("drained", key)
+
+        # A fixed 5/1 (or 5 s / 1 s) rescale is not the rate either. The fixture
+        # is built so the printed median / 5 misses the true every-tick rate,
+        # and the tool must not put such a quotient on any compare/card series.
+        rescaled = statistics.median(expected["whole_pieces"]) / 5.0
+        self.assertGreater(abs(rescaled - CARD_STATS_PER_FRAME),
+                           0.15 * CARD_STATS_PER_FRAME,
+                           "the fixture must defeat a fixed five-to-one rescale")
+        for metric_name, record in report["metrics"].items():
+            if record["median"] is None:
+                continue
+            if not (metric_name.startswith("compare.")
+                    or metric_name.startswith("card.")):
+                continue
+            self.assertGreater(
+                abs(record["median"] - rescaled), 0.5,
+                "%s is the drained total divided by five, not a measurement"
+                % metric_name)
+
+        # The every-tick CARD_STATS drain is the per-frame basis.
+        every = metric(report, "card.pieces_compared", PER_FRAME_SCOPE)
+        self.assertEqual(every["n"], len(expected["windows"]))
+        self.assertAlmostEqual(every["median"], CARD_STATS_PER_FRAME, places=2)
+        self.assertIs(every.get("per_frame"), True)
+        self.assertGreater(drained["median"] / every["median"], 2.0,
+                           "the fixture must separate the two bases")
+
+        proc = self.run_tool(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        line = next((row for row in proc.stdout.splitlines()
+                     if "compare.whole_pieces[" in row), None)
+        self.assertIsNotNone(line, "text mode must still print the drained total")
+        assert line is not None
+        self.assertIn("drained", line)
+        self.assertIn("not per frame", line.lower(),
+                      "the text line must say it is not a rate: %r" % line)
+        self.assertIn("drain(s)", line,
+                      "the count is drains, not the meter lines in one drain")
+        self.assertIn("meter lines", line)
+        self.assertNotIn("line(s)", line,
+                         "ambiguous line(s) wording can be read as a rate")
+
+    def test_10_a_drained_compare_total_cannot_decide_a_comparison(self):
+        old, old_expected = self.card_cadence_trace("cadence-old.log",
+                                                   *OLD_CADENCE)
+        new, new_expected = self.card_cadence_trace("cadence-new.log",
+                                                   *NEW_CADENCE)
+
+        # The fixture has to be able to expose the mistake: the same per-frame
+        # rate on both sides, drained totals more than 10% apart.
+        old_raw = statistics.median(old_expected["whole_pieces"])
+        new_raw = statistics.median(new_expected["whole_pieces"])
+        self.assertGreater(abs(old_raw - new_raw) / new_raw, 0.10,
+                           "the two cadences must print different totals")
+
+        result = self.report(old, new, "--json")
+        comparison = result["comparison"]
+        delta = comparison["deltas"]
+
+        self.assertEqual([key for key in delta if key.startswith("compare.")], [],
+                         "a drained total must not be offered as a change")
+
+        every = [key for key in delta if key.startswith("card.pieces_compared[")]
+        self.assertTrue(every, "no per-frame compare delta in %s" % sorted(delta))
+        self.assertAlmostEqual(delta[every[0]]["delta"], 0.00, places=2,
+                               msg="the every-tick rate did not change")
+
+        self.assertEqual(
+            set(comparison["workload"]),
+            {"world_n", "draws", "submissions", "title_copies", "checked_mb"})
+        self.assertEqual(comparison["verdict"], "matched-workload",
+                         "a drain cannot move the verdict")
+
+        text = self.run_tool(old, new)
+        self.assertEqual(text.returncode, 0, text.stderr or text.stdout)
+        self.assertIn("\ndeltas:\n", text.stdout)
+        self.assertIn("\nworkload:\n", text.stdout)
+        body = text.stdout.split("\ndeltas:\n", 1)[1].split("\nworkload:\n", 1)[0]
+        self.assertNotIn("compare.", body,
+                         "the delta table must not compare drained totals")
+
+    def test_11_real_meter_layout_counts_clock_ticks_not_fps_text(self):
+        """FPS text is printed only at drains; card clock marks every tick."""
+        meter_frames = [10] * 5 + [20] * 3 + [5] * 5
+        drains = {4, 7, 12}
+        lines = []
+        for i, frames in enumerate(meter_frames):
+            # This line precedes the declaration and FPS text in a real trace.
+            lines.append(clock_line("35.0", 50, "20.0", index=i))
+            if i not in drains:
+                continue
+            lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=i))
+            lines.append(compare_line(129052, "8457.6", 132, "8.6", index=i))
+            lines.append(frame_line("%.1f" % frames, "%.1f" % (1000.0 / frames),
+                                    3000, index=i))
+        path = self.trace("cadence-real-layout.log", lines)
+        report = self.report(path, "--json")
+
+        self.assertEqual(report["trace"]["clock_samples"], len(meter_frames))
+        self.assertEqual(report["trace"]["fps_samples"], len(drains))
+        drained = metric(report, "compare.whole_pieces", DRAINED_SCOPE)
+        self.assertEqual(drained["drain_frame_samples"], [5, 3, 5],
+                         "FPS text is not the every-second meter tick")
+        every = metric(report, "card.pieces_compared", PER_FRAME_SCOPE)
+        self.assertIs(every.get("per_frame"), True)
+        self.assertEqual(every["median"], CARD_STATS_PER_FRAME)
+
+    def test_12_trailing_ticks_and_capture_start_stay_outside_the_drain(self):
+        # A capture may begin part-way through a drain. The first window reports
+        # only ticks present in the capture; ticks after the final drain belong
+        # to no completed drain and must not be assigned to the previous one.
+        lines = [clock_line("35.0", 50, "20.0", index=i) for i in range(3)]
+        lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=3))
+        lines.append(compare_line(129052, "8457.6", 132, "8.6", index=3))
+        lines.append(frame_line("10.0", "100.0", 3000, index=3))
+        lines.extend(clock_line("35.0", 50, "20.0", index=i) for i in (4, 5))
+        path = self.trace("cadence-truncated.log", lines)
+        report = self.report(path, "--json")
+
+        self.assertEqual(report["trace"]["clock_samples"], 5)
+        self.assertEqual(report["trace"]["fps_samples"], 1)
+        drained = metric(report, "compare.whole_pieces", DRAINED_SCOPE)
+        self.assertEqual(drained["drain_frame_samples"], [3])
 
 
 if __name__ == "__main__":
