@@ -55,7 +55,7 @@ stop and report the blocker; do not substitute llvmpipe. The ICD file on this bo
 
 ## Results already collected
 
-These are aggregate results from this box; the full per-command counts are in the linked #166 entries, not in this
+These are aggregate results from this box; the full per-command counts are in the archived #166 entries, not in this
 page. No game-derived data was used for any of them.
 
 - Single-card RDNA1/RADV baseline suite and TEST-71 fuzz matrix: #166 entry (archived upstream, issuecomment-7078373329).

@@ -151,6 +151,6 @@ avvio non devono essere compilati. La traduzione degli shader è il passaggio pi
 risultati (conteggi, esito dei test, classi di errore).
 
 La [guida ai test GPU](../../testing.md) spiega come eseguirli senza i file del gioco. I risultati dei test GPU
-vanno pubblicati nell'[issue #166](../../gpu_test_results.md).
+vanno pubblicati nei [risultati GPU locali](../../gpu_test_results.md).
 
 [coord]: https://github.com/dankxylese/leotux/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22

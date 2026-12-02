@@ -89,7 +89,7 @@ python -I make_game.py --game "D:\path\to\package" --out "D:\Games\Leonida" --wo
    واذكر أي مساعدة من الذكاء الاصطناعي.
 
 يوضح [دليل اختبارات GPU](../../testing.md) طريقة تشغيل الاختبارات من دون ملفات اللعبة.
-يمكن نشر النتائج في [مسألة الاختبارات رقم 166](../../gpu_test_results.md).
+يمكن نشر النتائج في [نتائج اختبارات GPU المحلية](../../gpu_test_results.md).
 
 [coord]: https://github.com/dankxylese/leotux/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
 

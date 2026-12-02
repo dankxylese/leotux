@@ -169,6 +169,6 @@ albo tłumaczenie z zachowaniem wyodrębnionych wejść shaderów.
 tylko wynikami (liczby, wyniki testów, klasy błędów).
 
 [Przewodnik po testach GPU](../../testing.md) pokazuje, jak uruchomić testy bez plików gry. Wyniki testów GPU
-publikuj w [issue #166](../../gpu_test_results.md).
+publikuj w [lokalnych wynikach testów GPU](../../gpu_test_results.md).
 
 [coord]: https://github.com/dankxylese/leotux/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22

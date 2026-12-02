@@ -39,8 +39,8 @@ Auf keiner Plattform ist bisher etwas spielbar. Was heute wo läuft:
 - **AMD RDNA1 (RX 5000)**: ein unterstütztes Ziel, nah am RDNA2 der Konsole; seine 64 breiten Subgroups führen die
   Wave64-Shader nativ aus.
 
-GPU-Ergebnisse von allen Plattformen werden in [Issue #166](../../gpu_test_results.md)
-gesammelt.
+GPU-Ergebnisse von allen Plattformen werden in den
+[lokalen GPU-Ergebnissen](../../gpu_test_results.md) gesammelt.
 
 ## Voraussetzungen
 
@@ -172,6 +172,6 @@ GPU der Runtime es kann, denn dieser Treiber kann bei emuliertem LDS-Code abstü
    [`CONTRIBUTING.md`](../../../CONTRIBUTING.md).
 
 Die [Anleitung zu den GPU-Tests](../../testing.md) zeigt, wie sie ohne Spieldateien laufen.
-Ergebnisse von GPU-Tests gehören in [Issue #166](../../gpu_test_results.md).
+Ergebnisse von GPU-Tests gehören in die [lokalen GPU-Ergebnisse](../../gpu_test_results.md).
 
 [coord]: https://github.com/dankxylese/leotux/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22

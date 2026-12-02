@@ -311,6 +311,9 @@ class Github(unittest.TestCase):
         def fake_gh(args, timeout=60):
             if args[:2] == ["pr", "list"]:
                 return merged if "merged" in args else open_prs
+            if args[:2] == ["issue", "list"] and "D3D in:title" in args:
+                # the D3D- table is found by title, never by a fixed issue number
+                return [{"number": 42, "title": "D3D12 → Vulkan layer items", "updatedAt": "2026-11-22T00:00:00Z"}]
             if args[:2] == ["issue", "view"]:
                 return {"body": body, "updatedAt": "2026-11-22T00:00:00Z"}
             return []
@@ -325,6 +328,9 @@ class Github(unittest.TestCase):
         def fake_gh(args, timeout=60):
             if args[:2] == ["pr", "list"]:
                 return merged if "merged" in args else open_prs
+            if args[:2] == ["issue", "list"] and "D3D in:title" in args:
+                # the D3D- table is found by title, never by a fixed issue number
+                return [{"number": 42, "title": "D3D12 → Vulkan layer items", "updatedAt": "2026-11-22T00:00:00Z"}]
             if args[:2] == ["issue", "view"]:
                 return {"body": body, "updatedAt": "2026-11-22T00:00:00Z"}
             return []
@@ -374,6 +380,113 @@ class Github(unittest.TestCase):
         col = pd.Collector()
         pd.collect_pulls(col, "o/r", [{"number": 1, "title": "a", "mergedAt": "x"}], [], limit=1)
         self.assertIn("limit was reached", col.sources[0]["note"])
+
+
+class BranchAndSources(unittest.TestCase):
+    """The branch policy and the sources it feeds: an empty or absent answer is reported, never counted as zero."""
+
+    def collect(self, fake_gh, login=None):
+        col = pd.Collector()
+        with mock.patch.object(pd, "run", lambda *a, **k: None), \
+             mock.patch.object(pd, "gh_json", fake_gh), \
+             mock.patch.object(pd.shutil, "which", lambda _: "/usr/bin/gh"):
+            summary = pd.collect_github(col, "o/r", login)
+        return col, summary
+
+    def test_default_repository_is_the_current_one(self):
+        self.assertEqual(pd.DEFAULT_REPO, "dankxylese/leotux")
+        r = subprocess.run([sys.executable, "-I", TOOL, "--help"], capture_output=True, cwd=ROOT, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"--repo", r.stdout)
+        self.assertIn(b"dankxylese/leotux", r.stdout)
+        self.assertNotIn(b"ItsNot" + b"Rexed", r.stdout)
+        self.assertNotIn(b"#313", r.stdout)             # no archived issue is presented as current in --help
+
+    def test_this_checkouts_origin_head_names_the_branch(self):
+        def fake_run(cmd, cwd=None, timeout=60):
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                return "git@github.com:o/r.git\n"
+            if cmd[:3] == ["git", "symbolic-ref", "--quiet"]:
+                return "origin/master\n"
+            return None
+        with mock.patch.object(pd, "run", fake_run):
+            self.assertEqual(pd.default_branch("O/R"), ("master", "git"))
+
+    def test_gh_names_the_branch_when_this_checkout_does_not(self):
+        with mock.patch.object(pd, "run", lambda *a, **k: None), \
+             mock.patch.object(pd, "gh_json", lambda *a, **k: {"defaultBranchRef": {"name": "trunk"}}):
+            self.assertEqual(pd.default_branch("o/r"), ("trunk", "gh"))
+
+    def test_master_is_only_the_fallback_and_says_it_was_not_resolved(self):
+        with mock.patch.object(pd, "run", lambda *a, **k: None), \
+             mock.patch.object(pd, "gh_json", lambda *a, **k: None):
+            self.assertEqual(pd.default_branch("o/r"), ("master", "fallback"))
+
+    def test_no_main_and_no_issue_reports_every_source_missing(self):
+        col, summary = self.collect(lambda args, timeout=60: [])
+        self.assertEqual(summary["branch"], pd.DEFAULT_BRANCH)
+        sources = {s["id"]: s for s in col.sources}
+        for sid in ("github_prs", "github_ci", "github_d3d", "github_coordination"):
+            with self.subTest(source=sid):
+                self.assertEqual(sources[sid]["status"], "missing", sources[sid])
+        self.assertIn("could not be resolved", sources["github_prs"]["note"])   # says which base, and that it is unnamed
+        self.assertIn("could not be resolved", sources["github_ci"]["note"])
+        self.assertIn("no open issue", sources["github_d3d"]["note"])
+        self.assertIn("no open issue", sources["github_coordination"]["note"])
+        self.assertEqual([], [c for c in col.components if c["panel"] == "d3d12"])
+        self.assertEqual([], [m for m in col.metrics if m["id"] == "d3d12.merged"])
+        self.assertEqual([p["title"] for p in col.panels.values() if p["id"] in ("merged", "ci")],
+                         ["CI on master", "Pull requests into master (o/r): merged = implemented"])
+
+    def test_no_pull_requests_is_missing_not_ok(self):
+        for resolved, words in ((True, "no pull requests to report"), (False, "could not be resolved")):
+            with self.subTest(resolved=resolved):
+                col = pd.Collector()
+                pd.collect_pulls(col, "o/r", [], [], branch="master", resolved=resolved)
+                self.assertEqual(col.sources[0]["status"], "missing")
+                self.assertIn(words, col.sources[0]["note"])
+
+    def test_the_d3d_table_is_found_by_title_and_313_is_never_read(self):
+        body = ("| ID | Title | Owner | PR | Status |\n|---|---|---|---|---|\n"
+                "| D3D-7 | a | @a | #70 merged | merged |\n")
+        merged = [{"number": 70, "title": "D3D-7: a", "mergedAt": "2026-11-22T10:00:00Z", "author": {"login": "x"}}]
+        asked = []
+
+        def fake_gh(args, timeout=60):
+            asked.append(list(args))
+            if args[:2] == ["pr", "list"]:
+                return merged if "merged" in args else []
+            if args[:2] == ["issue", "list"] and "D3D in:title" in args:
+                return [{"number": 42, "title": "D3D12 → Vulkan layer items", "updatedAt": "2026-11-22T00:00:00Z"}]
+            if args[:2] == ["issue", "view"]:
+                return {"body": body, "updatedAt": "2026-11-22T00:00:00Z"}
+            return []
+        col, _ = self.collect(fake_gh)
+        self.assertEqual([], [a for call in asked for a in call if a == "313"])     # no fixed issue number survives
+        src = next(s for s in col.sources if s["id"] == "github_d3d")
+        self.assertEqual((src["status"], src["records"]), ("ok", 1))
+        self.assertIn("issue #42", src["note"])
+        self.assertEqual([(c["name"], c["status"]) for c in col.components if c["panel"] == "d3d12"],
+                         [("D3D-7 a", "implemented")])
+
+    def test_an_issue_that_only_mentions_the_layer_is_not_the_table(self):
+        def fake_gh(args, timeout=60):
+            if args[:2] == ["issue", "list"] and "D3D in:title" in args:
+                return [{"number": 9, "title": "D3D12: shadow maps", "updatedAt": "2026-11-22T00:00:00Z"}]
+            if args[:2] == ["issue", "view"]:
+                return {"body": "Prose about the D3D12 layer, with no table.\n", "updatedAt": "2026-11-22T00:00:00Z"}
+            return []
+        col, _ = self.collect(fake_gh)
+        src = next(s for s in col.sources if s["id"] == "github_d3d")
+        self.assertEqual(src["status"], "missing")
+        self.assertIn("no open issue", src["note"])
+
+    def test_d3d_table_needs_an_id_column_and_a_pr_column(self):
+        self.assertIsNone(pd.d3d_table("prose only\n"))
+        self.assertIsNone(pd.d3d_table("| ID | Title |\n|---|---|\n| D3D-1 | a |\n"))
+        self.assertEqual(pd.d3d_table("| ID | Title | Owner | PR | Status |\n|---|---|---|---|---|\n"
+                                      "| D3D-1 | a | @a | #5 | merged |\n"),
+                         {"D3D-1": ("a", "@a", "#5", "merged")})
 
 
 class Corpus(unittest.TestCase):

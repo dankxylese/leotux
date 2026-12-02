@@ -38,7 +38,7 @@ Rien n'est jouable, sur aucune plateforme. Ce qui tourne aujourd'hui :
   exécutent les shaders wave64 nativement.
 
 Les résultats GPU de toutes les plateformes sont regroupés dans
-l'[issue #166](../../gpu_test_results.md).
+les [résultats GPU locaux](../../gpu_test_results.md).
 
 ## Prérequis
 
@@ -174,7 +174,7 @@ encore ce cache.
    [`CONTRIBUTING.md`](../../../CONTRIBUTING.md).
 
 Le [guide des tests GPU](../../testing.md) explique comment lancer les tests sans aucun fichier du jeu. Publiez vos
-résultats dans l'[issue #166](../../gpu_test_results.md), un commentaire par GPU et par
+résultats dans les [résultats GPU locaux](../../gpu_test_results.md), une entrée par GPU et par
 pilote.
 
 [coord]: https://github.com/dankxylese/leotux/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22

@@ -2,7 +2,7 @@ name: jactionlint
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths: ['.github/**']
   pull_request:
     paths: ['.github/**']

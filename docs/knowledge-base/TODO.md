@@ -50,34 +50,34 @@ issue's physical starting line in this file, not its priority.
 | T009 | Batch one dominant tiny-fill shape | 8 | 5 | 206 |
 | T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 215 |
 | T011 | Range-index CARDED for send_copied | 7 | 3 | 232 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 241 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 250 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 259 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 268 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 277 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 286 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 314 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 371 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 396 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 442 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 474 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 490 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 502 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 514 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 525 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 539 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 558 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 568 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 579 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 589 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 599 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 610 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 621 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 631 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 641 |
-| T032 | Implement DSP convolution | 6 | 5 | 652 |
-| T038 | Bound the relay fetch guard by the copy hashed extent | 10 | 4 | 662 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 687 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 244 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 253 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 262 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 271 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 280 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 291 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 319 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 376 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 401 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 447 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 479 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 495 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 507 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 519 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 530 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 544 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 563 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 573 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 584 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 594 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 604 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 615 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 626 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 636 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 646 |
+| T032 | Implement DSP convolution | 6 | 5 | 657 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 667 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 692 |
 
 ## Ticket rules
 
@@ -238,6 +238,9 @@ Done when: overlapping, disjoint, multi-shadow, pending-write, and teardown
 tests prove no missed update, with counters for visited versus copied shadows.
 Follow with an upchecked A/B; run84's related last-30 median was 4.5 ms.
 
+Depends on: T038. Both timing arms run with FETCH_CHECK off, because the check
+changes fetch volume and landing cost.
+
 ## [ ] T012 — Remove the diagnostics-only duplicate card plan
 
 Session outcome: avoid or reuse the second `plan()` currently used only for
@@ -282,6 +285,8 @@ Session outcome: in a separately approved run, enable the existing
 Done when: a report says whether the overlap is observed. Zero catches leaves
 fetchguard unported; nonzero catches earn a new implementation ticket with a
 fence/wait-cost design.
+
+Depends on: T038. Stays parked until the T038 diagnostics run passes.
 
 ## [x] T033 — Make descriptor API record stores safe on guarded heaps
 

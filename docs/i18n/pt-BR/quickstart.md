@@ -168,6 +168,6 @@ da instalação. No Windows, `--runtime-build` também permite reutilizar um bui
    isso no PR, conforme [`AGENTS.md`](../../../AGENTS.md).
 
 O [guia de testes em GPU](../../testing.md) mostra como executar os testes sem arquivos do jogo.
-Publique os resultados de GPU na [issue #166](../../gpu_test_results.md).
+Publique os resultados de GPU nos [resultados locais de GPU](../../gpu_test_results.md).
 
 [coord]: https://github.com/dankxylese/leotux/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
