@@ -1212,11 +1212,28 @@ mod card_tests {
     }
 
     /// Changed ranges are joined where they overlap or touch, and only there.
-    /// What is fetched of a piece to hash it is what the shader hashes.
+    /// What is fetched of a piece to hash it is what the shader hashes — the
+    /// last piece of a copy whose length is not a multiple of 16 included. Both
+    /// are given the copy's length raised to the hash's step
+    /// (`Shadow::card_hash_size`), which is where T038's bound was wrong.
     #[test]
     fn a_piece_is_hashed_here_as_on_the_card() {
         for start in [0usize, 0x10_0000, 0xd_5edb_c780, 0x12_3456_7008] {
-            for size in [1usize << 16, 5 << 16, 0x20_0000] {
+            for len in [
+                1usize << 16,
+                5 << 16,
+                0x20_0000,
+                // Lengths at every residue mod 16, raised to the step first, as
+                // `card_hash_size` does before the compare is given one.
+                1,
+                17,
+                (1 << 16) - 4,
+                (1 << 16) + 4,
+                (5 << 16) + 4,
+                (5 << 16) + 12,
+                0x20_0000 - 4,
+            ] {
+                let size = len.next_multiple_of(16);
                 let span = card_span_of(start, 0, size);
                 for i in 0..span.pieces {
                     // As `CARD_COMPARE` has it.
@@ -1235,6 +1252,117 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+}
+
+/// The bound a relay fetch is recorded under (`Shadow::fetch_fits`): the
+/// extents the fetch check can ask for, and the ones that must stay refused.
+///
+/// run93 (T038): the check fetches whole hashed pieces, and the last piece of a
+/// copy whose length is not a multiple of 16 is hashed to the compare's 16-byte
+/// step, 1..15 bytes past the copy's own length. The bound refused it and the
+/// run died before any world sample.
+#[cfg(test)]
+mod fetch_tests {
+    use super::{PIECE, Shadow};
+
+    /// run93's copy: 11,896,236 bytes (`0xB585AC`) of title memory from
+    /// `0x1059B90000`, with the card side a title buffer gets (`shadow.rs:7761`:
+    /// the length rounded up to 64 KiB, `0xB60000`).
+    const START: u64 = 0x1059_b90000;
+    const LEN: u64 = 11_896_236;
+    const CARD: u64 = 0xB60000;
+    /// The piece holding the copy's last bytes: `[0xB50000, 0xB585AC)`, hashed
+    /// to `[0xB50000, 0xB585B0)`.
+    const TAIL: u32 = 181;
+
+    /// The copy run93 died on, with no device behind it.
+    fn copy() -> std::sync::Arc<Shadow> {
+        Shadow::unbacked(START, std::ptr::null_mut(), LEN, true)
+    }
+
+    /// The tail piece of a copy whose length is not a multiple of 16 is fetched
+    /// whole, to where the card's hashes end: inside the copy's card side
+    /// (`0xB60000`) but past the copy's unrounded length (`0xB585AC`). That is
+    /// the region run93's fetch was recorded for, and the bound refused.
+    #[test]
+    fn the_last_piece_of_a_copy_is_fetched_inside_its_card_side() {
+        let shadow = copy();
+        // What `torn::Check::new` builds for the landing: the whole piece, as
+        // the compare hashes it.
+        let (from, to) = shadow.card_hashed(TAIL);
+        assert_eq!((from, to), (0xB50000, 0xB585B0), "the extent run93's check asked for");
+        // The invariant the bound has to satisfy, not a constant: the extent
+        // ends exactly where the hashes end.
+        assert_eq!(to as u64, shadow.card_hash_size());
+        // Why the copy's own length refused it (span().1 == 0xB585AC): 4 bytes.
+        assert_eq!(shadow.span().1, LEN);
+        assert!(to as u64 > shadow.span().1, "the region run93 died on");
+        assert!(
+            shadow.fetch_fits(from as u64, (to - from) as u64),
+            "a fetch of {} bytes at {from:#x} lies in the copy's card side ({:#x}), whose hashes end at {:#x}",
+            to - from,
+            CARD,
+            shadow.card_hash_size()
+        );
+    }
+
+    /// The bound's original purpose (run 103): a title address where the card's
+    /// buffer takes an offset in the copy. The real shape, `span().0 + from` —
+    /// not an arbitrary large number.
+    #[test]
+    fn a_title_address_as_an_offset_is_refused() {
+        let shadow = copy();
+        let (from, to) = shadow.card_hashed(TAIL);
+        let title_address = shadow.span().0 + from as u64;
+        assert_eq!(title_address, 0x105A_6E0000, "the address run 103 recorded from");
+        assert!(!shadow.fetch_fits(title_address, (to - from) as u64), "run 103's error class stays refused");
+    }
+
+    /// The widening is the hash's step and no more: 16 more bytes is refused.
+    #[test]
+    fn past_the_hash_step_is_refused() {
+        let shadow = copy();
+        let (from, to) = shadow.card_hashed(TAIL);
+        assert!(!shadow.fetch_fits(from as u64, (to - from) as u64 + 16));
+        assert!(!shadow.fetch_fits(from as u64, (to - from) as u64 + 1));
+    }
+
+    /// A card side of exactly the copy's length (`by_address`, `shadow.rs:8036`
+    /// `size: len`): the same 4 bytes are a real `CopyBufferRegion` overrun
+    /// there, so the bound must refuse them. The bound is the allocation, not
+    /// the hash step.
+    #[test]
+    fn a_card_side_of_exactly_the_copy_stays_refused() {
+        let shadow = Shadow::unbacked_with_card(START, std::ptr::null_mut(), LEN, Some(LEN));
+        let (from, to) = shadow.card_hashed(TAIL);
+        assert_eq!((from, to), (0xB50000, 0xB585B0), "the hashes still reach the step");
+        assert_eq!(shadow.card_hash_size(), LEN, "with the card side the copy's length, so is the bound");
+        assert!(to as u64 > LEN, "the hashes reach past a card side of exactly the copy's length");
+        assert!(!shadow.fetch_fits(from as u64, (to - from) as u64), "a real 4-byte overrun stays refused");
+    }
+
+    /// Every piece of every carded copy: the extent the check builds ends
+    /// inside what the card's hashes cover, and that never leaves the card
+    /// side. The invariant the bound rests on — the one the copy's own length
+    /// disagreed with on the last piece.
+    #[test]
+    fn every_hashed_extent_ends_inside_the_card_side() {
+        let page = PIECE as u64;
+        for start in [0u64, 0x10_0000, START, 0x12_3456_7008] {
+            for len in [1u64, 15, 16, 17, page - 4, page - 1, page + 4, (5 * page) + 4, (5 * page) + 12, 0x20_0000 - 4] {
+                let shadow = Shadow::unbacked(start, std::ptr::null_mut(), len, true);
+                let card = shadow.card.as_ref().expect("a card side").size;
+                assert!(shadow.card_hash_size() <= card, "the hashes never leave the card side: start {start:#x} len {len:#x}");
+                let last = shadow.card_piece_of(len as usize - 1);
+                for piece in 0..=last {
+                    let (from, to) = shadow.card_hashed(piece);
+                    assert!(from < to && from as u64 <= len, "start {start:#x} len {len:#x} piece {piece}");
+                    assert!(to as u64 <= shadow.card_hash_size(), "start {start:#x} len {len:#x} piece {piece}: {to:#x} past the hashes' {:#x}", shadow.card_hash_size());
+                    assert!(to as u64 <= card, "start {start:#x} len {len:#x} piece {piece}: {to:#x} past the card side's {card:#x}");
+                }
+            }
+        }
     }
 }
 
@@ -7164,10 +7292,21 @@ impl Shadow {
     /// A copy at `data` of title memory `[start, start + len)`, with a card
     /// side if `card`. It is never let go: there is no buffer to release.
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
+        // A title buffer's card side is the copy rounded up to 64 KiB
+        // (`shadow.rs:7761`, `card.size`).
+        let card = card.then(|| len.next_multiple_of(PIECE as u64));
+        Shadow::unbacked_with_card(start, data, len, card)
+    }
+
+    /// [`Shadow::unbacked`] with the card side's size given: `card.size` is the
+    /// buffer's own `Width`, which is the copy's length rounded up to 64 KiB
+    /// for a title buffer (`shadow.rs:7761`) and the copy's own length for
+    /// [`by_address`] (`shadow.rs:8036`). `None`: no card side.
+    pub(crate) fn unbacked_with_card(start: u64, data: *mut u8, len: u64, card: Option<u64>) -> Arc<Shadow> {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), data, 0, start, len);
-        if card {
+        if let Some(size) = card {
             shadow.card = Some(Card {
                 staging: none(),
                 before: Mutex::default(),
@@ -7176,7 +7315,7 @@ impl Shadow {
                 touched: Default::default(),
                 listed: Default::default(),
                 me: std::sync::OnceLock::new(),
-                size: len.next_multiple_of(PIECE as u64),
+                size,
             });
         }
         let shadow = Arc::new(shadow);
