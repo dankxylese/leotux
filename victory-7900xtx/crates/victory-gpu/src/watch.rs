@@ -2495,6 +2495,143 @@ impl Bits {
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
 
+/// The site that cleared a block's [`PUBLISHED`] bit: what a report of a
+/// premise lapse names.
+///
+/// The guards' own record of a block (`Guards::protected`, `clean`, `opened`,
+/// `desynced`) is a non-atomic member of a shard's state, readable only under
+/// that shard's lock — which a refresh holding a copy's notes must not take
+/// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.1, `shadow.rs`'s
+/// `epoch_clean_at`). So the site is named where the clear is made instead,
+/// by a store that takes no lock at all.
+///
+/// Each is a distinct *site*, never merely a distinct state: 5459 clears a
+/// block that 5436 cleared two lines earlier, for every block of a group whose
+/// give-back Windows then refused, so one reason for both would let a refusal
+/// read as an ordinary give-back. The numbers are the marker's, not an ABI.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Why {
+    /// `put_beside`: the title's bytes landed at our view of the block.
+    Beside = 1,
+    /// `publish`: the bit was just set and cleared again because `BESIDE` held it.
+    PublishBeside,
+    /// `title_memory_allocated`: the block was given up as a placeholder.
+    Allocated,
+    /// `look_at_holes`: a placeholder was found filled.
+    HoleFilled,
+    /// `Held::drop`: memory of our own turned foreign.
+    HeldDropped,
+    /// `apply_runs`: an off-lock protection call gave the block back.
+    ApplyRuns,
+    /// `unguard_blocks`: an ordinary give-back.
+    Unguard,
+    /// `unguard_blocks`: the give-back was refused and the block recorded.
+    UnguardRefused,
+    /// `open_fault`: the block and its aliases told written before the store.
+    FaultTold,
+    /// `open_fault`: the block opened for the title's store.
+    FaultOpened,
+    /// `open_fault`: the kernel's own write let in over a placeholder.
+    FaultKernel,
+    /// `title_memory_splitting`: the view was split, so no page of it is clean.
+    Splitting,
+    /// `title_memory_unmapping_with_census`: the view was unmapped.
+    Unmapping,
+    /// `title_memory_regrouped`: the view was mapped again in another extent.
+    Regrouped,
+    /// `title_memory_freed`: the title's memory was freed.
+    Freed,
+    /// `title_memory_changed_with_census`: the runtime changed the mapping.
+    Changed,
+    /// `install`: the off-lock fallback resumed the store.
+    OffLockResumed,
+    /// `install`: the off-lock fallback's give-back was refused.
+    OffLockRefused,
+    /// `install`: a `desynced` block opened through its fallback.
+    DesyncedFallback,
+    /// `open_every_view`: every view of the page was opened.
+    EveryView,
+}
+
+impl Why {
+    /// Every site, so that a test can require the marker's table is complete.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const ALL: [Why; 20] = [
+        Why::Beside,
+        Why::PublishBeside,
+        Why::Allocated,
+        Why::HoleFilled,
+        Why::HeldDropped,
+        Why::ApplyRuns,
+        Why::Unguard,
+        Why::UnguardRefused,
+        Why::FaultTold,
+        Why::FaultOpened,
+        Why::FaultKernel,
+        Why::Splitting,
+        Why::Unmapping,
+        Why::Regrouped,
+        Why::Freed,
+        Why::Changed,
+        Why::OffLockResumed,
+        Why::OffLockRefused,
+        Why::DesyncedFallback,
+        Why::EveryView,
+    ];
+
+    /// The site's name in a report (`clear=fault_opened`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Why::Beside => "beside",
+            Why::PublishBeside => "publish_beside",
+            Why::Allocated => "allocated",
+            Why::HoleFilled => "hole_filled",
+            Why::HeldDropped => "held_dropped",
+            Why::ApplyRuns => "apply_runs",
+            Why::Unguard => "unguard",
+            Why::UnguardRefused => "unguard_refused",
+            Why::FaultTold => "fault_told",
+            Why::FaultOpened => "fault_opened",
+            Why::FaultKernel => "fault_kernel",
+            Why::Splitting => "splitting",
+            Why::Unmapping => "unmapping",
+            Why::Regrouped => "regrouped",
+            Why::Freed => "freed",
+            Why::Changed => "changed",
+            Why::OffLockResumed => "off_lock_resumed",
+            Why::OffLockRefused => "off_lock_refused",
+            Why::DesyncedFallback => "desynced_fallback",
+            Why::EveryView => "every_view",
+        }
+    }
+}
+
+/// How many blocks' last clear a report can name, by
+/// `block % CLEARED_SLOTS`: 8,192 slots of one word — the shape [`PUT`] has,
+/// with a mark rather than a count in each.
+///
+/// One word a slot holds the block and the site, so a block that finds
+/// another's mark there is reported unknown and never with that block's
+/// reason: a count may alias, an attribution may not.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const CLEARED_SLOTS: usize = 1 << 13;
+
+/// [`PUBLISHED`]'s bit of `block` is cleared, at the site `why` names.
+///
+/// Every place that stops trusting a block's bit clears it through here — a
+/// give-back, a fault's open, a landing beside, a remap, a booking — so that a
+/// block's last lapse is attributed to the site that made it. The clear is
+/// [`Bits::clear`]'s, unchanged: the same `SeqCst` `fetch_and` on the same
+/// piece, in the same place in each site's own order, under the lock that site
+/// already holds (and, for [`put_beside`], none).
+fn unpublish(block: usize, _why: Why) {
+    // (T039 tests-ready: the site's reason is carried here and not recorded
+    // yet. It is what the last-clear marker will keep, by block.)
+    PUBLISHED.clear(block);
+}
+
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
 /// again. Who finds none set has no guard to open and need not wait for the
@@ -2595,7 +2732,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
         BESIDE.set(view / BLOCK);
     }
     for view in shown.iter().filter(|&&view| view != 0) {
-        PUBLISHED.clear(view / BLOCK);
+        unpublish(view / BLOCK, Why::Beside);
     }
     Beside::Done
 }
@@ -2626,7 +2763,7 @@ fn publish(pages: &[usize]) {
                 // (Put there since: whoever did clears the bit after this is
                 // set, or its own bit is found here.)
                 if BESIDE.any(block, block + 1) {
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::PublishBeside);
                 }
             }
         }
@@ -2721,7 +2858,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         let blocks: Vec<usize> = g.held.range(from..to).collect();
         for block in blocks {
             g.held.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Allocated);
         }
     }
 }
@@ -2774,7 +2911,7 @@ pub(crate) fn look_at_holes() {
             let mut g = guards_at(block * BLOCK);
             if g.held.contains(block) && uncommitted_end(block) <= block {
                 g.held.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::HoleFilled);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::warn!(
@@ -4088,7 +4225,7 @@ impl Drop for Held {
             self.protected.remove(block);
             self.clean.remove(block);
             alias_forgotten(self, block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::HeldDropped);
             PROTECTED.clear(block);
         }
         let _ = GUARDS_HELD.try_with(|h| h.set(None));
@@ -5143,7 +5280,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     // change with no fault to tell the journal — a page it
                     // answered "nothing new" for would keep the bytes from
                     // before the write.)
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::ApplyRuns);
                     back.push(block);
                 }
             }
@@ -5433,7 +5570,7 @@ fn unguard_blocks(blocks: &[usize]) {
         for &block in &group {
             g.protected.remove(block);
             g.clean.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Unguard);
         }
         // ([`make_writable`] counts its own time, which the asks line prints
         // as changing protections.) Its answer is the group's — one bool for
@@ -5456,7 +5593,7 @@ fn unguard_blocks(blocks: &[usize]) {
                 // exact — read-only, no entry, no bit, the page shown once,
                 // which is the provenance [`desynced_block`] asks.)
                 g.clean.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::UnguardRefused);
                 g.desynced.insert(block);
             }
         }
@@ -5965,7 +6102,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             let mut g = Guards::lock(shard_of_block);
             for block in group {
                 g.clean.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::FaultTold);
                 if !one {
                     alias_forgotten(&mut g, block);
                 }
@@ -6014,7 +6151,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                 g.protected.remove(block);
                 g.clean.remove(block);
                 alias_forgotten(&mut g, block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::FaultOpened);
                 // (A title's write opening a block a protection call is over:
                 // when that call lands the block is read-only again with no
                 // bit or entry of ours, and the write after it is the
@@ -6075,7 +6212,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::FaultKernel);
                 }
             }
             g.kernel.push((from, to));
@@ -6316,7 +6453,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         let mut g = Guards::lock(shard);
         for block in group {
             g.clean.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Splitting);
         }
     }
     open(at, at.saturating_add(len));
@@ -6729,7 +6866,7 @@ fn title_memory_unmapping_with_census(at: usize, len: usize, forget_views: bool)
         for &block in whole.iter().filter(|block| (from..to).contains(*block)) {
             g.protected.remove(block);
             g.clean.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Unmapping);
             PROTECTED.clear(block);
             g.desynced.remove(&block);
         }
@@ -6858,7 +6995,7 @@ pub fn title_memory_regrouped(at: usize, len: usize, section: usize, offset: u64
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::Regrouped);
                 }
             }
             let blocks: Vec<usize> = g.protected.range(first..last).collect();
@@ -6943,7 +7080,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         for block in absent {
             g.absent.remove(block);
             if g.held.remove(block) {
-                PUBLISHED.clear(block);
+                unpublish(block, Why::Freed);
             }
         }
         let foreign: Vec<usize> = g.foreign.range(from..to).copied().collect();
@@ -7079,7 +7216,7 @@ fn title_memory_changed_with_census(at: usize, len: usize, forget_views: bool) {
         for block in absent {
             g.absent.remove(block);
             if g.held.remove(block) {
-                PUBLISHED.clear(block);
+                unpublish(block, Why::Changed);
             }
         }
         let foreign: Vec<usize> = g.foreign.range(from..to).copied().collect();
@@ -7302,7 +7439,7 @@ pub(crate) fn install() {
                 // success clears the bit, as before.)
                 if make_writable(&[block]) {
                     g.clean.remove(block);
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::OffLockResumed);
                     g.desynced.remove(&block);
                     #[cfg(feature = "diagnostics")]
                     crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
@@ -7322,7 +7459,7 @@ pub(crate) fn install() {
                 // recovery refused. Nothing of the page is left clean or
                 // published for a copy to trust.)
                 g.clean.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::OffLockRefused);
                 g.desynced.insert(block);
             }
         }
@@ -7350,7 +7487,7 @@ pub(crate) fn install() {
                 // is writable, and nothing is noted as opened unless it is.)
                 if one_view && make_writable(&[block]) {
                     g.clean.remove(block);
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::DesyncedFallback);
                     g.desynced.remove(&block);
                     g.opened(block);
                     #[cfg(feature = "diagnostics")]
@@ -7497,7 +7634,7 @@ fn open_every_view(block: usize) -> bool {
     for &each in &views {
         let mut g = Guards::lock(shard_of(each));
         g.clean.remove(each);
-        PUBLISHED.clear(each);
+        unpublish(each, Why::EveryView);
         alias_forgotten(&mut g, each);
     }
     // (Every one the guards hold read-only — the fault's own block included,
