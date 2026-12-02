@@ -11,8 +11,9 @@ Worktree: `worktrees/t011-carded-range-index`
 | --- | --- |
 | `612975d88e882c0540f202ba46cf616f43811a81` | design note and seven tests; no production |
 | `7a1d34ccbedb29da8db48d49241a33c707318b77` | production: `Carded`/`CardedNear`, `sends`, `carded_near`, counters; one fixture correction |
+| `6918ede01d8be669f737bd9fc01237dad12eab89` | review follow-up phase 1: scanned tests, prune-hook coverage, comments/design; no counter change |
 
-Both pushed to `origin/leotux-t011-carded-range-index`. No `TODO.md` edit.
+All pushed to `origin/leotux-t011-carded-range-index`. No `TODO.md` edit.
 
 ## What this session did
 
@@ -159,3 +160,57 @@ Two mutation outcomes were distinguished deliberately:
 
 Independent review and the runtime A/B remain; this is not a merge or a
 performance claim yet.
+
+## Review follow-up, phase 1 (`6918ede0`)
+
+The first all-entry mutation kept the exact filter and passed, which is the
+blind spot review found: `visited` counts exact overlaps, so it cannot tell the
+bucket index from a full walk that exact-filters. Phase 1 adds tests and
+design only; `CARD_NEAR_STATS` still has two elements.
+
+New tests:
+
+- `scanned_counts_candidates_before_the_exact_filter` — two copies in one
+  1 MiB bucket, one exact overlap: visited/copied 1, planned scanned 2. RED
+  today at `stats.get(2).copied() == Some(2)` (`None`). This is the focused
+  RED for scanned.
+- `no_request_misses_a_copy_the_full_walk_reaches` — now reads the planned
+  third element with a `u64::MAX` sentinel when absent and requires
+  `scanned < all.len()` for at least one of its 64 queries. This is the
+  assertion the bucket-only/full-scan mutation must fail; with the counter
+  absent the sentinel also makes it fail now.
+- `a_query_with_more_than_sixteen_dead_hits_prunes_them` — 17 dead hits trip
+  `wants_prune`, the index shrinks to the live entry, and the dead hits are
+  neither visited nor copied. GREEN on the current tree.
+- `card_dirty_prunes_the_index_with_its_list` — a dead list entry plus its
+  stale index entry, one real `card_dirty` call: both gone. GREEN on the
+  current tree.
+
+Comment/design only: `dead` is bucket hits that found a dead entry, not a count
+of distinct dead entries; `wants_prune` says a trip rebuilds every bucket
+under `CARDED`, and the design records that rebuild cost and the `dead` hit
+rate as A/B items.
+
+Expected phase 1 RED on the Windows host (eight pass, two fail; the two prune
+tests are the GREEN coverage):
+
+```
+cargo test -p victory-gpu carded_near_tests -- --test-threads=1
+cargo test -p victory-gpu scanned_counts_candidates_before_the_exact_filter -- --test-threads=1
+cargo test -p victory-gpu no_request_misses_a_copy_the_full_walk_reaches -- --test-threads=1
+```
+
+- `scanned_counts...`: `left: None`, `right: Some(2)` at
+  `scanned counts both bucket candidates`.
+- `no_request_misses...`: final
+  `at least one request must scan fewer entries than the full carded list`.
+- All others, including both prune tests, pass.
+
+A local scratch rustc mock of the same production/tests reproduced exactly
+this: 8 passed, 2 failed, the two failures above. That is not the repository
+gate and is not claimed as GREEN.
+
+Phase 2 (not this commit): make `reaching` return `(selected, scanned)`, add
+the third `CARD_NEAR_STATS` element and reader element, print it after
+visited/copied, and drain all three in `carded_reset`. No change to ordering,
+pending, lock scope, or selection.
