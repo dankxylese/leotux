@@ -37,7 +37,9 @@ publication and runtime approval.
    environment. Only the orchestrator launches it, after the user's explicit
    green light for that specific run. The orchestrator audits journal exit
    status, scene/mechanism engagement and correctness counters before accepting
-   the result.
+   the result. After every run it records the commit, workload, mean/median FPS
+   and correctness verdict with `scripts/track_run.py` and relays that report
+   to the user; see `run-performance-tracker.md`.
 6. The orchestrator merges lanes sequentially, updates TODO and session logs,
   reruns the merged-master gate, and pushes. A runtime performance KEEP/REVERT
   decision remains separate from a correctness review PASS.
