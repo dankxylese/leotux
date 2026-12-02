@@ -167,3 +167,29 @@ production or test edit occurred after that gate.
 
 Two fresh sequential memory-model reviews are the remaining deterministic gate.
 No runtime candidate has been built and no game has been launched.
+
+## Independent reviews
+
+Two fresh memory-model reviews **PASSED** at `e5e72da4`, with no blocking
+finding and no new security concern (`t037-review1-e5e72da4.md` and
+`t037-review2-e5e72da4.md`). Both re-derived the per-block provenance, the
+unknown-region-walk fail-closed behavior, the unchanged fallback admission
+predicates, the all-view/title/foreign refusals and the lock ordering. The
+second also verified the corrected conditions file and the separately preserved
+`full-a38f1608-accidental-prefixed.log`.
+
+Both reviewers independently identified one **pre-existing, unchanged** issue
+outside this slice: `set_read_only`/`protect_alias` accept an old
+`PAGE_READONLY`, so a title-owned read-only page can be adopted as guarded and
+a successful give-back can make it writable. T037 runs only when that give-back
+fails and neither widens nor narrows the older behavior; it needs a separate
+investigation rather than being hidden or attributed to this change.
+
+Nonblocking follow-ups left explicit: a two-block partial-refusal fixture would
+strengthen coverage of the already-inspected per-block loop; a successful
+came-back block could defensively remove any older `desynced` record (the only
+currently reachable stale-record shape is inert at admission); and absent-block
+recording should stay consistent with `open_fault` unless both call sites are
+changed together. The stale source-line citation was corrected without changing
+a test or production instruction. No runtime or guard-class-close claim is
+made.

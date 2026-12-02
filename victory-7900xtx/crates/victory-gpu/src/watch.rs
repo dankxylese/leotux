@@ -10429,7 +10429,7 @@ mod tests {
     /// there by hand; only the give-back is made to fail
     /// ([`seams::arm_failed_give_back_always`], whose refusal performs the
     /// state change a failing `VirtualProtect` performs — `writable_one`'s
-    /// clearing of the bit, 5619).
+    /// clearing of the bit, 5649).
     #[test]
     fn a_refused_give_back_in_the_unguard_records_the_block() {
         if !view_guard() {
