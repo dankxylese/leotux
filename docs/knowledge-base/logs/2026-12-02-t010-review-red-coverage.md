@@ -72,19 +72,25 @@ without it):
   `VirtualAlloc` reservation whose third page is reserved but never committed,
   with the view's 96 bytes ending exactly at that page. The prefix must be the
   title's and `[96, 256)` zeros. The reservation is freed by a `Drop` guard.
+  Measured green (see below): an immediate-GREEN safety guard, not RED.
 
-## Predicted RED (this tree, production `97ad002a`)
+## Measured at `8e64b470` (the lane's WINEPREFIX and DLL overrides)
 
-| test | fails at |
+CBV module: 4 passed, 3 failed. Exact-fill module: 1 passed, 1 failed.
+
+| test | result |
 |---|---|
-| `a_copy_another_view_made_is_filled_before_the_constant_is_shown_through_it` | `assert_eq!(read, expected)` — the slot reads the unfilled copy |
-| `an_exact_copy_pads_the_256_rounding_with_zeros` | `assert_eq!(head(&copy, 96, 160), vec![0u8; 160])` — the tail holds the title's neighbours |
-| `an_unaligned_constant_in_a_registered_buffer_reads_only_its_own_bytes` | `assert_eq!(read[1], 0)` — the padded dword reads the neighbour |
-| `a_constant_at_the_hosts_cap_is_never_declared_past_it` | `assert!(bytes <= 64 << 10)` — the copy is 65792 bytes, so `SizeInBytes` would be 65792 |
-| `a_fill_across_a_guard_page_keeps_the_prefix_it_can_read` | the prefix assert when the read goes through the kernel (nothing written); the `[96, 256)` assert when `safecopy`'s `rep movsb` copies the prefix before the fault and leaves the tail uninitialised |
+| `a_copy_another_view_made_is_filled_before_the_constant_is_shown_through_it` | **valid RED**, `host.rs:7870`: `read` = `[0, 0, 0, 0]`, title = `[195887104, …]` — the descriptor shows the unfilled copy `exact` seeded |
+| `an_unaligned_constant_in_a_registered_buffer_reads_only_its_own_bytes` | **valid RED**, `host.rs:7917`: the padding dword reads `2779054172`, not `0` |
+| `an_exact_copy_pads_the_256_rounding_with_zeros` | **valid RED**, `shadow.rs:8465`: `[96, 256)` holds the title's PATTERN dwords, not zeros |
+| `a_constant_at_the_hosts_cap_is_never_declared_past_it` | **not a valid RED as committed**: it failed early at the slot's word-8 non-null assertion (`0`), which is a heap-layout fact on this host, not F1. Reordered in the follow-up commit so `assert!(bytes <= 64 << 10)` (65792 on this tree) is evaluated first; the descriptor size word is checked after it only when the host's heap holds a D3D12 descriptor there |
+| `a_fill_across_a_guard_page_keeps_the_prefix_it_can_read` | **GREEN**: prefix preserved and `[96, 256)` zero on the real read path. The review's whole-read-failure hypothesis is disproven here — the safe copy writes the bytes before the fault. Kept as a guard; not forced to fail |
+| the four tests already on the branch | green (one renamed for F4) |
 
-The four tests already on the branch are unchanged except for the F4 rename, so
-the title-prefix gate still expects those four green beside these reds.
+Four valid REDs are the target across B1/B2 plus F1's reordered cap assertion
+(three measured B1/B2 REDs above, F1 as the fourth on the rerun).
+The default-prefix run reported beside this one was setup-only and invalid —
+its result is not evidence either way.
 
 ## Decisions
 
@@ -92,18 +98,21 @@ the title-prefix gate still expects those four green beside these reds.
   (`constant_bytes(64)` = 256), not the 64 of the view's declared size; a seed
   at `(address, 64)` is a different cache entry and would silently pass. The
   test asserts the rounded number rather than recomputing it silently.
-- Descriptor `SizeInBytes` is read where the host exposes its heap words
-  (`HostHeap::descriptor_bytes`, the same read `move_raw` does in production
-  and `descriptor.rs`'s comparisons do in tests); where it is not readable the
-  equivalent `bytes` assertion is the one that bites, and the skip prints.
+- F1's primary assertion is the justified length the descriptor is built from
+  (`bytes <= 64 << 10`, exactly equivalent to `SizeInBytes <= 65536`), placed
+  before any descriptor non-null/readback assertion. The slot's size word is
+  checked after it where the host's view heap holds a D3D12 descriptor; where
+  the word is zero the test prints and does not assert on it (a zero there is
+  this host's heap layout, not a refused view).
 - F5 (padding semantics) is pinned by B2a and B2c; no separate test was added.
 - F2's fix choice (`read_there` vs zero-then-fill) and F6/F7 are out of scope
   here, as instructed.
 
 ## Pending
 
-- The orchestrator runs the gates: expected 4 green (existing) + 5 red
-  (above). No production fix is in this branch.
+- The orchestrator reruns the lane's prefixed gate on this follow-up commit:
+  expected 4 red (B1, B2a, B2c and F1's cap assertion) beside the 4 existing
+  greens and the guard's green. No production fix is in this branch.
 - After the fix (fill on a hit, fill `len` then zero `[len, filled)`, clamp the
   rounding at 65536) all nine should pass; the doc claim in `shadow.rs:8176`
   ("zeros what is not mapped") still needs correcting with the fix.

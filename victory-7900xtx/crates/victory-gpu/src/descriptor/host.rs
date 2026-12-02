@@ -7925,10 +7925,15 @@ void main(uint3 id : SV_DispatchThreadID) {{
     /// T010 review F1: `constant_bytes` caps the declared size at 64 KiB and
     /// then rounds *up past* that cap, so 65535 becomes 65792, and the rescue
     /// derives `SizeInBytes` from it (`bytes.next_multiple_of(256)`). The host
-    /// removes the device for a constant buffer view wider than 65536. The
-    /// descriptor's own size is read back from the slot; the copy's length is
-    /// asserted beside it, `bytes.next_multiple_of(256) <= 65536` holding
-    /// exactly when `bytes <= 65536` does.
+    /// removes the device for a constant buffer view wider than 65536.
+    ///
+    /// The claim asserted first — and the one this test is RED on — is the
+    /// justified length the descriptor is built from: `bytes <= 65536`, which
+    /// holds exactly when `bytes.next_multiple_of(256) <= 65536` does. The
+    /// slot's own size word is checked after it where the host's view heap
+    /// holds a D3D12 descriptor (measured at `8e64b470`: it does not here —
+    /// the word is zero, so a non-null-descriptor assertion at that offset is
+    /// not evidence either way and is not made).
     #[test]
     fn a_constant_at_the_hosts_cap_is_never_declared_past_it() {
         let host = fixture("a constant at the host's cap");
@@ -7945,10 +7950,8 @@ void main(uint3 id : SV_DispatchThreadID) {{
         null_make(Null::Cbv, heap.cpu(0));
         let view = View::Constant(address, 65535);
         let made = make(&view, heap.cpu(0));
-        assert!(
-            made.is_some(),
-            "the 65535-byte constant buffer at {address:#x} was refused: the slot keeps the null view made before it"
-        );
+        // The bytes the descriptor is built from, before anything about the
+        // slot itself: `SizeInBytes = bytes.next_multiple_of(256)`.
         let (_, at, bytes) = buffer_copy(&view).expect("the copy the slot shows");
         assert_eq!(at, address, "the copy the slot shows is not of the view's bytes");
         assert!(
@@ -7957,15 +7960,25 @@ void main(uint3 id : SV_DispatchThreadID) {{
              past the host's 65536 cap, so SizeInBytes (bytes.next_multiple_of(256)) would be {rounded}",
             rounded = bytes.next_multiple_of(256)
         );
+        assert!(
+            made.is_some(),
+            "the 65535-byte constant buffer at {address:#x} was refused: the slot keeps the null view made before it"
+        );
         match heap.descriptor_bytes(0).filter(|words| words.len() >= 12) {
             Some(words) => {
                 let size = u32::from_le_bytes(words[8..12].try_into().unwrap());
-                assert_ne!(size, 0, "the slot holds no constant buffer view: the make was refused or wrote nothing");
-                assert!(
-                    size <= 64 << 10,
-                    "the constant buffer view in slot 0 declares {size} bytes, past the 65536 D3D12 allows \
-                     (the title asked for 65535)"
-                );
+                if size == 0 {
+                    eprintln!(
+                        "the slot's word at offset 8 is zero: this host's view heap holds no D3D12 SizeInBytes \
+                         there, so the cap is checked through the copy's length alone"
+                    );
+                } else {
+                    assert!(
+                        size <= 64 << 10,
+                        "the constant buffer view in slot 0 declares {size} bytes, past the 65536 D3D12 allows \
+                         (the title asked for 65535)"
+                    );
+                }
             }
             // The host's descriptor heaps are not readable from the CPU
             // (native D3D12; `descriptor.rs`'s comparisons skip for the same

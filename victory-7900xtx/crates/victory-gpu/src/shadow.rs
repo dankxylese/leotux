@@ -8470,11 +8470,16 @@ mod exact_fill_tests {
         );
     }
 
-    /// T010 review B2(b): the view's last bytes lie in the last committed page
-    /// and the page after them is not there. The fill must keep the prefix it
-    /// can read (and zero the rest): `read_into` fails the whole range on the
-    /// guard page, and today the copy's own legitimate bytes are left
-    /// uninitialised with it.
+    /// T010 review B2(b), kept as a guard rather than as RED evidence: the
+    /// view's last bytes lie in the last committed page and the page after
+    /// them is not there. The copy must hold the prefix it can read and zeros
+    /// past it. Measured at `8e64b470` on the lane's real read path this
+    /// passes — the prefix is the title's and `[96, 256)` is zero — so the
+    /// review's "the whole read fails and the legitimate prefix goes with it"
+    /// hypothesis is disproven for this path (the safe copy writes what lies
+    /// before the fault). It stays as an immediate-GREEN safety guard: it
+    /// fails if a fill ever reads past the copy's own extent, loses the prefix
+    /// on a page that is not there, or leaves the padding uninitialised.
     #[test]
     fn a_fill_across_a_guard_page_keeps_the_prefix_it_can_read() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc};
