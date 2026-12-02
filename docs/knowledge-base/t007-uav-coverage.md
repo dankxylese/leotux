@@ -15,19 +15,19 @@ that are already preserved outside Git:
 Line numbers are of `0981039d` in `victory-7900xtx/`.
 
 **Short answer.** The hot heap is `0x88af0000 + 0xae00000` (run91), the same
-174.0 MiB `MEM_MAPPED` allocation T005 and T021 selected. Shader writes into it
-are declared **29.0 times a frame** in run91 (17.6 in run89) — the only
-declarations of a megabyte or more that overlap it, and the only range of a
-megabyte or more either run's log names. Each is a window of the copy whose own
-length the log does not record: never more than the copy's 2,784 pieces, never
-less than the 1 MiB the counter's filter admits. Together they are worth up to
-**80,736 pieces of declared span a frame (5,291 MB)** — but that is a
+174.0 MiB `MEM_MAPPED` allocation T005 and T021 selected. The blame line counts
+**29.0 declarations a frame** in run91 (17.6 in run89): the ≥1 MiB declarations
+covering the waited-on address it attributes to this heap, which is the only
+range of a megabyte or more either run's log names. Each is a window of the copy
+whose own length the log does not record: never more than the copy's 2,784
+pieces, never less than the 1 MiB the counter's filter admits. Together they are
+worth up to **80,736 pieces of declared span a frame (5,291 MB)** — but that is a
 **pre-join upper bound, not the compare's cost**: the frame's own every-line count
 of compared pieces is 45,101 at its largest in any sampled line of run91 (48,578
 in run89), and the per-declaration census cannot be divided by it (§1.1). What
-shaders actually write there is measured only as a floor: a median of **1.56 MB a
-frame was fetched back** in run91 (3.42 MB in run89), and a store that changes
-nothing is never fetched.
+shaders actually write there is measured only as a floor: the menu-inclusive
+median over all sampled lines is **1.56 MB fetched back a frame** in run91 (3.42
+MB in run89), and a store that changes nothing is never fetched.
 
 **Conditional GO for one store class** — untyped
 `buffer_store_dword`/`_dwordx2`/`_dwordx3`/`_dwordx4` through a descriptor the
@@ -46,10 +46,11 @@ command memory and what shaders write share it). One copy of it is in the card's
 memory in both runs: `host copies in the card's memory: 1 copies 174 MB`.
 
 **Heat, as the compare sees it.** `wide_write` (`host.rs:3318`) counts every
-declaration of a megabyte or more, keyed by range and by what declared it, and
-`log_blame` (`host.rs:3392-3412`) prints it divided by the frames of its own
-drain. Over both runs the only range of a megabyte or more any blame line names
-is this heap:
+declaration of a megabyte or more, keyed by range and by what declared it.
+`log_blame` (`host.rs:3392-3420`) prints the entries covering the blamed read
+address (the overlap filter is `host.rs:3400-3404`), divided by the frames of
+its own ~1 s meter line. Over both runs the only range of a megabyte or more any
+blame line names is this heap:
 
 | run | line | range | declared by | rate |
 | --- | --- | --- | --- | --- |
@@ -58,13 +59,15 @@ is this heap:
 
 The range the line names is exactly the copy's span — that range, and only that
 range, is the whole copy. So no declaration of this copy can exceed 2,784 pieces,
-and 29.0 of them cannot declare more than **80,736 pieces, 5,291 MB a frame**
-(17.6 → 48,998 pieces, 3,211 MB). That is a ceiling by construction, not a
-measurement: the counter keys a declaration by `(address, address + len,
-pipeline)` and the line prints only the *count* of those entries, so what the
-trace holds is "29 declarations of ≥1 MiB overlapping here", never the length of
-any one of them (`host.rs:3318-3346`). Two measured things keep that ceiling
-from being the compare's cost:
+and the 29 entries covering its waited-on address cannot declare more than
+**80,736 pieces, 5,291 MB a frame** (17.6 → 48,998 pieces, 3,211 MB). That is a
+ceiling for those attributed entries, not a census of every declaration
+overlapping the heap and not a measurement: the counter keys a declaration by
+`(address, address + len, pipeline)` and the line prints only the *count* of
+those entries, so what the trace holds is "29 declarations of ≥1 MiB covering
+the waited-on address in this copy", never the length of any one of them
+(`host.rs:3318-3346`). Two measured things keep that ceiling from being the
+compare's cost:
 
 1. **Declarations are not ranges.** All of a copy's overlapping declarations in
    one submission are joined into one span before a compare is built
@@ -118,24 +121,26 @@ neither can be scaled to the other, and `CARD_KINDS` is wrong as a per-frame
 figure by construction: its counter spans five seconds while its divisor is one
 printed line's frames.
 
-Three consequences fix this ticket's language:
+Four consequences fix this ticket's language:
 
-- the `card compare by declaration` figures (129,052 etc.) are **not** a
-  per-frame total and are not used as one here; only their *ratios* inside one
-  line (left-out declarations against declared ones) are quoted;
+- the `card compare by declaration` figures (129,052 etc.) are **not** valid
+  per-frame rates. No rate is taken from them. §4 quotes their absolute left-out
+  line figures only as relative sizes: each is a five-second accumulation divided
+  by one line's frames, so it is neither the raw drain nor a valid rate;
+- the ratio quoted above is `CARD_KINDS[0] / CARD_STATS[2]`: pieces under
+  whole-buffer declarations against pieces compared, not left-out declarations
+  against declared ones. T036 formalizes this drained, non-comparable basis;
 - the every-line `CARD_STATS[2]` figure is the only candidate for a per-frame
   total, so **the key's share of the frame's compare is unmeasured**;
-- the pin at 41,918–41,922 in run91 and 41,843–41,924 in run89 is within 0.4 % of
-  **15 × 2,784 = 41,760**, the shape a full-copy span makes in an accumulation of
-  about fifteen frames. That is consistent with the heap costing the compare *one
-  to a few* heap spans a frame after joining, not 29 — but it is an inference
-  from a coincidence and is not used as a number here.
+- the repeated sampled pin at 41,918–41,922 in run91 and 41,843–41,924 in run89
+  is not interpreted as a capacity ceiling, an accumulation, or the heap's share.
 
 The one form that is true is a bracket. Per frame the key's declarations join
 into at least one span; a joined span holds at least one declaration of a
 megabyte or more, so it covers **at least 16 pieces** (1 MiB), and at most the
 copy's full span, 2,784. The 29 of them cannot declare more than **80,736 pieces,
-5,291 MB**, and the frame's whole compare is at most 45,101 pieces (run91).
+5,291 MB**, and the largest sampled line of the frame's whole compare is 45,101
+pieces (run91).
 Nothing in either trace places the key inside that bracket, and the low end is
 not 2,784: `whole` is `to >= end` on the *joined* span (`host.rs:5200`), so a
 declaration that starts mid-copy and runs to the end is whole-flagged and costs
@@ -222,12 +227,13 @@ code cannot store through is not declared, and its pieces are not hashed:
 `VICTORY_CARD_COMPARE_NARROW` is on by default (`draw.rs:4901-4908`) and the
 census says so on every compare line. It engages, and the same census line shows
 it — but that line is `CARD_KINDS`, which accumulates across five seconds and
-divides by one printed line's frames (§1.1), so **nothing on it is a per-frame
-rate**; what follows describes the size of one drain, divided the way the line
-divides it. On that basis, over the windows where it reports anything at all
-(run91's twelve, run89's nineteen), the median drain is **175.5 declarations left
-out (1,314.7 MB)** in run91 and **198 (1,649.6 MB)** in run89, and the largest is
-**418 declarations / 4,801 MB** (run91) and **389 / 5,235 MB** (run89).
+divides by one printed line's frames (§1.1). Its printed left-out figure is
+therefore neither the raw drain nor a valid per-frame rate; the following values
+are quoted only as relative sizes on that basis. Over windows with
+`CARD_KINDS[0] > 0` (run91's twelve, run89's nineteen), the median line's
+left-out figure is **175.5 declarations (1,314.7 MB)** in run91 and **198
+(1,649.6 MB)** in run89; the largest sampled line is **418 declarations / 4,801
+MB** (run91) and **389 / 5,235 MB** (run89).
 
 **What is coarse, and is this ticket's whole subject.** Inside a view the code
 *does* store through, the declaration is the view's span. For a root view there
@@ -296,11 +302,11 @@ Two measured quantities bracket it, and no third one closes the bracket:
 
 | per frame | run91 | run89 | source |
 | --- | ---: | ---: | --- |
-| declarations of ≥1 MiB overlapping the heap | 29.0 | 17.6 | blame line (one ~1 s line) |
+| declarations of ≥1 MiB covering the heap's waited-on address | 29.0 | 17.6 | blame line (one ~1 s line) |
 | declared span of those declarations (ceiling) | **80,736 pieces, 5,291 MB** | **48,998 pieces, 3,211 MB** | 29.0 (17.6) × 2,784 |
-| one joined span, if the declarations merge (floor) | ≥ 16 pieces, ≤ 2,784 (174 MB) | same | the counter's 1 MiB filter; the copy's span |
-| pieces the frame's compare actually took | ≤ 45,101 (pin 41,918–41,922) | ≤ 48,578 (pin 41,843–41,924) | `CARD_STATS[2]`, every line |
-| bytes **fetched back** for the key, a floor on what was written | 1.56 MB, ≈24 pieces' worth (median; max 5.00 MB) | 3.42 MB, ≈52 pieces' worth (median; max 5.41 MB) | `traffic`, per copy |
+| one joined span, if the declarations merge (floor) | ≥ 16 pieces, ≤ 2,784 (174 MiB) | same | the counter's 1 MiB filter; the copy's span |
+| pieces the frame's compare actually took | largest sampled line 45,101 (pin 41,918–41,922) | largest sampled line 48,578 (pin 41,843–41,924) | `CARD_STATS[2]`, every line |
+| bytes **fetched back** for the key, a floor on what was written | 1.56 MB, ≈24 pieces' worth (menu-inclusive median; max 5.00 MB) | 3.42 MB, ≈52 pieces' worth (menu-inclusive median; max 5.41 MB) | `traffic`, per copy |
 | distinct pieces fetched for it over a ~5 s window | 124.5 (median), 165 (max) | 126 (median), 158 (max) | same, windows with data |
 
 The `traffic` bytes are medians over every sampled line of the run's log, the
@@ -316,8 +322,9 @@ are a *lower bound on what was written*, and the compare cannot end up below the
 pieces the shaders really stored — that set is larger than the fetched set,
 because a store that leaves the bytes as they were is never fetched and nothing
 in either trace counts written-but-identical pieces. So for a key span of S
-pieces the journal compares **at least ≈24 pieces' worth (run91) / ≈52 (run89)**,
-and the pieces it removes are **at most S − 24 (S − 52)** — an upper bound worth
+pieces the compare cannot end up below **≈24 pieces' worth (run91) / ≈52
+(run89)**, and the pieces a journal removes are **at most S − 24 (S − 52)** — an
+upper bound worth
 nothing until S is counted, because S is itself only bracketed, 16 to 80,736. The
 *size* of the reduction and its share of the frame are both unmeasured:
 
@@ -328,8 +335,8 @@ nothing until S is counted, because S is itself only bracketed, 16 to 80,736. Th
   census are for (§7), and no percentage in this note pretends otherwise.
 
 What the bracket does establish is the size of the *object*: between one joined
-span and 29 heap-sized ones a frame — 16 to 80,736 pieces of declared span —
-against a fetched floor of ~24 pieces' worth of bytes. That is a reason to
+span and 29 spans each at most the copy's span — 16 to 80,736 pieces of declared
+span — against a fetched floor of ~24 pieces' worth of bytes. That is a reason to
 measure, not a measured win.
 
 **Cost side.** One mark per store site, in the same list as the store. The number
@@ -353,7 +360,7 @@ view).**
 
 It is a GO on *mechanism and access*, not on a measured win: the mechanism is
 small, the class is already identified by the translator, and the object it would
-narrow is the only declaration of a megabyte or more in either run. It is
+narrow is the only ≥1 MiB range the blame lines name in either run. It is
 **conditional** because neither the class's share of this heap's writes nor the
 heap's share of the frame's compare is measured — the two censuses in conditions
 1 and 2 come first, and a T008 that skips either cannot show a net gain.
@@ -367,8 +374,9 @@ Grounds:
   has, not a new index computation;
 - the streaming piece fits the existing barrier and ordering (§5.5), and the
   compare list is already ours;
-- the object is the only declaration of a megabyte or more in either run: 29.0 a
-  frame, each a window of at most the copy's 2,784 pieces against a fetched floor
+- the object is the only ≥1 MiB range the blame lines name in either run: 29.0
+  attributed declarations a frame, each a window of at most the copy's 2,784
+  pieces against a fetched floor
   of ~24 pieces' worth of bytes. How far above that floor the declared span sits
   is unmeasured anywhere in the [16, 80,736]-piece bracket of §6 — which is why
   the per-key census is condition 1.
@@ -468,11 +476,12 @@ established that.
    (median 4.58 over twelve windows) and 1.15–13.21 in run89 (median 5.09 over
    nineteen), so it is not a constant that could be corrected for; CARD_KINDS[0]
    itself is 0 in run91's 8 menu windows and 2,278–346,735 in its 12 windows with
-   data. Neither figure is used as a per-frame total here; only ratios inside one
-   line are quoted. The pin at 41,918–41,922 (run91) / 41,843–41,924 (run89) is
-   within 0.4 % of 15 × 2,784 = 41,760 — the shape a full-copy span makes in an
-   accumulation of about fifteen lines, i.e. a cadence artefact of the same kind,
-   not a capacity ceiling.
+   data. The ratio is `CARD_KINDS[0] / CARD_STATS[2]`: whole-buffer-declared
+   pieces against compared pieces. No rate is taken from `CARD_KINDS`; §4 quotes
+   its absolute left-out line figures only as relative sizes, each a five-second
+   accumulation over one line's frames. T036 formalizes that drained,
+   non-comparable basis. The repeated pin at 41,918–41,922 (run91) /
+   41,843–41,924 (run89) is not interpreted as a heap share or capacity ceiling.
 4. **Pieces actually written.** `traffic` counts what was *fetched* (differed),
    not what was stored; a store that changes nothing is invisible. The fetched
    volume is therefore a floor on the journal's size, and the true written set is
