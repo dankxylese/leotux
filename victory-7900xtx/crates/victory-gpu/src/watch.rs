@@ -14115,7 +14115,7 @@ mod whole_span_verifier_tests {
             EPOCH[0].load(Relaxed),
             EPOCH[1].load(Relaxed),
         ];
-        let _clear = arm_window_clear(block, Why::FaultOpen);
+        let _clear = arm_window_clear(block, Why::FaultOpened);
         let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
         assert!(!answer, "a block that stopped being published in the window is not answered clean");
         assert_eq!(
@@ -14133,7 +14133,7 @@ mod whole_span_verifier_tests {
         assert_eq!((report.first, report.last), (block, block + 1), "the span the report names");
         assert_eq!(report.unpublished, vec![block], "the one block that stopped being published");
         assert_eq!(report.block, Some(block), "the report names that block");
-        assert_eq!(report.clear, LastClear::By(Why::FaultOpen), "and the site that cleared it, from the marker");
+        assert_eq!(report.clear, LastClear::By(Why::FaultOpened), "and the site that cleared it, from the marker");
     }
 
     /// T039 (T2): run96's own span shape — sixty-four blocks, one `Bits` word,
