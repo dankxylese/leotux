@@ -56,24 +56,24 @@ issue's physical starting line in this file, not its priority.
 | T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 265 |
 | T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 274 |
 | T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 302 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 331 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 365 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 397 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 413 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 425 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 437 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 448 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 462 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 481 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 491 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 502 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 512 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 522 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 533 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 544 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 554 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 564 |
-| T032 | Implement DSP convolution | 6 | 5 | 575 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 337 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 378 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 410 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 426 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 438 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 450 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 461 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 475 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 494 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 504 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 515 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 525 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 535 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 546 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 557 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 567 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 577 |
+| T032 | Implement DSP convolution | 6 | 5 | 588 |
 
 ## Ticket rules
 
@@ -316,6 +316,12 @@ The destination allocation begins with `vVIE`; off-lock protections were active.
 Run76/run83 hit the sibling descriptor store `+0x4e9b4e2`; run83's protected-
 alias fix and run84's clean run do not cover this remaining all-view/desync path.
 
+Additional register from the T035 follow-up gate: `no_write_to_resting_views_is_lost_between_askers`
+reported `635339 is not after 635348` at `watch.rs:12766`, a write through view
+`6e4d` answered from a resting block's bits with no journal note. This is the
+T034 lost-write class, not T035 and not a flake; it passed three isolated runs
+and the full rerun, and needs the same provenance diagnostics.
+
 First control, with a fresh green light: the same binary and rate-1 verification,
 but `VICTORY_PROTECT_OFFLOCK=0`. A clean run alone does not prove the mechanism;
 a recurring crash acquits that switch of being sufficient. If the fault recurs,
@@ -361,6 +367,13 @@ gates plus two memory-model reviews pass; and a clean world run has zero
 disagreements of either class, zero unhandled faults and zero descriptor-record
 losses. The collection verifier's raw-list fallback remains present for every
 T017 arm.
+
+Deterministic evidence: merged `28a4d499`. Real-method RED, focused 3/3 and
+merged-master serial gate 545 passed / 0 failed / 42 ignored. Two independent
+memory-model reviews passed at `cf24f441` and `cbd5f931`; the late test-only
+`held: None` guard and documentation close are included. Runtime remains:
+`VICTORY_REFRESH_EPOCH=1` and `VICTORY_EPOCH_VERIFY=1`, world-scene engagement,
+zero unhandled faults, zero disagreements and zero descriptor losses.
 
 ## [x] T036 — Stop reporting 5-second CARD_KINDS totals as per-frame
 
