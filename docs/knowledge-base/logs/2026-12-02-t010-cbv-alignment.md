@@ -284,3 +284,58 @@ MESA_SHADER_CACHE_DIR=/home/manse/A.Projects/GTA6-Emulation/mesa-cache
 ```
 
 No production line changed during these fixture corrections.
+
+## Production fix (landed after RED)
+
+Three files, one behaviour: a constant buffer view off the host's 256 bytes
+shows an exact 256-aligned copy of its own bytes instead of a null slot.
+
+1. **`crate::shadow::exact_filled`** (`shadow.rs`, next to `exact`): `exact`
+   is now the shared body with a `fill` flag. `exact_filled(address, len)`
+   reads the title memory `[address, address + len)` into the copy's own
+   mapping as the copy is made (`crate::host::read_into`, which zero-fills
+   what is not mapped), so the descriptor is readable by the next draw before
+   any list has run. A copy already kept is returned as it is: the lists
+   refresh it, as they do any other. The cache, the 256-entry cap, the
+   (start, bytes) key and the COM reference that keeps a copy a descriptor
+   shows (`references(&buffer) > 1`) are `exact`'s, unchanged.
+
+2. **`make_twinned`, `View::Constant`, unaligned** (`descriptor/host.rs`):
+   where the arm returned `None` and warned, it now asks for
+   `bytes = min(constant_bytes(size), shadow.left(address)) & !3` (≤ 64 KiB,
+   the most a shader can index), gets `exact_filled(address, bytes)`, and
+   makes the CBV at `copy.gpu(address)` — the copy's start, 64 KiB-aligned —
+   with `SizeInBytes = bytes.next_multiple_of(256)`, the copy's own
+   allocation. The twin slot (a constant's raw twin is the same view) gets the
+   same descriptor. `Kept` holds the copy's buffer, so the slot keeps it alive.
+   The warn-and-null path stays for the one case left: no copy could be had
+   (no device, or `bytes == 0`), and it counts itself.
+
+3. **`buffer_copy`** (`descriptor/host.rs`) answers for a rescued constant:
+   the copy the slot shows and the title range it holds (`address`, `bytes`),
+   so `heap_buffer_pass`'s `look` (and `readable`) bring it up to date with
+   the same machinery as every other buffer view — a title that refills a ring
+   position behind an unchanged descriptor is read as it is now. Aligned
+   constants still answer nothing here; their path is unchanged.
+
+4. **Counters and the line** (`port_cbv.rs`): `rescued(bytes)` and
+   `still_null()`, and `log` prints, per frame and only when either moved:
+
+   ```
+   constant buffer views off the host's 256 bytes per frame: N rescued with
+   an exact aligned copy (M KB copied), K left null
+   ```
+
+   before its port-5 clause and whether the port is on or off, because this is
+   the default path's number.
+
+Cost: one `exact` cache lookup per unaligned make, and a copy of at most
+64 KiB the first time an `(address, bytes)` is asked for. Nothing on the
+aligned path; renderer port 5 untouched (`constant_twinned`,
+`constant_raw_at`, and the `on()` branch are as they were).
+
+Expected GREEN with the same four tests and the environment above: **4
+passed, 0 failed** — the three unaligned cases now report
+`descriptor made: true`, a copy that is not the shadow's, its first 16 bytes
+equal to the title's, and the device reading those bytes; the aligned control
+reports `descriptor made: true` on the `shadow.buffer` it showed before.
