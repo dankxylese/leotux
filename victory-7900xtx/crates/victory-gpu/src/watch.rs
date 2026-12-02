@@ -14383,7 +14383,11 @@ mod whole_span_verifier_tests {
         assert_eq!(report.clear, LastClear::By(Why::Unguard), "and the site that cleared it");
         let word = report.published.expect("the PUBLISHED word the walk refused on").bits;
         assert_eq!(word & (1 << 37), 0, "in the captured word itself, block thirty-seven's bit was clear");
-        assert_eq!(word & !(1 << 37), u64::MAX, "and every other bit of the span's word was set");
+        assert_eq!(
+            word,
+            u64::MAX ^ (1 << 37),
+            "and every other bit of the span's word was set: bit thirty-seven alone was clear"
+        );
     }
 
     /// T039 (T3): the other leg — `BESIDE` set at a block whose `PUBLISHED` bit
