@@ -56,8 +56,8 @@ COMPARE_RE = re.compile(
     r"\((?P<precise_mb>" + NUMBER + r") MB\), of them fetched " + NUMBER +
     r" and " + NUMBER + r";"
 )
-# The every-line line: card_stats() drains on each meter line and the host
-# divides by that line's frames, so "pieces compared on the card" is a rate.
+# CARD_STATS drains on each meter tick and divides by that tick's frames, so
+# "pieces compared on the card" is a rate; its text prints only at five seconds.
 CARD_COPIES_RE = re.compile(
     r"host copies in the card's memory: [0-9]+ copies [0-9]+ MB, their bytes "
     r"from before [0-9]+ MB; per frame: " + NUMBER + r" MB sent up in "
@@ -248,7 +248,7 @@ def parse_trace(path, world_draws):
         key = scoped_key("compare." + term, DRAINED_SCOPE, len(selected), 30)
         metrics[key] = record
 
-    # The every-line counter: the per-frame compare basis.
+    # The every-tick drain (printed only at five seconds): the per-frame basis.
     selected = card_pieces[-30:]
     record = summary(card_pieces, window=30)
     record["per_frame"] = True
@@ -285,7 +285,7 @@ def record_basis(record):
         return None
     samples = record.get("drain_frame_samples") or []
     if samples:
-        return "basis=drained over %d line(s) %s, not per frame" % (
+        return "basis=drained over %d drain(s), each %s meter lines, not per frame" % (
             len(samples), ",".join(str(count) for count in samples)
         )
     return "basis=drained, not per frame"
