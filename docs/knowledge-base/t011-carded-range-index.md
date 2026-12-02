@@ -1,9 +1,10 @@
 # T011 — retaining a range index with the carded copies
 
-Status: design and red tests, 2026-12-02, at master `0981039d`. This note and
-the tests in `shadow::carded_near_tests` are the whole change: no production
-code, no `TODO.md` edit, no runtime measurement. Line numbers are of
-`0981039d` in `victory-7900xtx/`.
+Status: design, 2026-12-02, at master `0981039d`; the tests were committed
+first (`612975d8`) and the production change follows in this branch. No
+`TODO.md` edit, no runtime measurement. Line numbers are of `0981039d` in
+`victory-7900xtx/` (the new index is inserted before the test block, so cited
+lines above `outside` are unchanged).
 
 The task: keep each carded copy's `[start, start + len)` with the copy, so
 `send_copied` reaches only the copies whose ranges overlap the bytes the CPU
@@ -97,7 +98,7 @@ struct Entry {
 
 struct CardedNear {
     entries: Vec<Entry>,             // index is carding order
-    by_reach: HashMap<usize, Vec<u32>>,  // NEAR-sized address block -> entry indices
+    by_reach: BTreeMap<usize, Vec<u32>>,  // NEAR-sized address block -> entry indices
     dead: AtomicUsize,               // entries found dead since the last prune
 }
 ```
@@ -110,7 +111,9 @@ its index into every block from `start / NEAR` through `(end - 1) / NEAR`.
 `CardedNear::reaching(from, to)`:
 
 1. `from >= to` → empty.
-2. Collect the entry indices of blocks `from / NEAR` through `(to - 1) / NEAR`.
+2. Collect the entry indices of the occupied blocks in
+   `from / NEAR ..= (to - 1) / NEAR` (the map is ordered, so empty blocks
+   are skipped).
 3. Sort and dedupe the indices. A copy spanning several blocks is therefore
    offered once; the sort also puts the hits back into carding order, because
    `entries` is append-only between prunes.
