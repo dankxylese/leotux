@@ -7501,16 +7501,17 @@ mod cbv_alignment_tests {
     /// from index `picked`. One dword past those is [`SENTINEL`], written by
     /// the program alone: the read-back then says whether it ran.
     fn program(slots: u32, threads: u32, picked: &str) -> String {
+        let vectors = slots.div_ceil(4);
         format!(
             r#"
 #define RS "DescriptorTable(CBV(b0, numDescriptors=1)), DescriptorTable(UAV(u0, numDescriptors=1))"
-cbuffer C : register(b0) {{ uint v[{slots}]; }};
-RWBuffer<uint> out : register(u0);
+cbuffer C : register(b0) {{ uint4 v[{vectors}]; }};
+RWBuffer<uint> output : register(u0);
 [RootSignature(RS)]
 [numthreads({threads}, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {{
-    out[id.x] = v[{picked}];
-    if (id.x == 0) out[{threads}] = 0x5eedc0de;
+    output[id.x] = v[({picked}) / 4][({picked}) % 4];
+    if (id.x == 0) output[{threads}] = 0x5eedc0de;
 }}
 "#
         )

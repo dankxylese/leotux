@@ -253,3 +253,34 @@ they are.
   host copy has, and it is why the eager copy at make time matters.
 - A/B and counters engagement in a run: needs the fix and a separate green
   light to launch.
+
+## Orchestrator fixture validation and valid RED
+
+The first rerun after `45eccc39` proved that the default test prefix cannot
+make a D3D12 device (`red-45eccc39.log`, four setup failures). Using the
+title's own Wine prefix and native DXVK/vkd3d overrides reached the device but
+then failed in `D3DCompile`. Two test-only HLSL defects caused that:
+
+- `out` is a reserved HLSL keyword; the UAV variable is now `output`.
+- `uint v[N]` has a 16-byte stride per array element. It made the aligned
+  control read every fourth title dword and made the 128 KiB case exceed the
+  64 KiB shader limit. `uint4 v[ceil(N/4)]`, indexed by dword/vector component,
+  preserves the title's contiguous byte layout and the real 64 KiB bound.
+
+The corrected fixture under the title's prefix produced the intended RED:
+**3 failed, 1 passed** (`run-dirs/review-gates/t010/red-45eccc39-fixture-uint4.log`).
+The three unaligned cases report `descriptor made: false` and zero-filled CBV
+reads; the aligned control passes with the title's four dwords and the shader
+sentinel. This is valid RED, not a host or fixture failure.
+
+Required test environment for every later T010 gate:
+
+```
+WINEPREFIX=/home/manse/A.Projects/GTA6-Emulation/victory-proton-umu/pfx
+WINEDLLOVERRIDES='d3dcompiler_47=n;d3d12=n;d3d12core=n;dxgi=n'
+WINEDEBUG=-all MESA_VK_DEVICE_SELECT=1002:747e DRI_PRIME=1
+VKD3D_CONFIG=ignore_shared_fence
+MESA_SHADER_CACHE_DIR=/home/manse/A.Projects/GTA6-Emulation/mesa-cache
+```
+
+No production line changed during these fixture corrections.
