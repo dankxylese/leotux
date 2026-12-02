@@ -5408,6 +5408,13 @@ fn protect_alias(block: usize) -> bool {
 /// others' bytes), and Windows is asked for one run of blocks that follow one
 /// another where it was asked for each.
 ///
+/// A give-back that does not come back leaves a block read-only with no entry
+/// and no bit of ours; it is recorded here, per block, in
+/// [`Guards::desynced`] — the record the handler's fallback takes such a block
+/// by ([`desynced_block`]), as [`open_fault`] keeps it for the same refusal.
+/// Which blocks came back is asked of the blocks ([`regions_writable`]), never
+/// taken from the give-back's one answer for the group.
+///
 /// Blocks of a page the title shows at more than one address are a guarded
 /// view's: what calls this with such blocks holds the views' step
 /// ([`ViewsStep`], [`views_mapped`], [`title_memory_regrouped`]), so that no
@@ -5429,8 +5436,30 @@ fn unguard_blocks(blocks: &[usize]) {
             PUBLISHED.clear(block);
         }
         // ([`make_writable`] counts its own time, which the asks line prints
-        // as changing protections.)
-        make_writable(&group);
+        // as changing protections.) Its answer is the group's — one bool for
+        // every block of it — so a refusal is asked of the block: of a group a
+        // run Windows refused, some blocks come back and some not, and one it
+        // did not reach is read-only now with no entry, no bit and, without a
+        // record, nothing of the guards' to know it by. Every store after it
+        // is declined the same silent way, and this is the only place that
+        // sees the refusal. What did come back is left alone: a record there
+        // is one the fallback would take a writable block by. A region walk
+        // that could not look answers not-writable, so such a block is
+        // recorded too, never dropped ([`Regions`]).
+        if !make_writable(&group) {
+            for &block in &group {
+                if regions_writable(block) {
+                    continue;
+                }
+                // (As the handler's own refusal leaves a block: nothing of the
+                // page clean or published for a copy to trust, and the record
+                // exact — read-only, no entry, no bit, the page shown once,
+                // which is the provenance [`desynced_block`] asks.)
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                g.desynced.insert(block);
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     more(4, blocks.len() as u64);
