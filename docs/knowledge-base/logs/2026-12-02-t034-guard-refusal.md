@@ -1,7 +1,10 @@
-# T034: the off-lock refused give-back — regression tests (tests-only lane)
+# T034: the off-lock refused give-back — test, measured RED, minimal fix
 
-Lane state: **tests-ready** (test-first; production untouched, `tests-ready -> RED-proven`
-is the orchestrator's gate).
+Lane state: **production-ready** — `RED-proven` at `21e0d59d` (orchestrator's
+measurement, logs below), production committed on this branch, the orchestrator's
+focused GREEN and full serial gate are the next gate. The queue states are
+`tests-ready -> RED-proven -> production-ready -> GREEN`; a failed gate returns
+here, not forward.
 
 Worktree `/home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/t034-guard-refusal`,
 branch `leotux-t034-guard-refusal`, based on `master d8a6a266`. Runtime tree
@@ -22,7 +25,7 @@ same way with nothing to know it by. `title_memory_changed` recovers the same
 bit-only state and *does* record a refusal (`open_every_view`); the rescue is the
 one path that does not.
 
-## What was added (tests only)
+## What was added (tests)
 
 `victory-7900xtx/crates/victory-gpu/src/watch.rs`, in `mod tests`, after
 `a_failed_give_back_declines_instead_of_faulting_again`:
@@ -31,8 +34,8 @@ one path that does not.
 - `the_off_lock_branch_opening_a_block_leaves_no_record_behind` — the
   success-path negative control.
 
-No production line changed; no existing assertion altered; no diagnostic added;
-the foreign / title-owned read-only controls (`a_write_to_a_page_the_title_made_
+No existing assertion altered; no diagnostic added; the foreign / title-owned
+read-only controls (`a_write_to_a_page_the_title_made_
 inaccessible_is_still_declined`, `a_write_to_a_read_only_page_that_is_no_view_is_
 still_declined`, `a_page_the_title_made_read_only_after_an_old_open_is_still_
 declined`, `a_foreign_block_is_not_taken_even_after_the_window_opened_it`) are
@@ -86,10 +89,17 @@ state is reached.
   taken (`declined == 0`), the page is writable, and no bit, entry or record is
   left — so the RED's failure is the refused give-back, not the setup.
 
-## Predicted RED (to be measured by the orchestrator, serial)
+## Measured RED (orchestrator, serial, Windows target)
 
-`a_refused_give_back_in_the_off_lock_branch_records_the_block` **fails** on
-today's `d8a6a266` at the invariant:
+At `21e0d59d` (tests only), with the pinned toolchain and `--test-threads=1`:
+
+- `a_refused_give_back_in_the_off_lock_branch_records_the_block` **failed**,
+  exit 101, at `watch.rs:10239` — the invariant below — with `declined == 1`,
+  `PROTECTED` cleared, no shard entry and no `desynced` record. The premise
+  assertions before the store passed, so the failure is inside the handler.
+  Evidence: `run-dirs/review-gates/t034/red-21e0d59d-offlock-refusal.log`.
+- `the_off_lock_branch_opening_a_block_leaves_no_record_behind` **passed**.
+  Evidence: `run-dirs/review-gates/t034/control-21e0d59d-offlock-success.log`.
 
 ```
 assert!(declined == 0 || recorded,
@@ -98,11 +108,41 @@ assert!(declined == 0 || recorded,
    with nothing to know it by");
 ```
 
-with `declined == 1`, `PROTECTED` cleared, no shard entry and no `desynced`
-record. It passes the premise assertions before the store (bit set, no entry, no
-record, `PAGE_READONLY`), so it fails in the handler, not in setup.
-`the_off_lock_branch_opening_a_block_leaves_no_record_behind` is predicted
-**GREEN** today and must stay green after the fix.
+## The production change (this commit)
+
+One branch, one file: `on_write`'s off-lock rescue, `watch.rs:7188-7219`. When
+`make_writable(&[block])` refuses, the branch now records the block instead of
+falling through with nothing:
+
+```rust
+                // ... the success arm is unchanged ...
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                g.desynced.insert(block);
+```
+
+Why those three statements and no more:
+
+- `g.desynced.insert(block)` is the exact provenance: the page is read-only
+  still, the bit went with the attempt (`writable_one`, 5540), there is no shard
+  entry, and the off-lock window is a page shown once's — precisely
+  `desynced_block`'s gates. It is the same record `title_memory_changed` keeps
+  for a bit-only block whose recovery refused, and the record `apply_runs` keeps
+  for a refused post-call give-back.
+- `g.clean.remove(block)` and `PUBLISHED.clear(block)` are what the success arm
+  does and what every other refused give-back does (`open_fault` 5905-5909,
+  `open_every_view` 7372-7377): a block left read-only must not be clean, and
+  nothing of its page is published for a copy to trust.
+- Nothing else changes: the success arm still clears the bit and resumes; the
+  fallback's gates are not widened (`desynced_block` still demands no
+  protected/clean/absent/held/foreign entry, no `IN_FLIGHT`, not the journal's,
+  not aliased, `elsewhere` empty); no title-store skip; no diagnostics; no other
+  file.
+
+The record is also an improvement inside the same fault: the fallback at 7214
+can now take the block, so a give-back that refuses once and comes back on the
+second ask resumes the store instead of declining it, and a give-back that
+refuses both times leaves the record for the store after it.
 
 ## Commands
 
@@ -147,10 +187,35 @@ Both new tests skip loudly (`eprintln!` and return) if run with
 `VICTORY_PROTECT_OFFLOCK=0`, the switch that makes the rescue unreachable; the
 run of record uses the default.
 
-## What the fix must satisfy (unchanged from the design log)
+## What the orchestrator's GREEN must show
 
-A refused give-back at 7194 must leave `Guards::desynced` for the block (the
-branch's missing `else`), so the store after it is the handler's again; the
-success arm must keep leaving no record; every negative control above must stay
-green; the fallback's gates must not be widened. No runtime candidate or launch
-is implied by this lane.
+- `a_refused_give_back_in_the_off_lock_branch_records_the_block` — GREEN: the
+  refused give-back leaves `Guards::desynced` for the block, so `declined == 1`
+  is accepted by the invariant on the record arm, and the store after it is the
+  handler's again.
+- `the_off_lock_branch_opening_a_block_leaves_no_record_behind` — still GREEN:
+  the success arm is unchanged, so no record, bit or entry is left.
+- The controls listed above unchanged and GREEN, in particular the
+  foreign/title-owned read-only declines and
+  `a_failed_give_back_declines_instead_of_faulting_again` (the fallback state,
+  which this change does not touch), plus the full serial suite.
+- Mutation worth running: drop the `g.desynced.insert(block)` and confirm the two
+  new tests are the ones that fail (`declined == 0 || recorded` on the first,
+  nothing on the second), so the record is what the RED measures.
+
+No runtime candidate or launch is implied by this lane; T033's `record` and the
+T006/T022 collector are untouched.
+
+## Orchestrator GREEN and mutation
+
+The production state passed both new tests and all seven named controls. The full
+normal diag serial gate passed **544, ignored 42, failed 0** (586 total), with no
+Wine prefix or native-DLL override inherited from T010. Dropping only
+`g.desynced.insert(block)` reproduced the original refusal assertion, while the
+success-path negative control stayed green. The original `watch.rs` hash was
+restored and verified, and the refusal test passed again. Logs are under
+`run-dirs/review-gates/t034/`.
+
+The remaining gate is fresh-context review of the exact committed production
+HEAD. T034's broader run91 guard-refusal diagnosis is not closed by this one
+slice, and no runtime run is approved.

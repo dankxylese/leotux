@@ -7199,6 +7199,22 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
+                // (Refused: the bit went with the attempt whatever Windows
+                // answered ([`writable_one`]) and there was no entry, so
+                // without the record the block is read-only by our hand and
+                // nothing of the guards' says so — the store below declined,
+                // and every store after it declined the same way, with no
+                // evidence and no way back. The record made is exact:
+                // read-only, no bit, no entry, and the page shown once (the
+                // off-lock window is a page shown once's), which is the
+                // provenance the fallback takes a block by
+                // ([`desynced_block`]) — the same record
+                // [`title_memory_changed`] keeps for a bit-only block whose
+                // recovery refused. Nothing of the page is left clean or
+                // published for a copy to trust.)
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                g.desynced.insert(block);
             }
         }
         // (What an open in a protection call's window left, with no bit of ours
