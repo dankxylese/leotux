@@ -227,6 +227,15 @@ The S2 test is the one that must be RED; if it comes back green, the fixture did
 not reach the hit path and the `as_raw(&kept) == as_raw(&seeded.buffer)`
 assertion above the claim is the line to read first.
 
+### Fixture correction before RED
+
+The first orchestrator run failed both tests in setup, not at the target
+assertions: `head_of` takes bytes, but the two patterns were generated with one
+entry per dword rather than one per byte. The pattern counts were corrected to
+64 dwords for a 256-byte mapping and 24 for a 96-byte mapping; the `head_of`
+lengths stay 256 and 96 bytes. No production line changed and those failures
+are not counted as RED evidence. The corrected pair must be rerun.
+
 ### Register (recorded, not fixed here)
 
 - **F2** — `read_into`'s `bool` is still dropped by `fill_copy`

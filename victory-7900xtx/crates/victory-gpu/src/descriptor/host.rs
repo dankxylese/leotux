@@ -8049,7 +8049,7 @@ void main(uint3 id : SV_DispatchThreadID) {{
             256,
             "the kept copy's buffer is not the 256-rounded window the descriptor declares"
         );
-        let unfilled: Vec<u8> = (0..256u32).flat_map(|i| (0xdead_0000u32 + i).to_le_bytes()).collect();
+        let unfilled: Vec<u8> = (0..64u32).flat_map(|i| (0xdead_0000u32 + i).to_le_bytes()).collect();
         write_head(&seeded.buffer, &unfilled);
         assert_eq!(head_of(&seeded.buffer, 256), unfilled, "the fixture could not leave the kept copy unfilled");
         let heap = heap();
@@ -8139,7 +8139,7 @@ void main(uint3 id : SV_DispatchThreadID) {{
             seeded.writes_pending_in(address as usize, (address + bytes) as usize),
             "the fixture could not mark the copy's range pending: an exclusion of pending writes cannot be seen"
         );
-        let written: Vec<u8> = (0..96u32).flat_map(|i| (0x600d_0000u32 + i).to_le_bytes()).collect();
+        let written: Vec<u8> = (0..24u32).flat_map(|i| (0x600d_0000u32 + i).to_le_bytes()).collect();
         write_head(&seeded.buffer, &written);
         assert_eq!(
             head_of(&seeded.buffer, 96),
