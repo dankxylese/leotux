@@ -148,7 +148,7 @@ dropped answer and no mocked outcome.
 |---|---|---|
 | T1 | `a_clear_in_the_window_is_reported_as_a_premise_lapse_at_its_block` | run96 through the real method on the 1-block fixture: `!answer`, `EPOCH[2]/[4]/[6] +1`, `EPOCH[0]/[1]` unchanged, `first_write_after == None`, and the report saying `class=premise`, `block`, `unpublished=[block]`, `clear=By(Why::FaultOpen)` |
 | T2 | `a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block` | the real span shape: 64 blocks at a word boundary, all published, **no note** beyond the one that grew the summaries, clear at block 37 in the window. `unpublished == [first+37]` exactly, `block == Some(first+37)`, the captured `PUBLISHED` word has bit 37 clear, `beside` was never read (short-circuit). A report that checks the span's first word, its first block, or all-but-one without naming the block fails |
-| T3 | `a_landing_beside_in_the_window_is_reported_as_beside_and_not_as_an_unpublished_block` | the `BESIDE` variant: `unpublished == []`, `beside_blocks == [first+37]`, the captured `BESIDE` word carries bit 37, `clear=By(Why::Beside)`. Distinguished from T2 in every field — the dig's "same signature is the finding" is what must stop being true |
+| T3 | `a_landing_beside_in_the_window_is_reported_as_beside_and_not_as_an_unpublished_block` | the `BESIDE` leg: `unpublished == []`, `published == None`, `beside_blocks == [first+37]`, the captured `BESIDE` word carries bit 37, `block == Some(first+37)`. Distinguished from T2 by the leg, not by the signature — the dig's "the same signature is the finding" is what must stop being true |
 | T4 | `a_republish_before_the_report_does_not_falsify_the_words_the_walk_read` | the clear in the window, then `PUBLISHED.set` between the walk and the comparison, asserted to have taken (`published(span, span+64*BLOCK)` true before the report is read). The report still says `unpublished=[37]` and `block=37`: it reports the words its decision read, not a later instant's. A report built from a second read fails here and nowhere else |
 | T5 | `the_last_clear_marker_names_its_site_or_unknown_but_never_another_blocks` | table-driven over `Why::ALL`: `unpublish(block, why)` → `last_clear(block) == By(why)`, with the site names pairwise distinct; an unmarked block reads `None`; and two blocks that share a slot (`block`, `block + CLEARED_SLOTS`) with the second cleared over the first must read `Unknown` at the first, never the second's reason |
 | T6 | the two existing controls, **unchanged** | `a_span_whose_block_is_cleared_before_the_read_is_not_a_disagreement` (clear before the read: both reads agree, `EPOCH[4]/[6]` delta 0) and `a_whole_span_answer_is_shipped_when_both_opinions_agree` (no write in the window: shipped, `EPOCH[0]/[1]` move). They prove the new seam fires only when armed, and that the new reporting path does not turn an agreeing pair into a disagreement |
@@ -161,6 +161,17 @@ Rejected, deliberately: the one-block free-function fixture (it never calls
 `VirtualProtect`/`desynced` state on a shared fixture); any `Guards` shard or
 journal-*write* lock inside `epoch_compare`; `since = 0` (short-circuits before
 any comparison); and `unguard_blocks`'s refusal branch as a fixture.
+
+One correction the tests forced on the design, worth recording: an *ordinary*
+landing beside clears `PUBLISHED` as well as setting `BESIDE` (`put_beside`'s
+second loop), so it refuses on the `PUBLISHED` leg and is indistinguishable from
+any other clear by bits — only the marker separates it (T2's shape with
+`clear=beside`). The leg that reads the `BESIDE` word is reached only in the
+window between those two loops, or when `publish` sets the bit into a `BESIDE`
+that is already there. T3 arms exactly that transient state (bit set, `BESIDE`
+set) because it is the only one in which `published()`'s short-circuit gets to
+the `BESIDE` word; and its report's `clear` is deliberately not asserted, since
+a block whose bit is still set was not cleared by this event.
 
 ## 5. The commands, and what RED looks like
 

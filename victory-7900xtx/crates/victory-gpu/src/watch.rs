@@ -3213,17 +3213,21 @@ pub(crate) fn arm_window_clear(block: usize, why: Why) -> ArmedWindowClear {
     ArmedWindowClear(())
 }
 
-/// Test only: a landing beside the guard at `block` in the same window, once:
-/// [`put_beside`]'s order — [`BESIDE`] set, then the bit cleared through the
-/// same production helper.
+/// Test only: [`BESIDE`] set at `block` in the same window, once, and nothing
+/// else — the state [`put_beside`] passes through between setting the bit and
+/// clearing `PUBLISHED` for the views, and the one `publish` can be caught in
+/// (its comment: whoever clears does so after the bit is set). It is the only
+/// state in which `published()`'s short-circuit reaches the `BESIDE` word, so
+/// it is the only way a test can see that leg refuse; an ordinary landing
+/// clears `PUBLISHED` too and refuses on that leg, which T2 already covers.
 #[cfg(test)]
 pub(crate) fn arm_window_beside(block: usize) -> ArmedWindowClear {
     WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(Some((block, None))));
     ArmedWindowClear(())
 }
 
-/// Test only: the clear [`arm_window_clear`] or [`arm_window_beside`] armed,
-/// made now and disarmed. No production path makes a clear here.
+/// Test only: the clear [`arm_window_clear`] or the landing [`arm_window_beside`]
+/// armed, made now and disarmed. No production path makes either here.
 #[cfg(test)]
 pub(crate) fn window_clear_in_test() {
     let Some((block, why)) = WINDOW_CLEAR_IN_TEST.with(|arm| arm.take()) else {
@@ -3231,10 +3235,7 @@ pub(crate) fn window_clear_in_test() {
     };
     match why {
         Some(why) => unpublish(block, why),
-        None => {
-            BESIDE.set(block);
-            unpublish(block, Why::Beside);
-        }
+        None => BESIDE.set(block),
     }
 }
 
@@ -3335,13 +3336,20 @@ pub(crate) struct EpochReport {
     pub published: Option<Word>,
     /// The `BESIDE` word, when the decision reached it.
     pub beside: Option<Word>,
-    /// The span's blocks with no `PUBLISHED` bit at the walk.
+    /// The span's blocks with no `PUBLISHED` bit at the walk (empty where the
+    /// walk did not refuse on that word: there is no failing word to read them
+    /// from).
     pub unpublished: Vec<usize>,
-    /// The span's blocks with a `BESIDE` bit at the walk (empty if not read).
+    /// The span's blocks with a `BESIDE` bit at the walk (empty where the
+    /// decision's short-circuit never read that word).
     pub beside_blocks: Vec<usize>,
-    /// The one block to name, when exactly one of them failed.
+    /// The one block to name, when exactly one block of the span failed the
+    /// predicate — on either leg: `unpublished` and `beside_blocks` together.
     pub block: Option<usize>,
-    /// The last clear recorded at `block`, where one is named.
+    /// The last clear recorded at `block`, where one is named. It is the cause
+    /// only when the walk refused on `PUBLISHED`: a `BESIDE` leg refusal names
+    /// a block whose bit is still set, so its last clear is an older event and
+    /// the line says so by printing `beside_at_walk` beside it.
     pub clear: LastClear,
 }
 
@@ -14198,13 +14206,16 @@ mod whole_span_verifier_tests {
         assert_eq!(report.class, Class::Premise, "no note in the span");
         assert!(report.unpublished.is_empty(), "every block was still published: nothing of PUBLISHED moved");
         assert_eq!(report.beside_blocks, vec![target], "the landing beside the guard, at its block");
+        assert_eq!(
+            report.published, None,
+            "PUBLISHED held every block, so the walk refused on the BESIDE word and there is no failing PUBLISHED word to report"
+        );
         assert_eq!(report.beside.map(|word| word.bits & (1 << 37)), Some(1 << 37), "the BESIDE word the decision read");
         assert_eq!(report.block, Some(target), "the report names that block");
-        assert_eq!(
-            report.clear,
-            LastClear::By(Why::Beside),
-            "a landing beside is not a clear: the two reasons must not read the same in the report"
-        );
+        // (The marker at this block is not this refusal's cause — its bit is
+        // still set — so it is not asserted here: what separates this case from
+        // T2's is the leg the decision refused on, not the last clear of a block
+        // that did not clear.)
     }
 
     /// T039 (T4): the report must carry the words its decision read, not a read
