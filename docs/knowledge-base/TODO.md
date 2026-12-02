@@ -12,6 +12,7 @@ still-relevant ticket; its former position carries no priority.
 
 Open tickets currently selected for implementation, one ID per entry:
 
+- T034
 - T017
 - T007
 - T010
@@ -35,40 +36,41 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 88 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 96 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 105 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 114 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 124 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 135 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 145 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 166 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 175 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 186 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 195 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 204 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 213 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 222 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 231 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 240 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 249 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 258 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 286 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 302 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 314 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 326 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 337 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 351 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 370 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 380 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 391 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 401 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 411 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 422 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 433 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 443 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 453 |
-| T032 | Implement DSP convolution | 6 | 5 | 464 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 90 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 98 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 107 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 116 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 126 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 137 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 147 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 168 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 177 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 188 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 197 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 206 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 215 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 224 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 233 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 242 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 251 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 260 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 288 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 317 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 333 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 345 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 357 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 368 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 382 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 401 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 411 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 422 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 432 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 442 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 453 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 464 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 474 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 484 |
+| T032 | Implement DSP convolution | 6 | 5 | 495 |
 
 ## Ticket rules
 
@@ -283,11 +285,40 @@ both safe-copy modes; all three raw-store RED cases were measured separately.
 Two independent verification passes. T017 carries the tracked half-open runtime
 evidence requirement: zero unhandled faults and descriptor `watch::lost` count.
 
+## [ ] T034 — Close title descriptor-store all-view guard refusal
+
+Blocks: T017.
+
+Session outcome: reproduce run91's title-side descriptor store fault at the
+real watch handler, identify the exact refused view/region and its guard
+provenance, then repair that state without weakening title-owned read-only
+negative controls or resuming a half-open physical page.
+
+Evidence: run91 (candidate c5694f53) reached 12 world samples with zero
+verifier disagreements and zero descriptor `watch::lost` warnings, then exited
+5 at title image `+0x4d9f059` (`vmovups %ymm0,(%rcx,%rsi)`) writing
+`0x893ffe20`. First chance was read-only and the unhandled report read-write.
+The destination allocation begins with `vVIE`; off-lock protections were active.
+Run76/run83 hit the sibling descriptor store `+0x4e9b4e2`; run83's protected-
+alias fix and run84's clean run do not cover this remaining all-view/desync path.
+
+First control, with a fresh green light: the same binary and rate-1 verification,
+but `VICTORY_PROTECT_OFFLOCK=0`. A clean run alone does not prove the mechanism;
+a recurring crash acquits that switch of being sufficient. If the fault recurs,
+capture the refused view/region before changing production behavior.
+
+Done when: a deterministic RED drives the real handler; the fix preserves all-
+view coherence and foreign/title-owned protections; the full serial gate and
+two memory-model reviews pass; and a world-scene run has zero unhandled faults,
+zero verifier disagreements and zero descriptor record losses. No generic title
+store skip. Do not broaden into T033 or the generation collector unless evidence
+convicts a specific interaction.
+
 ## [ ] T017 — A/B the first structural CPU candidate
 
-Depends on: T004 or T006 and T033 (descriptor records safe on guarded heaps),
-plus the user's runtime green light. Not queued before a reviewed candidate
-exists.
+Depends on: T004 or T006, T033 and T034 (descriptor stores and title guard
+recovery sound), plus the user's runtime green light. Not queued before a
+reviewed candidate exists.
 
 Session outcome: run matched control/candidate conditions with upcheck and
 preserve full logs, workload controls, median/p90, and mechanism counters.
