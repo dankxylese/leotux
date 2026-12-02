@@ -27,12 +27,18 @@ are read directly; there is no need to re-save them as UTF-8.
 | Translator contract | the contract table in [design.md](design.md#translator-status-and-runtime-contract), each row classified by how it says it was confirmed | contract row |
 | Runtime imports | the measured tables in [runtime_imports.md](runtime_imports.md) | import |
 | Shader corpus | `--work <work>`: counts per stage from `<work>/shaders/dxbc/index.json` and `<work>/shaders/spirv/index.json` | shaders, aggregated per stage |
-| Pull requests into main | `--github`: every pull request into `main` of the main repository (`--repo`, default `ItsNotRexed/Leonida`), grouped by the item ID its title names (`D3D-86: …`, `… (SHADER-339)`) | pull request |
-| D3D12 layer | `--github`: the `D3D-` table of [#313](https://github.com/ItsNotRexed/Leonida/issues/313), read through `gh` and checked against the merged and open pull requests | item |
-| CI on main | `--github`: the latest completed run of each workflow on `main` | workflow |
+| Pull requests into master | `--github`: every pull request into the repository's default branch (the pull-request panel names the base it used), grouped by the item ID its title names (`D3D-86: …`, `… (SHADER-339)`) | pull request |
+| D3D12 layer | `--github`: the open issue whose body holds the current `D3D-` coordination table, found by title (there is no fixed issue number); when there is none the panel stays empty and Sources says so | item |
+| CI on master | `--github`: the latest completed run of each workflow on the default branch | workflow |
 
-Every run with `--github` reads the pull requests again, so a merge into `main` shows up on the next run as
-IMPLEMENTED, even before a tracking table (such as #313's PR column) is edited. A pull request closed without merging is
+One branch policy covers every GitHub query and every label the page shows. The base branch is the repository's own
+default branch, read from this checkout's `origin/HEAD` (when `--repo` is the repository this checkout belongs to) or
+from `gh repo view --json defaultBranchRef`; only when neither can name it does the tool fall back to `master`
+(`DEFAULT_BRANCH`), and then it says so in Sources. An empty answer — no pull request, no run — is never counted as
+"the repository has none": the source is reported missing, with the base that was asked about.
+
+Every run with `--github` reads the pull requests again, so a merge into the default branch shows up on the next run as
+IMPLEMENTED, even before a coordination table's PR column is edited. A pull request closed without merging is
 left out. The page also lists the 30 latest merges, and the trend chart follows the share of pull requests merged and
 of item IDs with a merged pull request. `gh pr list` reads at most 5000 per state; the Sources table says when that
 limit is reached.
@@ -45,7 +51,7 @@ it continues) and its pull requests. Nothing is posted: every `gh` call is a rea
 | Status | Unit tests and CTest | Contract row | Import | Pull request | D3D- item |
 |---|---|---|---|---|---|
 | VERIFIED | passed, and nothing it depends on changed since | names a GPU check and leaves nothing open | image with 0 unimplemented imports | — | — |
-| IMPLEMENTED | — | confirmed by an LLVM/Mesa reference, a corpus count or a CPU test, not a GPU | bound to a shim, the host or a module | merged into `main` | a PR merged into `main` and none open |
+| IMPLEMENTED | — | confirmed by an LLVM/Mesa reference, a corpus count or a CPU test, not a GPU | bound to a shim, the host or a module | merged into the default branch | a PR merged into the default branch and none open |
 | PARTIAL | passed before a change to the test, `make_game.py`, or a Python file under `tools/`, `scripts/` or `runtime/test/shaders/` (CTest: before the last commit touching `runtime/`) | waits for a GPU measurement, or names a GPU check with an item still open | — | open | pull request open |
 | FAILED | failed on its last run | — | — | — | — |
 | MISSING | — | — | unimplemented | — | unclaimed |

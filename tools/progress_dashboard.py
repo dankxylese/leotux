@@ -17,9 +17,15 @@ Sources, each optional and reported as missing rather than counted as zero when 
     contract        the translator contract table in docs/design.md, by how each row says it was confirmed
     imports         the measured import tables in docs/runtime_imports.md
     corpus          --work: counts per stage from <work>/shaders/dxbc/index.json and <work>/shaders/spirv/index.json
-    github          --github, read-only through `gh`: every pull request into main (merged = implemented, open =
-                    partial), latest CI runs on main, the D3D- table of #313 checked against those merges, the
-                    coordination issue's section sizes and, with --login, that account's claims and pull requests
+    github          --github, read-only through `gh`: every pull request into the repository's default branch
+                    (merged = implemented, open = partial), the latest CI runs on that branch, the open issue whose
+                    body holds the current D3D- coordination table when one exists, the coordination issue's section
+                    sizes and, with --login, that account's claims and pull requests
+
+One branch policy for every GitHub query and its labels: the base is the repository's own default branch, read from
+this checkout's origin/HEAD or from `gh repo view --json defaultBranchRef`, and DEFAULT_BRANCH only when neither can
+name it. An empty answer is never read as evidence that the branch has no pull requests or runs: a missing source is
+reported as missing, with the base that was asked about.
 
 No game data leaves the inputs: the page and the JSON carry counts, pass/fail, error classes and the project's
 own document text; never a shader name, a carved file name or a path into the game copy.
@@ -49,7 +55,8 @@ LOGO = os.path.join(ROOT, "assets", "logo.png")
 SCHEMA = "leonida.progress/1"
 STATUSES = ("verified", "implemented", "partial", "failed", "missing", "blocked", "unknown")
 PYTEST_MARKERS = re.compile(r"^import pytest|^ *HAVE_NUMPY =", re.M)   # the CI selection rule (ci.yml)
-DEFAULT_REPO = "ItsNotRexed/Leonida"
+DEFAULT_REPO = "dankxylese/leotux"
+DEFAULT_BRANCH = "master"        # only when git and gh cannot name the repository's own default branch; never assumed
 
 
 # ----------------------------------------------------------------------------------------------- helpers
@@ -206,6 +213,19 @@ class Collector:
 
 
 # ----------------------------------------------------------------------------------------------- git
+def repo_slug(url):
+    """owner/repo from a git remote URL (https, ssh or scp form), lower-cased, or None."""
+    m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", (url or "").strip())
+    return f"{m.group(1)}/{m.group(2)}".lower() if m else None
+
+
+def local_default_branch():
+    """This checkout's origin/HEAD branch ("master"), or None when git cannot name it (no origin, no remote HEAD)."""
+    out = run(["git", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], cwd=ROOT)
+    name = (out or "").strip()
+    return name.split("/", 1)[1] if name.startswith("origin/") and len(name) > len("origin/") else None
+
+
 def git_info():
     head = run(["git", "rev-parse", "HEAD"], cwd=ROOT)
     if head is None:
@@ -215,10 +235,14 @@ def git_info():
     info["branch"] = (run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=ROOT) or "").strip()
     status = run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT) or ""
     info["modified_files"] = len([l for l in status.splitlines() if l.strip()])
-    up = run(["git", "rev-parse", "--verify", "--quiet", "origin/main"], cwd=ROOT)
+    # the same branch policy the GitHub queries use, so the ahead/behind pair is never taken against a branch that
+    # does not exist in this repository
+    up_branch = local_default_branch() or DEFAULT_BRANCH
+    info["upstream"] = "origin/" + up_branch
+    up = run(["git", "rev-parse", "--verify", "--quiet", "origin/" + up_branch], cwd=ROOT)
     if up:
-        info["origin_main"] = up.strip()
-        counts = run(["git", "rev-list", "--left-right", "--count", "HEAD...origin/main"], cwd=ROOT)
+        info["origin_default"] = up.strip()
+        counts = run(["git", "rev-list", "--left-right", "--count", f"HEAD...origin/{up_branch}"], cwd=ROOT)
         if counts:
             ahead, behind = counts.split()
             info["ahead"], info["behind"] = int(ahead), int(behind)
@@ -741,12 +765,34 @@ def gh_json(args, timeout=60):
         return None
 
 
-def d3d_state(owner, pr, status_text, merged_prs=None, open_prs=None):
+def gh_default_branch(repo):
+    """The default branch `gh` reports for `repo`, or None when gh cannot say."""
+    data = gh_json(["repo", "view", "-R", repo, "--json", "defaultBranchRef"])
+    ref = data.get("defaultBranchRef") if isinstance(data, dict) else None
+    name = ref.get("name") if isinstance(ref, dict) else None
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+def default_branch(repo):
+    """(base branch, how it was named) for `repo`: "git" when this checkout's origin is that repository and its
+    origin/HEAD names the branch, "gh" when the API names it, "fallback" when neither could and DEFAULT_BRANCH is used
+    without evidence. Callers report a fallback rather than presenting its answers as the repository's own."""
+    if repo_slug(run(["git", "remote", "get-url", "origin"], cwd=ROOT)) == (repo or "").lower():
+        name = local_default_branch()
+        if name:
+            return name, "git"
+    name = gh_default_branch(repo)
+    if name:
+        return name, "gh"
+    return DEFAULT_BRANCH, "fallback"
+
+
+def d3d_state(owner, pr, status_text, merged_prs=None, open_prs=None, branch=None):
     """State of one D3D- row. With the repository's merged and open pull-request numbers, a PR the table still shows
     as open but already merged counts as merged, and one closed without merging is dropped; without them the
     table's own words decide."""
-    refs = re.findall(r"#(\d+)((?:\s+(?:merged|closed|on main))?)", pr)
-    said_merged = {int(r) for r, suffix in refs if "merged" in suffix or "on main" in suffix}
+    refs = re.findall(r"#(\d+)((?:\s+(?:merged|closed|on main|on master))?)", pr)
+    said_merged = {int(r) for r, suffix in refs if "merged" in suffix or "on main" in suffix or "on master" in suffix}
     bare = [int(r) for r, suffix in refs if not suffix.strip()]
     text_open = "PR open" in status_text or "draft" in status_text.lower()
     if merged_prs is not None and open_prs is not None:
@@ -758,7 +804,7 @@ def d3d_state(owner, pr, status_text, merged_prs=None, open_prs=None):
     if still_open or text_open:
         return "partial", "pull request open"
     if merged:
-        return "implemented", "merged on main"
+        return "implemented", f"merged into {branch}" if branch else "merged"
     if owner and owner not in ("—", "-", ""):
         return "unknown", "claimed, no code yet"
     return "missing", "unclaimed"
@@ -786,14 +832,53 @@ def d3d_item_ids(pulls):
     return {i for p in pulls for i in item_ids(p.get("title")) if i.startswith("D3D-")}
 
 
-def collect_pulls(col, repo, merged, open_prs, limit=PR_LIMIT):
-    """Every pull request into main: merged is IMPLEMENTED, open is PARTIAL; closed without merging is left out.
-    Grouped by the item family its title names (D3D, SHADER, BUILD, ...)."""
-    col.panel("merged", f"Pull requests into main ({repo}): merged = implemented", "pull requests")
-    note = f"{len(merged)} merged, {len(open_prs)} open"
+def d3d_table(body):
+    """{item id: (title, owner, pr, status)} from every D3D- coordination table in an issue body (each a pipe table
+    with an ID column and a PR column), or None when the body holds no such table. The table's own words are kept:
+    d3d_state decides what they mean."""
+    found = {}
+    for heading, header, rows, _ in md_tables(body or ""):
+        h = [plain(x).lower() for x in header]
+        if h[:1] != ["id"] or "pr" not in h:
+            continue
+        for row in rows:
+            if not plain(row[0]).startswith("D3D-") or len(row) < len(h):
+                continue
+            found[plain(row[0])] = (plain(row[1]),
+                                    plain(row[h.index("owner")]) if "owner" in h else "",
+                                    plain(row[h.index("pr")]),
+                                    plain(row[h.index("status")]) if "status" in h else "")
+    return found or None
+
+
+def find_d3d_table(repo):
+    """(issue number, issue) of the open issue that carries the current D3D- coordination table, or None. The table is
+    found by title and then its body is read, so an issue that only mentions the layer is not taken for the table."""
+    candidates = gh_json(["issue", "list", "-R", repo, "--state", "open", "--search", "D3D in:title", "--limit", "20",
+                          "--json", "number,title,updatedAt"])
+    for c in sorted(candidates if isinstance(candidates, list) else [], key=lambda c: c.get("updatedAt") or "",
+                    reverse=True)[:10]:
+        issue = gh_json(["issue", "view", str(c.get("number")), "-R", repo, "--json", "body,updatedAt"])
+        if isinstance(issue, dict) and d3d_table(issue.get("body")):
+            return c.get("number"), issue
+    return None
+
+
+def collect_pulls(col, repo, merged, open_prs, limit=PR_LIMIT, branch=DEFAULT_BRANCH, resolved=True):
+    """Every pull request into `branch`: merged is IMPLEMENTED, open is PARTIAL; closed without merging is left out.
+    Grouped by the item family its title names (D3D, SHADER, BUILD, ...). Empty lists are only a fact about the
+    repository when the base branch was named by git or gh; otherwise the source is reported missing, not "ok, 0"."""
+    col.panel("merged", f"Pull requests into {branch} ({repo}): merged = implemented", "pull requests")
+    note = f"{len(merged)} merged, {len(open_prs)} open on '{branch}'"
     if len(merged) >= limit or len(open_prs) >= limit:
         note += f"; the {limit}-PR limit was reached, older pull requests are not counted"
-    col.source("github_prs", None, "ok", len(merged) + len(open_prs), note=note)
+    if merged or open_prs:
+        col.source("github_prs", None, "ok", len(merged) + len(open_prs), note=note)
+    else:
+        # an empty answer is not evidence: say which base produced it and whether anything names that base
+        col.source("github_prs", None, "missing", 0, note=note + (
+            "; the default branch was resolved, so the panel has no pull requests to report" if resolved else
+            "; the default branch could not be resolved, so this reads nothing and proves nothing"))
     items_merged, items_any = set(), set()
     for p, status in [(p, "implemented") for p in merged] + [(p, "partial") for p in open_prs]:
         ids = item_ids(p.get("title"))
@@ -802,14 +887,14 @@ def collect_pulls(col, repo, merged, open_prs, limit=PR_LIMIT):
             items_merged.update(ids)
         group = (ids[0].split("-")[0] + " items") if ids else "no item ID"
         if status == "implemented":
-            detail = f"merged on main {p.get('mergedAt') or ''}".strip()
+            detail = f"merged into {branch} {p.get('mergedAt') or ''}".strip()
         else:
             detail = "pull request open" + (" (draft)" if p.get("isDraft") else "")
         col.add(f"pr.{p['number']}", "merged", group, f"#{p['number']} {p.get('title') or ''}"[:120], status, detail=detail,
                 number=p["number"], items=ids, merged_at=p.get("mergedAt") if status == "implemented" else None,
                 author=(p.get("author") or {}).get("login"))
-    col.metric("merged.prs", "merged", "Pull requests into main that are merged", len(merged), len(merged) + len(open_prs),
-               "pull requests merged into main / merged + open (closed without merging are left out)")
+    col.metric("merged.prs", "merged", f"Pull requests into {branch} that are merged", len(merged), len(merged) + len(open_prs),
+               f"pull requests merged into {branch} / merged + open (closed without merging are left out)")
     if items_any:
         col.metric("merged.items", "merged", "Coordination items with a merged pull request", len(items_merged), len(items_any),
                    "item IDs (D3D-, SHADER-, BUILD-, ...) named by a merged PR title / item IDs named by a merged or open PR title")
@@ -819,28 +904,35 @@ def collect_pulls(col, repo, merged, open_prs, limit=PR_LIMIT):
 
 
 def collect_github(col, repo, login):
-    col.panel("d3d12", "D3D12 → Vulkan layer items (#313)", "D3D- items")
-    col.panel("ci", "CI on main", "workflows")
+    # one branch policy for every query below and for every label the page shows
+    branch, how = default_branch(repo)
+    resolved = how != "fallback"
+    col.panel("d3d12", "D3D12 → Vulkan layer items (D3D- coordination table)", "D3D- items")
+    col.panel("ci", f"CI on {branch}", "workflows")
     if not shutil.which("gh"):
         col.source("github", None, "missing", note="gh is not installed")
         return {}
-    summary = {"repo": repo}
-    # every pull request into main, so a merge shows up on the next run even before a tracking table is edited
-    merged = gh_json(["pr", "list", "-R", repo, "--state", "merged", "--base", "main", "--limit", str(PR_LIMIT),
+    summary = {"repo": repo, "branch": branch}
+    # every pull request into the default branch, so a merge shows up on the next run even before a table is edited
+    merged = gh_json(["pr", "list", "-R", repo, "--state", "merged", "--base", branch, "--limit", str(PR_LIMIT),
                       "--json", "number,title,mergedAt,author"], timeout=300)
-    open_prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--base", "main", "--limit", str(PR_LIMIT),
+    open_prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--base", branch, "--limit", str(PR_LIMIT),
                         "--json", "number,title,isDraft,author"], timeout=300)
     merged_set = open_set = None
     if merged is None or open_prs is None:
-        col.panel("merged", f"Pull requests into main ({repo}): merged = implemented", "pull requests")
-        col.source("github_prs", None, "invalid", note="gh pr list failed (not logged in?)")
+        col.panel("merged", f"Pull requests into {branch} ({repo}): merged = implemented", "pull requests")
+        col.source("github_prs", None, "invalid", note=f"gh pr list failed on '{branch}' (not logged in?)")
     else:
-        summary["merged_latest"] = collect_pulls(col, repo, merged, open_prs)
+        summary["merged_latest"] = collect_pulls(col, repo, merged, open_prs, branch=branch, resolved=resolved)
         merged_set, open_set = {p["number"] for p in merged}, {p["number"] for p in open_prs}
-    runs = gh_json(["run", "list", "-R", repo, "--branch", "main", "--limit", "40",
+    runs = gh_json(["run", "list", "-R", repo, "--branch", branch, "--limit", "40",
                     "--json", "workflowName,conclusion,status,headSha,createdAt,url"])
     if runs is None:
-        col.source("github_ci", None, "invalid", note="gh run list failed (not logged in?)")
+        col.source("github_ci", None, "invalid", note=f"gh run list failed on '{branch}' (not logged in?)")
+    elif not runs:
+        # zero runs is not "CI is fine": the panel would render blank with nothing in Sources to explain it
+        col.source("github_ci", None, "missing", note=f"no workflow run on '{branch}'" + (
+            "" if resolved else "; the default branch could not be resolved, so this reads nothing and proves nothing"))
     else:
         latest, pending = {}, {}
         for r in runs:      # newest first: the first completed run per workflow decides; a newer one still running is noted
@@ -857,39 +949,36 @@ def collect_github(col, repo, login):
             col.add(f"ci.{name}", "ci", "latest completed run per workflow", name, status,
                     detail=f"{what} on {r['headSha'][:10]}" + (f"; a newer run is {newer['status']}" if newer and newer is not r else ""),
                     at=r["createdAt"], url=r.get("url"))
-        col.source("github_ci", None, "ok", len(latest))
-    issue = gh_json(["issue", "view", "313", "-R", repo, "--json", "body,updatedAt"])
-    if issue:
-        n = 0
+        col.source("github_ci", None, "ok", len(latest), note=f"latest runs on '{branch}'")
+    found = find_d3d_table(repo)
+    if found:
+        num, issue = found
+        table = d3d_table(issue.get("body")) or {}
         table_ids, table_done = set(), set()
-        for heading, header, rows, _ in md_tables(issue["body"]):
-            h = [plain(x).lower() for x in header]
-            if h[:1] != ["id"] or "pr" not in h:
-                continue
-            for row in rows:
-                if not plain(row[0]).startswith("D3D-") or len(row) < len(h):
-                    continue
-                owner, pr, st = plain(row[h.index("owner")]), plain(row[h.index("pr")]), plain(row[h.index("status")]) if "status" in h else ""
-                status, why = d3d_state(owner, pr, st, merged_set, open_set)
-                table_ids.add(plain(row[0]))
-                if status == "implemented":
-                    table_done.add(plain(row[0]))
-                n += 1
-                col.add(f"d3d.{plain(row[0])}", "d3d12", why, f"{plain(row[0])} {plain(row[1])}"[:120], status,
-                        detail=(st or why)[:200], owner=owner, prs=pr[:120])
-        col.source("github_313", None, "ok", n, note=f"issue updated {issue.get('updatedAt')}")
-        if n:
+        for item, (title, owner, pr, st) in table.items():
+            status, why = d3d_state(owner, pr, st, merged_set, open_set, branch=branch)
+            table_ids.add(item)
+            if status == "implemented":
+                table_done.add(item)
+            col.add(f"d3d.{item}", "d3d12", why, f"{item} {title}"[:120], status,
+                    detail=(st or why)[:200], owner=owner, prs=pr[:120])
+        col.source("github_d3d", None, "ok", len(table), note=f"issue #{num} updated {issue.get('updatedAt')}")
+        if table:
             # the table lists only items still in progress; a merged item leaves it, so the merges are counted where they are recorded
             lists_read = merged_set is not None
             merged_ids = d3d_item_ids(merged) if lists_read else set()
             open_ids = d3d_item_ids(open_prs) if lists_read else set()
-            pr_done = (merged_ids - table_ids) - open_ids    # rows in #313 keep the table's state; the rest need a merged PR and no open one
-            col.metric("d3d12.merged", "d3d12", "D3D- items merged on main" + ("" if lists_read else " (partial)"),
+            pr_done = (merged_ids - table_ids) - open_ids    # table rows keep the table's state; the rest need a merged PR and no open one
+            col.metric("d3d12.merged", "d3d12", f"D3D- items merged into {branch}" + ("" if lists_read else " (partial)"),
                        len(table_done | pr_done), len(table_ids | merged_ids | open_ids),
-                       "#313 rows whose state is implemented (d3d_state), plus D3D- IDs not in #313 that a merged PR title names "
-                       "and no open PR title names / all known D3D- IDs (#313 rows plus IDs named by any merged or open PR title)",
+                       "coordination-table rows whose state is implemented (d3d_state), plus D3D- IDs not in the table "
+                       "that a merged PR title names and no open PR title names / all known D3D- IDs (table rows plus IDs "
+                       "named by any merged or open PR title)",
                        note=None if lists_read else "partial: the merged or open PR list could not be read, "
-                                                     "so only the #313 rows are counted")
+                                                     "so only the coordination-table rows are counted")
+    else:
+        col.source("github_d3d", None, "missing",
+                   note="no open issue whose title names the D3D- layer carries a D3D- coordination table")
     coord = gh_json(["issue", "list", "-R", repo, "--state", "open", "--search", "Coordinating who works on what in:title",
                      "--json", "number,title,updatedAt"])
     if coord:
@@ -897,10 +986,11 @@ def collect_github(col, repo, login):
         body = gh_json(["issue", "view", str(num), "-R", repo, "--json", "body"]) or {}
         text = body.get("body", "")
         sizes = {}
-        for sec in ("Up for grabs", "Ready for review or a GPU test", "Needs a rebase on `main`"):
-            m = re.search(r"### " + re.escape(sec) + r"(.*?)(?=\n### |\Z)", text, re.S)
+        # the third heading names the branch it rebases onto ("Needs a rebase on `main`" upstream): match the prefix
+        for sec in ("Up for grabs", "Ready for review or a GPU test", "Needs a rebase on"):
+            m = re.search(r"### " + re.escape(sec) + r".*?(?=\n### |\Z)", text, re.S)
             if m:
-                part = m.group(1)
+                part = m.group(0)
                 sizes[plain(sec)] = (len(re.findall(r"^\|\s*(?:⭐\s*)?[A-Z]+-\d+", part, re.M)) if sec == "Up for grabs"
                                      else len(set(re.findall(r"#(\d+)", part))))
         summary["coordination"] = {"issue": num, "updated": coord[0]["updatedAt"], "sizes": sizes}
@@ -919,6 +1009,9 @@ def collect_github(col, repo, login):
             summary["mine"] = {"login": login, "claims": claims,
                                "pull_requests": [{"number": p["number"], "title": p["title"][:120], "state": p["state"],
                                                   "draft": p.get("isDraft"), "updated": p.get("updatedAt")} for p in prs]}
+    else:
+        col.source("github_coordination", None, "missing",
+                   note="no open issue titled 'Coordinating who works on what' in this repository")
     return summary
 
 
@@ -942,7 +1035,8 @@ def build(args, out_dir):
     collect_corpus(col, args.work)
     gh = collect_github(col, args.repo, args.login) if args.github else {}
     if not args.github:
-        col.source("github", None, "skipped", note="pass --github to read pull requests into main, CI, #313 and the coordination issue")
+        col.source("github", None, "skipped", note="pass --github to read the default branch's pull requests and CI runs, "
+                                                   "the D3D- coordination table and the coordination issue")
     snap = {
         "schema": SCHEMA, "generated_at": iso(now_utc()), "git": g,
         "panels": [col.panels[k] for k in ("tests", "runtime", "gpu", "contract", "imports", "corpus", "merged", "d3d12", "ci") if k in col.panels],
@@ -1002,7 +1096,8 @@ def main(argv=None):
     ap.add_argument("--junit", nargs="*", metavar="FILE", help="CTest --output-junit or pytest --junitxml files")
     ap.add_argument("--gpu-log", nargs="*", metavar="FILE[=LABEL]",
                     help="saved output of runtime/test/shaders/check.py; LABEL names the GPU, driver and OS")
-    ap.add_argument("--github", action="store_true", help="read pull requests into main, CI runs, #313 and the coordination issue through gh")
+    ap.add_argument("--github", action="store_true", help="read the default branch's pull requests and CI runs, the D3D- "
+                                                         "coordination table and the coordination issue through gh")
     ap.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub repository (default {DEFAULT_REPO})")
     ap.add_argument("--login", help="with --github, show this account's claims and pull requests")
     args = ap.parse_args(argv)
