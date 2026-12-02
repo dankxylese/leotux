@@ -59,12 +59,13 @@ Scopes (exact names):
   card.pieces_compared[per_frame.last30]   the every-tick CARD_STATS drain, per frame
 
 Cadence (T036, pinned): the host drains CARD_KINDS ("card compare by
-declaration") only on its five-second line, and divides that five-second total
-by the frames of the last ~1 s meter line. The four numbers on that line are
-therefore totals over a drain of as few as 3 and as many as 7 meter lines
-(3-5 in run91/run92), divided by one line's frame count (one line may be a
-3-frame stall), so they are not rates and no fixed divisor -- 5, or 5 s / 1 s,
-or the run's mean fps -- recovers the per-frame value.
+declaration") only on its five-second line, and divides that total by the
+frames of the last ~1 s meter line. The four numbers on that line are therefore
+totals over a measured, variable number of meter lines, divided by one line's
+frame count (one line may be a 3-frame stall), so they are not rates and no
+fixed divisor -- 5, or 5 s / 1 s, or the run's mean fps -- recovers the
+per-frame value. The committed traces show 3-5 lines per completed drain;
+adjacent drains measure 0, and neither observation is a hard upper bound.
   compare.<term>[drained.last30]
       The printed totals verbatim, in file order: never rescaled. The record
       carries "per_frame": false and "drain_frame_samples": [K, ...], the
@@ -78,7 +79,9 @@ or the run's mean fps -- recovers the per-frame value.
       From the "host copies in the card's memory: ... per frame:
       ... pieces compared on the card, ..." line (CARD_STATS), which the host
       drains on every meter tick but prints only on the five-second line:
-      the only per-frame compare basis in the report. "per_frame": true.
+      the only per-frame compare basis in the report. "per_frame": true. The
+      printed sample is real, but a stall in one of the other four seconds is
+      invisible in this series; clock_samples records the full tick coverage.
 
 Statistics (pinned): median = statistics.median; p90 = sorted[int(0.9*(n-1))].
 
@@ -188,6 +191,7 @@ REQUIRED_TEXT = [
     "p90 = sorted[int(0.9*(n-1))]",
     "busy_ms = frame_ms*busy_pct/100",
     "pair = latest preceding FPS",
+    "drained = per_frame false: totals over meter lines, never a rate",
 ]
 
 
@@ -336,30 +340,31 @@ DECOYS = [
 # ------------------------------------------------- T036 cadence fixture (rates)
 #
 # One meter line per ~1 s, and the host's five-second line lands after a
-# variable number of them: the 5 s check is on its own clock (>= 1 s per line,
-# >= 5 s per block), so a block covers 3..7 lines, and one of those seconds can
-# be a stall. Each line compares CARD_WHOLE_PER_FRAME pieces under whole-buffer
-# declarations and CARD_PRECISE_PER_FRAME under precise spans -- a rate that
-# does not change between the two traces.
+# variable number of them. These synthetic windows stay inside the 3-5 range
+# measured in the committed traces; that range is evidence, not a host limit.
+# Each line compares CARD_WHOLE_PER_FRAME pieces under whole-buffer declarations
+# and CARD_PRECISE_PER_FRAME under precise spans -- a rate that does not change
+# between the two traces.
 CARD_WHOLE_PER_FRAME = 700
 CARD_PRECISE_PER_FRAME = 30
 # What the every-tick CARD_STATS drain says: both kinds together, per frame.
 CARD_STATS_PER_FRAME = CARD_WHOLE_PER_FRAME + CARD_PRECISE_PER_FRAME
 
 # (frames reported by each ~1 s line, 0-based indices of the five-second lines)
-# The old trace's third drain lands on a 3-frame stall, so its five-second total
-# is divided by 3 frames: 14233 pieces "per frame" against a 700-piece rate.
+# The old trace has a mid-run three-line drain and a four-line drain ending on
+# a 3-frame stall: that drain's total is divided by 3 frames against a
+# 700-piece rate. Its five windows are [5, 3, 5, 4, 5].
 OLD_CADENCE = (
-    [14, 14, 15, 13, 14, 15, 14, 14, 14, 16, 15, 13, 14, 15, 14, 15, 3, 14,
+    [14, 14, 15, 13, 10, 15, 14, 5, 14, 16, 15, 13, 14, 15, 14, 15, 3, 14,
      13, 14, 15, 14],
-    [6, 11, 16, 21],
+    [4, 7, 12, 16, 21],
 )
-# No stall: same 700-piece rate, a different drain cadence, so the drained
-# medians of the two traces differ by 15% while the rate is identical.
+# Same 700-piece rate, a different measured cadence ([4, 4, 5, 5, 4]), so the
+# drained medians differ while the per-frame CARD_STATS rate is identical.
 NEW_CADENCE = (
     [15, 14, 14, 15, 13, 14, 15, 14, 14, 15, 16, 14, 14, 15, 15, 14, 14, 15,
      14, 14, 15, 13],
-    [4, 9, 16, 21],
+    [3, 7, 12, 17, 21],
 )
 
 
@@ -924,8 +929,8 @@ class FrameBudgetTests(unittest.TestCase):
 
     def test_11_real_meter_layout_counts_clock_ticks_not_fps_text(self):
         """FPS text is printed only at drains; card clock marks every tick."""
-        meter_frames = [10] * 7 + [20] * 5 + [5] * 5
-        drains = {6, 11, 16}
+        meter_frames = [10] * 5 + [20] * 3 + [5] * 5
+        drains = {4, 7, 12}
         lines = []
         for i, frames in enumerate(meter_frames):
             # This line precedes the declaration and FPS text in a real trace.
@@ -942,7 +947,7 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertEqual(report["trace"]["clock_samples"], len(meter_frames))
         self.assertEqual(report["trace"]["fps_samples"], len(drains))
         drained = metric(report, "compare.whole_pieces", DRAINED_SCOPE)
-        self.assertEqual(drained["drain_frame_samples"], [7, 5, 5],
+        self.assertEqual(drained["drain_frame_samples"], [5, 3, 5],
                          "FPS text is not the every-second meter tick")
         every = metric(report, "card.pieces_compared", PER_FRAME_SCOPE)
         self.assertIs(every.get("per_frame"), True)

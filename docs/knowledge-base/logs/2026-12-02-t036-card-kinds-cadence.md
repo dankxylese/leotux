@@ -8,10 +8,12 @@ same line. `CARD_KINDS` is not one of them: `card_kinds()` (`shadow.rs:570`)
 swaps all six counters to zero at `host.rs:11091`, inside the `five` block, and
 `per_kind(i) = kinds[i] / frames` (`host.rs:11094`) divides a five-second
 accumulation by one second's frames. So "card compare by declaration: per frame
-129,052 pieces (8,457.6 MB)" is a total over four to seven meter lines divided
-by the frames of the last of them. It is not a rate and no divisor recovers one:
-the drain covers a variable number of lines (a 5 s check on its own clock), and
-the denominator is one line, which can be a stalled second.
+129,052 pieces (8,457.6 MB)" is a total over a measured, variable number of
+meter lines divided by the frames of the last of them. It is not a rate and no
+divisor recovers one: the drain covers a variable number of lines (a 5 s check
+on its own clock), and the denominator is one line, which can be a stalled
+second. Completed drains in the committed traces cover 3–5 lines; adjacent
+drains cover 0, and neither observation is a hard upper bound.
 
 Two neighbouring card counters are sound and stay: `card_stats()`
 (`shadow.rs:584`) is called at `host.rs:10984`, before the `if !five` gate, so
@@ -32,17 +34,19 @@ Nothing in the output said the four numbers had a different basis.
 
 - `test_09_declaration_compare_drains_are_not_per_frame` builds one meter line
   per ~1 s and puts the declaration and `CARD_STATS` lines on a measured drain
-  cadence, windows `[7, 5, 5, 5]`, with the third drain landing on a 3-frame
-  stall. The every-line rate is 700 whole + 30 precise pieces a frame (`730` on
-  the `CARD_STATS` line); the drain prints `[4950, 3877, 14233, 3500]`, median
-  `4413.5`. Dividing that by five gives `882.7`, 21% off the true rate, so the
-  test both requires the raw totals to survive verbatim and rejects any fixed
-  5/1 (or 5 s / 1 s) quotient on a `compare.`/`card.` series.
+  cadence, windows `[5, 3, 5, 4, 5]`, with a mid-run three-line drain and a
+  four-line drain landing on a 3-frame stall. The every-line rate is 700 whole
+  + 30 precise pieces a frame (`730` on the `CARD_STATS` line); the drain prints
+  `[4620, 4760, 3600, 10967, 3500]`, median `4620`. Dividing that by five gives
+  `924`, 27% off the `CARD_STATS` rate, so the test both requires the raw totals
+  to survive verbatim and rejects any fixed 5/1 (or 5 s / 1 s) quotient on a
+  `compare.`/`card.` series.
 - `test_10_a_drained_compare_total_cannot_decide_a_comparison` runs two traces
-  with the same per-frame rate and different cadences (`[5, 5, 7, 5]`, drained
-  medians `4413.5` vs `3823.0`, 15% apart) and requires the drained series to be
-  absent from `deltas` and `workload`, the every-line `card.pieces_compared`
-  delta to be zero, and the verdict to stay `matched-workload`.
+  with the same per-frame rate and different cadences (`[4, 4, 5, 5, 4]`,
+  drained medians `4620` vs `3015`, 53% apart) and requires the drained series
+  to be absent from `deltas` and `workload`, the every-line
+  `card.pieces_compared` delta to be zero, and the verdict to stay
+  `matched-workload`.
 
 The test prints the arithmetic it expects from the rate and the windows, so it
 never re-uses the tool's own numbers to judge the tool.
@@ -81,8 +85,9 @@ T008's class census.
   `"drain_frame_samples"`, the meter lines counted between declaration lines
   (0 when two are adjacent, so a synthetic trace without meter lines still
   reports).
-- Text mode appends `basis=drained over N line(s) 7,5,5,5, not per frame` to
-  those lines and states the definition among the trailing literals.
+- Text mode appends `basis=drained over N drain(s), each 5,3,5,4,5 meter lines,
+  not per frame` to those lines (the counts are the input's measured windows)
+  and states the definition among the trailing literals.
 - `comparison_report` compares only records `comparable()` accepts: a
   `per_frame` false record is skipped in `deltas`, and the workload terms read
   through `comparable_median()` so a drained term can never enter the verdict.
@@ -141,5 +146,23 @@ wording distinguishes drains from meter lines; test 06 has a real, non-null
 CARD_STATS delta; and test 12 pins truncated capture/trailing-tick behavior.
 The synthetic cadence fixtures remain as arithmetic controls alongside test 11.
 Per-record `drain_frame_samples` arrays remain unchanged for output compatibility;
-deduplicating that JSON is outside this ticket. A final review of the cleanup is
-required before merge.
+deduplicating that JSON is outside this ticket.
+
+The next fresh review at `57b0a83` failed on the cleanup's own contract, not the
+parser: the fourth definition literal was still absent from `REQUIRED_TEXT`, and
+`3..7` was pinned as a host cadence range despite adjacent-drain zeroes and only
+3–5 appearing in the committed traces. The literal is now in `REQUIRED_TEXT`;
+deleting it from `text_report` makes test 08 fail on that exact string
+(`run-dirs/review-gates/t036/mutation-remove-drained-literal.log`). The contract
+now states measured cadence without a hard upper bound, and both synthetic
+fixtures stay within the observed 3–5 range. Tests 09 and 11 include a mid-run
+three-line drain; test 11 now expects `[5,3,5]`. The earlier `[7,5,5]` RED above
+is retained only as the historical record of commit `c7cab908`.
+
+The contract also states the remaining CARD_STATS visibility limit: its rate is
+real, but it prints on only one second in five, so a stall in another second is
+invisible in that series. The closing gate is 12 frame-budget, 24 tracker and 14
+CI-registration tests passing, compileall and diff checks clean. Run91, run92 and
+their comparison reproduce the `5c4519e4` JSON/text evidence byte-for-byte; only
+tests and documentation changed in this closure. A fresh review of the new exact
+HEAD is required before merge.
