@@ -10400,7 +10400,7 @@ mod tests {
     /// there by hand; only the give-back is made to fail
     /// ([`seams::arm_failed_give_back_always`], whose refusal performs the
     /// state change a failing `VirtualProtect` performs — `writable_one`'s
-    /// clearing of the bit, 5540-5541).
+    /// clearing of the bit, 5619).
     #[test]
     fn a_refused_give_back_in_the_unguard_records_the_block() {
         if !view_guard() {
@@ -10434,6 +10434,10 @@ mod tests {
         assert!(
             !entry && !clean,
             "the premise: the un-guard did not strip what it gives back for"
+        );
+        assert!(
+            !PROTECTED.all(block, block + 1),
+            "the premise: PROTECTED survived, so the off-lock rescue could record the refusal instead of the un-guard"
         );
         assert_eq!(
             protection_of(at),

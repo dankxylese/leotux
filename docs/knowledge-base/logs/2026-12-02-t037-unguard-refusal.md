@@ -72,6 +72,23 @@ error, run with `CARGO_BUILD_JOBS=2 nice -n 19` after confirming no active
 `gta6*` unit and no `cargo`/`rustc` process. No test, Wine run or game launch
 was made for it.
 
+## Pre-production audit hardening
+
+A fresh read-only fixture audit returned **READY** with no blockers
+(`/home/manse/.hermes/cache/scratch/t037-pre-red-audit.md`). Before production,
+its two relevant caveats were closed: the refusal test now asserts that
+`PROTECTED` is gone, so T034's off-lock rescue cannot supply the record on the
+test's behalf, and the `writable_one` line citation was corrected. The other
+caveats remain explicit scope: this test proves provenance, T034's tests cover
+handler consumption, the fix must live in `unguard_blocks` so all its callers
+benefit, and the single-block seam is an all-refused rather than partial model.
+
+The hardened tests were measured again in the same environment: the success
+control passed **1/1** (`control-hardened-unguard-success.log`) and the refusal
+test remained valid RED at `watch.rs:10459` with the same missing-provenance
+assertion (`red-hardened-unguard-refusal.log`). The new `PROTECTED` premise
+passed before that target assertion.
+
 ## Next gate
 
 The T034+T035 integration
