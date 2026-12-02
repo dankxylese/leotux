@@ -5199,6 +5199,12 @@ impl Shadow {
             dirty_remember(self.id, took, from, to);
         }
         if crate::watch::epoch_sample(from, to) {
+            // (Tests only: the write that lands between the answer just
+            // computed and the second opinion that checks it — the window
+            // run92's whole-span disagreement is in. Made by the journal's own
+            // `note`, never by a mocked answer: `crate::watch::arm_window_note`.)
+            #[cfg(test)]
+            crate::watch::window_note_in_test();
             let mine;
             let notes = match held {
                 Some(notes) => notes,
@@ -7123,6 +7129,15 @@ impl Shadow {
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
+    }
+
+    /// [`Shadow::epoch_clean_at`] as `nothing_new` asks it with the copy's
+    /// notes taken here (`held: None`): the whole-span answer for `[from, to)`
+    /// at `since`, with the sampled second opinion and its comparison, for a
+    /// test of the verifier's two reads (T035). `took` is the copy's take
+    /// count the answer is remembered against.
+    pub(crate) fn epoch_clean_at_in_test(&self, from: usize, to: usize, since: u64, took: u64) -> bool {
+        self.epoch_clean_at(from, to, since, took, None)
     }
 
     /// What shaders wrote goes into title memory ([`put_changed`]).
