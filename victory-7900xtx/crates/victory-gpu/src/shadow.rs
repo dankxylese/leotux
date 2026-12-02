@@ -4601,6 +4601,30 @@ impl Shadow {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
+    /// Whether title memory `[from, to)` holds bytes a whole copy of the
+    /// title's must not be put over: shaders of a submission not yet copied
+    /// back may be writing them, or the card keeps them and the write watch
+    /// cannot say which pages the title wrote ([`Shadow::card_owns`],
+    /// `VICTORY_WC_NO_BACK`). The ranges [`Shadow::update`] leaves alone, asked
+    /// here for [`exact_filled`], whose fill would otherwise put title memory's
+    /// older bytes over what those shaders wrote.
+    fn busy_in(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        if self.writes_pending_in(from, to) {
+            return true;
+        }
+        // As `update`: what the card keeps is left out only where the write
+        // watch cannot say which pages the CPU wrote (the card's bytes are then
+        // the newest there, and title memory's older).
+        if matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return false;
+        }
+        let owned = self.card_owned.lock().unwrap_or_else(|e| e.into_inner());
+        !owned.is_empty() && owned.overlapping(from, to).next().is_some()
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
     /// title bytes behind: a range shaders may be writing holds a page the
     /// title wrote since the copy last took it. The answer comes from the
@@ -8150,6 +8174,66 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    exact_made(address, len, false)
+}
+
+/// [`exact`] with the title's bytes put in before the copy is shown: what a
+/// descriptor that shows the copy needs before any list has had the chance to
+/// bring it up to date (`crate::descriptor::host` `make_twinned`, a constant
+/// buffer view off the host's 256 bytes).
+///
+/// The bytes put in are the title memory `[address, address + len)` as it is
+/// now — `len`, the range the caller justified, and no more. The window the
+/// host's 256 round declares past it (`len.next_multiple_of(256)`) is zeroed
+/// in the copy: it is in no view the title declared, so it is neither a
+/// neighbour's bytes nor memory a read may depend on being there. A copy
+/// already kept is filled the same way before it is returned: it may have been
+/// made by [`exact`] (a buffer view off its copy's elements), which does not
+/// fill, and a descriptor must not show that copy's uninitialised bytes. Not
+/// where a submission not yet copied back may be writing the range, or the card
+/// keeps it: there the copy holds what its shaders wrote and title memory is
+/// older, so the copy is returned as it is and the flight's copy back publishes
+/// those bytes ([`Shadow::busy_in`]). Its rounded tail is zeros either way: it
+/// lies in no declared range, so nothing but a fill has ever written it, and a
+/// fill zeroes it.
+pub(crate) fn exact_filled(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    exact_made(address, len, true)
+}
+
+/// Puts the title memory `[address, address + len)` into the copy's mapping,
+/// and zeros the rest of the 256-rounded window a constant buffer view
+/// declares. Only `len` is the view's own range: reading the rounded tail from
+/// title memory would copy a neighbour's bytes into the descriptor, and would
+/// fail the whole read on a page past the view that is not there.
+///
+/// For a copy no submission may be writing, only: the caller asks first
+/// ([`Shadow::busy_in`]). The lock taken here is not the one a plain refresh
+/// takes ([`Shadow::update`] takes none); it holds out the writers of a copy's
+/// bytes that carry what shaders wrote — a flight's landing
+/// ([`Shadow::land_card`], which puts the card's bytes in) and the title's bytes
+/// put in under shader writes ([`Shadow::merge_under_writes`],
+/// [`Shadow::placed_copy`]). A plain refresh of the copy can run beside a fill;
+/// it writes title memory's bytes as this does, and on the ranges the caller's
+/// condition leaves, what a fill meets there is a second read of the same title
+/// memory, not a submission's bytes.
+fn fill_copy(shadow: &Shadow, address: u64, len: u64) {
+    let filled = len.next_multiple_of(256) as usize;
+    // (The copy's buffer is its 256-rounded window: `exact_made` allocates that
+    // and `Shadow::new` keeps `len`. Checked in every build — the `unsafe` below
+    // writes `filled` bytes of the mapping — not only in a debug one.)
+    assert_eq!(filled as u64, shadow.width(), "the copy's buffer is not its 256-rounded window");
+    let _merging = shadow.merging.write().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the copy's own mapping, `filled` bytes (asserted above to be the
+    // buffer's width), mapped on both sides; `read_into` reads the title memory
+    // at `address` into its first `len`.
+    unsafe {
+        let data = std::slice::from_raw_parts_mut(shadow.data, filled);
+        crate::host::read_into(address as *const u8, &mut data[..len as usize]);
+        data[len as usize..].fill(0);
+    }
+}
+
+fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;
@@ -8167,6 +8251,23 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some((shadow, used)) = map.get_mut(&(address, len)) {
         *used = now;
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+        if fill {
+            // A copy this key already has may have been made by `exact`
+            // (fill = false): a descriptor over it would show a fresh
+            // buffer's bytes until a list refreshed it, so fill it here too.
+            //
+            // Not where a submission not yet copied back may be writing the
+            // range, or the card keeps it: what its shaders wrote is in the
+            // copy and title memory there is older, so a fill would put the
+            // title's bytes over them and the copy back would find nothing of
+            // the shaders' to put in title memory — the exclusion
+            // `Shadow::update` makes, asked here. The descriptor shows the copy
+            // as it is; those bytes are the shaders' until the flight lands, and
+            // that flight's copy back publishes them.
+            if !shadow.busy_in(address as usize, (address + len) as usize) {
+                fill_copy(shadow, address, len);
+            }
+        }
         return Some(shadow.clone());
     }
     if map.len() >= MANY {
@@ -8181,6 +8282,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    if fill {
+        fill_copy(&shadow, address, len);
+    }
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -8363,6 +8467,157 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+}
+
+/// T010 review B2: what [`exact_filled`] may read, and what the copy it makes
+/// may hold past the view. The fill reads `len.next_multiple_of(256)` bytes
+/// from the title, while the copy is of `len` — the range `make_twinned`
+/// justified (`min(constant_bytes(size), shadow.left(address)) & !3`). The
+/// padding the host's 256 round adds is in no view the title declared, so it
+/// must be zeros: those bytes are a neighbour's, and a neighbour's page need
+/// not be there at all.
+#[cfg(test)]
+mod exact_fill_tests {
+    use super::{Shadow, exact_filled};
+
+    /// The dword the fixture's title memory holds, distinct per dword and
+    /// never zero.
+    const PATTERN: u32 = 0xa5a5_0000;
+
+    /// The host GPU, without which no copy of title memory can be made.
+    fn fixture(what: &str) -> &'static crate::host::Host {
+        match crate::host::host() {
+            Some(host) => host,
+            None => panic!(
+                "{what}: no host D3D12 device was made, so no copy of title memory can be made or read. \
+                 This test needs the host GPU; it fails here rather than passing without looking"
+            ),
+        }
+    }
+
+    /// The copy's own bytes from `from`, `len` of them.
+    fn head(copy: &Shadow, from: usize, len: usize) -> Vec<u8> {
+        let width = copy.width() as usize;
+        assert!(from + len <= width, "the copy's buffer is {width} bytes, not {len} from {from}");
+        // SAFETY: the copy's own mapping, `width` bytes, mapped on both sides.
+        unsafe { std::slice::from_raw_parts(copy.data.add(from), len).to_vec() }
+    }
+
+    /// Title memory of `bytes`, page-aligned in it, a dword of distinct
+    /// non-zero patterns each, and a page of room past them.
+    struct Memory {
+        memory: Vec<u8>,
+        /// Offset of the page-aligned start in `memory`.
+        at: usize,
+    }
+
+    impl Memory {
+        fn new(bytes: usize) -> Memory {
+            let mut memory = vec![0u8; bytes + 8192];
+            let at = (memory.as_ptr() as u64).next_multiple_of(4096) as usize - memory.as_ptr() as usize;
+            for (i, dword) in memory[at..at + bytes + 4096].chunks_exact_mut(4).enumerate() {
+                dword.copy_from_slice(&(PATTERN + i as u32).to_le_bytes());
+            }
+            Memory { memory, at }
+        }
+
+        /// The address the page-aligned memory starts at.
+        fn page(&self) -> u64 {
+            self.memory.as_ptr() as u64 + self.at as u64
+        }
+
+        /// What the title has at `from`, `len` bytes.
+        fn bytes(&self, from: usize, len: usize) -> &[u8] {
+            &self.memory[self.at + from..self.at + from + len]
+        }
+    }
+
+    /// A reservation of the test's, released however the test ends: a test
+    /// that fails must not leave a guard page behind for the next one.
+    struct Reserved(*mut std::ffi::c_void);
+
+    impl Drop for Reserved {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the reservation this fixture made, nothing of it kept.
+            unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// T010 review B2(a): the 256-byte fill must not take the title's bytes
+    /// past the view's `len` into the padding the descriptor declares. The
+    /// fixture's memory there is mapped and holds non-zero patterns — a
+    /// neighbour's bytes, which the console's view never covered and which no
+    /// refresh will ever correct (`Shadow.len == len`).
+    #[test]
+    fn an_exact_copy_pads_the_256_rounding_with_zeros() {
+        let _host = fixture("the padding of an exact copy");
+        let title = Memory::new(0x2000);
+        let address = title.page() + 0x110;
+        let past = title.bytes(0x110 + 96, 4).to_vec();
+        assert!(
+            past.iter().any(|&b| b != 0),
+            "the fixture's bytes past the view are zero: the padding assertion below could pass by accident"
+        );
+        let copy = exact_filled(address, 96).expect("a copy of the view's bytes");
+        assert_eq!(copy.width(), 256, "the copy's buffer is not the 256 bytes the host's rounding wants");
+        assert_eq!(
+            head(&copy, 0, 96),
+            title.bytes(0x110, 96).to_vec(),
+            "the copy does not hold the view's own 96 bytes"
+        );
+        assert_eq!(
+            head(&copy, 96, 160),
+            vec![0u8; 160],
+            "the 256-byte fill took the title's bytes past the view into the padding [96, 256): the descriptor \
+             declares them part of the constant buffer, they are a neighbour's, and no refresh corrects them"
+        );
+    }
+
+    /// T010 review B2(b), kept as a guard rather than as RED evidence: the
+    /// view's last bytes lie in the last committed page and the page after
+    /// them is not there. The copy must hold the prefix it can read and zeros
+    /// past it. Measured at `8e64b470` on the lane's real read path this
+    /// passes — the prefix is the title's and `[96, 256)` is zero — so the
+    /// review's "the whole read fails and the legitimate prefix goes with it"
+    /// hypothesis is disproven for this path (the safe copy writes what lies
+    /// before the fault). It stays as an immediate-GREEN safety guard: it
+    /// fails if a fill ever reads past the copy's own extent, loses the prefix
+    /// on a page that is not there, or leaves the padding uninitialised.
+    #[test]
+    fn a_fill_across_a_guard_page_keeps_the_prefix_it_can_read() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc};
+        let _host = fixture("a fill across a guard page");
+        // SAFETY: a reservation of ours, nothing of it committed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * 4096, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base.is_null(), "the fixture's reservation");
+        let _reserved = Reserved(base);
+        // SAFETY: the first two pages of the reservation.
+        assert_eq!(
+            unsafe { VirtualAlloc(base, 2 * 4096, MEM_COMMIT, PAGE_READWRITE) },
+            base,
+            "the fixture's committed pages"
+        );
+        // The view's 96 bytes end exactly where the page that stays away begins.
+        let address = base as u64 + 2 * 4096 - 96;
+        let pattern: Vec<u8> = (0..24u32).flat_map(|i| (PATTERN + i).to_le_bytes()).collect();
+        // SAFETY: the last 96 bytes of the committed pages.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), address as *mut u8, 96) };
+        let copy = exact_filled(address, 96).expect("a copy of the view's bytes");
+        assert_eq!(copy.width(), 256, "the copy's buffer is not the 256 bytes the host's rounding wants");
+        assert_eq!(
+            head(&copy, 0, 96),
+            pattern,
+            "the copy does not hold the view's own 96 bytes: the 256-byte fill ran into the page past the view \
+             and the legitimate prefix went with it"
+        );
+        assert_eq!(
+            head(&copy, 96, 160),
+            vec![0u8; 160],
+            "the padding [96, 256) is not zeros: nothing was written there, so it holds a fresh buffer's \
+             uninitialised bytes"
+        );
     }
 }
 
