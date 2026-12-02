@@ -20,7 +20,6 @@ Runtime evidence follows correctness dependencies and candidate readiness; struc
 Implementation, in priority order:
 
 - T039
-- T038
 - T004
 - T008
 - T009
@@ -38,25 +37,25 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 97 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 105 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 114 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 123 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 133 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 144 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 154 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 175 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 191 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 206 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 215 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 232 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 244 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 253 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 262 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 271 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 280 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 291 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 319 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 96 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 104 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 113 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 122 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 132 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 143 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 153 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 174 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 190 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 205 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 214 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 231 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 243 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 252 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 261 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 270 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 279 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 290 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 318 |
 | T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 376 |
 | T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 401 |
 | T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 447 |
@@ -371,7 +370,8 @@ Independent pause review established a guard-side decline, not a layer defect or
 its gate; it rejected the proposed two-view fixture as setup-invalid. No source
 change is justified yet. The next approved T034 candidate needs the existing
 fault book at 545/550/555 seconds to identify the protection author and path;
-do not relaunch `98b821b1`. T034 and T039 remain open and unmerged.
+do not relaunch `98b821b1`. T034's implementation is merged on master but the
+ticket remains open for runtime evidence; T039 remains open and unmerged.
 
 ## [x] T037 — Record refused unguard_blocks give-backs per block
 
