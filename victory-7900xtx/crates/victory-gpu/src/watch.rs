@@ -7278,6 +7278,22 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
+                // (Refused: the bit went with the attempt whatever Windows
+                // answered ([`writable_one`]) and there was no entry, so
+                // without the record the block is read-only by our hand and
+                // nothing of the guards' says so — the store below declined,
+                // and every store after it declined the same way, with no
+                // evidence and no way back. The record made is exact:
+                // read-only, no bit, no entry, and the page shown once (the
+                // off-lock window is a page shown once's), which is the
+                // provenance the fallback takes a block by
+                // ([`desynced_block`]) — the same record
+                // [`title_memory_changed`] keeps for a bit-only block whose
+                // recovery refused. Nothing of the page is left clean or
+                // published for a copy to trust.)
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                g.desynced.insert(block);
             }
         }
         // (What an open in a protection call's window left, with no bit of ours
@@ -10231,6 +10247,141 @@ mod tests {
         assert_eq!(unsafe { (at as *const u32).read() }, 0x3333_3333);
         assert!(writable(at), "and the probe made the page writable, once");
         drop(probe);
+    }
+
+    /// The off-lock rescue's give-back, refused, must not leave the block with
+    /// nothing of the guards': the bit goes with the attempt whether it came
+    /// back or not ([`writable_one`]), the page stays read-only, and no shard
+    /// entry is made — so without a record the store after it is declined with
+    /// no evidence, and every store after that is declined the same way.
+    ///
+    /// The state the rescue is given is the one it is for: the `PROTECTED` bit
+    /// of a protection asked for with the shard's lock given back
+    /// ([`apply_runs`]), its shard entry gone before the give-back. That is the
+    /// state `title_memory_changed` recovers from and keeps a refusal record
+    /// for ("a refused regroup can drop the shard entry before
+    /// `unguard_blocks` gives the block back; `Held::drop` has a similar
+    /// interval"), and the rescue is the same state seen by a fault.
+    ///
+    /// [`window_left_read_only`] cannot be the base of this test: its refused
+    /// give-back has already taken the bit out of `PROTECTED` and left a
+    /// `desynced` record, so a write at its block is the fallback's open and
+    /// never this branch's.
+    #[test]
+    fn a_refused_give_back_in_the_off_lock_branch_records_the_block() {
+        if !protect_off_lock() {
+            eprintln!("VICTORY_PROTECT_OFFLOCK is 0: the rescue this test is about is not reached");
+            return;
+        }
+        let _seams = seams::armed();
+        // (The bit is a real plan's — [`guard`] claims the block and asks for
+        // its protection with the lock given back — and the entry is dropped
+        // as the production drop of one does, before its give-back:
+        // [`unguard_blocks`] and [`Held`]'s end.)
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert!(PROTECTED.all(block, block + 1), "the bit of the plan's protection");
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+            g.clean.remove(block);
+        }
+        // (The premises, before the store: a test that failed to reach the
+        // rescue's state must say so here and not at the assertion below.)
+        let (bit, entry, recorded) = (
+            PROTECTED.all(block, block + 1),
+            guarded(block, |g| g.protected.contains(block)),
+            guarded(block, |g| g.desynced.contains(&block)),
+        );
+        assert!(bit, "the premise: no bit of ours for the rescue to take away");
+        assert!(!entry, "the premise: a shard entry, so the guarded path is what would take the store");
+        assert!(!recorded, "the premise: a record the fallback would take the store by");
+        assert_eq!(
+            protection_of(at),
+            PAGE_READONLY,
+            "the premise: the block is not read-only, so the store does not fault"
+        );
+        // (Only the rescue can take this bit: with it set the fallback's branch
+        // does not run (`!PROTECTED.any`), and no other give-back is asked for
+        // a block with no entry. A give-back that never comes back is the state
+        // every other refused one is recorded for.)
+        seams::arm_failed_give_back_always(block);
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view; the rescue gives the block back and the probe opens
+        // the page if the handler declines the store.
+        unsafe { (at as *mut u32).write(0x7405_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        let (bit_left, entry, recorded) = (
+            PROTECTED.all(block, block + 1),
+            guarded(block, |g| g.protected.contains(block)),
+            guarded(block, |g| g.desynced.contains(&block)),
+        );
+        assert!(
+            !bit_left,
+            "the bit did not go with a give-back attempt: the rescue is not the branch the store met"
+        );
+        assert!(!entry, "the rescue left a shard entry for a block it could not give back");
+        // (Not `writable(at)` as the whole of the taken arm: the probe opens the
+        // page itself once the guards decline, which is what lets the test
+        // report instead of dying on the store. A store that was not declined
+        // is one the rescue resumed, and it resumes only on a give-back that
+        // came back.)
+        assert!(
+            declined == 0 || recorded,
+            "the rescue's give-back at {at:#x} was refused and the block was left with neither its write access nor \
+             a `desynced` record: the store was declined, and so is every store after it, with nothing to know it by"
+        );
+        if declined == 0 {
+            assert!(writable(at), "the rescue resumed the store onto a page it did not give back");
+        }
+    }
+
+    /// The same state with nothing refusing its give-back: the rescue opens the
+    /// block, the store goes on, and no refusal record is left — the record is
+    /// for a block left read-only, and a block that is writable again has
+    /// nothing for the fallback to take.
+    #[test]
+    fn the_off_lock_branch_opening_a_block_leaves_no_record_behind() {
+        if !protect_off_lock() {
+            eprintln!("VICTORY_PROTECT_OFFLOCK is 0: the rescue this test is about is not reached");
+            return;
+        }
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert!(PROTECTED.all(block, block + 1), "the bit of the plan's protection");
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+            g.clean.remove(block);
+        }
+        assert!(!guarded(block, |g| g.protected.contains(block)), "the premise: no shard entry");
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: the block is read-only");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the rescue's give-back.
+        unsafe { (at as *mut u32).write(0x7405_0002) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(declined, 0, "the rescue declined a block whose give-back came back");
+        // SAFETY: the store the rescue let through.
+        assert_eq!(unsafe { (at as *const u32).read() }, 0x7405_0002);
+        assert!(writable(at), "opened");
+        let (bit, entry, recorded) = (
+            PROTECTED.all(block, block + 1),
+            guarded(block, |g| g.protected.contains(block)),
+            guarded(block, |g| g.desynced.contains(&block)),
+        );
+        assert!(!bit && !entry, "a bit or a shard entry left after a give-back that came back");
+        assert!(!recorded, "a refusal record left for a block that is writable again");
     }
 
     /// A refusal while a mapping change is under way is not a permanent
