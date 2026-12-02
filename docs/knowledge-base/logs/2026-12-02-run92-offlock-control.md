@@ -7,12 +7,22 @@ and no descriptor-record loss warning. This is useful T034 control evidence:
 `VICTORY_PROTECT_OFFLOCK=0` was the only launch delta from run91, whose title
 descriptor-store AV did not recur.
 
-It is not a clean T017 result. At 06:47:17.451778Z the verifier still reported
-zero cumulative disagreements. At 06:47:18.676064Z it reported one omitted
-write and used the raw-list fallback. Every later line retained that count.
-T035 is now open to capture the exact span/page and reproduce it before any
-collector change. Off-lock protection was disabled, so it cannot explain this
-collector miss.
+It is not a clean T017 result. At 06:46:20.468607Z the verifier still reported
+zero cumulative disagreements. At 06:46:20.519698Z it logged the exact
+whole-span error: `epoch_compare` found that a clean answer's second opinion
+walked a write in span `0x8b586980..0x8b586c00`, page `0x8b580000`, since
+112269, written at 112541. At 06:46:25.647642Z the cumulative count was one and
+stayed there. No collection-verifier error appears in the trace.
+
+This is not the generation-collector miss originally recorded here. The
+whole-span path has no raw-list fallback: `Shadow::epoch_clean_at` can still
+return clean after that disagreement, so the old claim that the raw list
+prevented a stale answer was wrong. T035 is scoped to diagnose and fail closed
+on this whole-span path without changing T006's collector unless separate
+collection evidence appears. Off-lock protection was disabled, so it cannot
+explain the disagreement. The leading hypothesis is a clean/second-opinion
+TOCTOU, with a published-only transition as the alternative; neither is yet
+root-caused.
 
 The run-performance tracker independently computed from telemetry:
 

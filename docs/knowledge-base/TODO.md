@@ -57,24 +57,24 @@ issue's physical starting line in this file, not its priority.
 | T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 255 |
 | T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 264 |
 | T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 292 |
-| T035 | Capture and fix the generation collector's runtime disagreement | 10 | 6 | 321 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 347 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 372 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 388 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 400 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 412 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 423 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 437 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 456 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 466 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 477 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 487 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 497 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 508 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 519 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 529 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 539 |
-| T032 | Implement DSP convolution | 6 | 5 | 550 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 321 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 355 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 380 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 396 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 408 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 420 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 431 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 445 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 464 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 474 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 485 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 495 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 505 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 516 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 527 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 537 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 547 |
+| T032 | Implement DSP convolution | 6 | 5 | 558 |
 
 ## Ticket rules
 
@@ -318,31 +318,39 @@ zero verifier disagreements and zero descriptor record losses. No generic title
 store skip. Do not broaden into T033 or the generation collector unless evidence
 convicts a specific interaction.
 
-## [ ] T035 — Capture and fix the generation collector's runtime disagreement
+## [ ] T035 — Make whole-span epoch verification fail closed on runtime disagreement
 
 Blocks: T017. Shares the orchestrator-owned watch.rs lane with T034.
 
-Session outcome: capture the exact span, page, generation stamps and taken
-snapshot behind run92's omitted write, reproduce it deterministically through
-`Journal::asking`, then make the smallest collector correction without changing
-guard ownership or using exact-store journaling.
+Session outcome: diagnose run92's actual whole-span epoch disagreement, make
+its second opinion fail closed rather than returning the clean answer it just
+contradicted, and separate whole-span from collection disagreement accounting.
+Do not change T006's collector unless a collection-specific error is observed.
 
 Evidence: run92-offlock0 (candidate c5694f53) closed without an unhandled fault
 or descriptor-record loss and reached 16 world samples, but the rate-1 verifier
-recorded one disagreement. It first appeared between 06:47:17.451778Z (sample
-70, checked 5652.0 MB) and 06:47:18.676064Z (sample 71, checked 6056.1 MB), then
-remained cumulative through clean shutdown. The raw-list fallback prevented a
-stale answer in that asking, but the collector is not correct.
+recorded one disagreement. The trace's exact ERROR at 06:46:20.519698Z is
+`epoch_compare`: span `0x8b586980..0x8b586c00`, page `0x8b580000`, since
+112269, written at 112541. The cumulative counter changed from zero at
+06:46:20.468607Z to one at 06:46:25.647642Z. No
+`journal collection left out a page` error exists, while collection verification
+remained active. The whole-span path has no raw-list fallback: after
+`clean && !walk`, `Shadow::epoch_clean_at` can still return the clean answer and
+skip the copy. The leading hypothesis is a clean/second-opinion TOCTOU, with a
+published-only transition as the alternative; neither is yet root-caused.
 
-First step: test-backed disagreement diagnostics naming the span, omitted page,
-`copied.pages`/`again_at`, `block_last`, ranged and taken cutoffs. Do not change
-collection behavior or claim a root cause before that evidence exists. Off-lock
-protection is disabled in this run and must not be blamed for the miss.
+First step: a deterministic RED through the real `Shadow::epoch_clean_at` seam
+that forces a genuine clean answer followed by a disagreeing second opinion,
+with an early-transition control. Capture the summary/published/taken state
+needed to distinguish those mechanisms and split the shared counters. Do not
+claim a collector miss or change collection behavior from this evidence.
 
-Done when: a deterministic RED reproduces the missed dirty page; the corrected
-collector passes focused and full serial gates plus two memory-model reviews;
-and a clean world run has zero disagreements, zero unhandled faults and zero
-descriptor-record losses. Raw fallback remains present for every T017 arm.
+Done when: a disagreeing second opinion cannot return clean; whole-span and
+collection disagreements are separately attributable; focused and full serial
+gates plus two memory-model reviews pass; and a clean world run has zero
+disagreements of either class, zero unhandled faults and zero descriptor-record
+losses. The collection verifier's raw-list fallback remains present for every
+T017 arm.
 
 ## [ ] T036 — Stop reporting 5-second CARD_KINDS totals as per-frame
 
