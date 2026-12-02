@@ -6,9 +6,9 @@ publication and runtime approval.
 
 ## Lanes
 
-- The orchestrator leads the highest-risk ticket (currently T034) and takes
-  over a lane after repeated agent failure, conflicting edits or no useful
-  progress. Provider failure alone does not change the ticket's design.
+- The orchestrator leads the highest-risk active ticket and takes over a lane
+  after repeated agent failure, conflicting edits or no useful progress.
+  Provider failure alone does not change the ticket's design.
 - Each delegated ticket has one worktree, one branch, one owner agent and a
   unique session log. Agents do not edit the shared TODO index; the
   orchestrator updates it during integration.
@@ -71,3 +71,16 @@ its conditions. A queue entry is not launch approval.
 While the user is away, design, tests, orchestrator gates and verifier reviews
 continue as far as independently possible. Runtime requests remain queued
 unless that exact launch was explicitly authorized in advance.
+
+## Pause and resume
+
+- Before a pause snapshot, stop every live agent and confirm none are running.
+  Record active game units so no writer can race the handoff.
+- Record every lane's HEAD, worktree, uncommitted files and next required gate,
+  the relevant master-gate results and all pending runtime approvals. A branch
+  name alone is not a queue state.
+- If the owner says "without committing", leave the handoff log uncommitted and
+  do not stage or commit any lane. Otherwise follow the normal publication rule.
+- On resume, read the latest handoff and external runtime queue, then restore
+  each lane's actual branch, worktree, queue state and uncommitted diff before
+  dispatching more work.

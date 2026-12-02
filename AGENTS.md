@@ -111,10 +111,12 @@ Shard runs write `index.part*.json`; merge them into `index.json` with `--merge`
 ### /resume
 1. Read the 3 most recent session logs in `docs/knowledge-base/logs/`
 2. Read `strategy.md` (the native 30 FPS objective, structural programs, milestones, and decision gates)
-3. Read `docs/knowledge-base/TODO.md` IN FULL (the engineering queue: in-flight, ranked transfers, queued-for-later)
-4. Read `docs/knowledge-base/closed-paths.md` (what has been tried and closed with evidence — do not re-litigate these)
-5. Summarize current state and what's left to do
-6. Do not read source files as part of this process
+3. Read `docs/knowledge-base/parallel-development.md` and `docs/knowledge-base/run-performance-tracker.md`
+4. Read `docs/knowledge-base/TODO.md` IN FULL (the engineering queue: in-flight, ranked transfers, queued-for-later)
+5. Read `docs/knowledge-base/closed-paths.md` (what has been tried and closed with evidence — do not re-litigate these)
+6. Read `/home/manse/A.Projects/GTA6-Emulation/run-dirs/review-queue/queue.md`; restore every active lane's branch, worktree, queue state and uncommitted diff rather than inferring its state from a branch name
+7. Summarize current state and what's left to do
+8. Do not read source files as part of this process
 
 ### Key files (read as needed; they persist across sessions)
 
@@ -127,11 +129,27 @@ Shard runs write `index.part*.json`; merge them into `index.json` with `--merge`
 - Scout/theory reports live in `/home/manse/.hermes/cache/scratch/` (el1xr-scout.md, omega-scout.md, foxhound-scout.md, kport-scout.md, rtx-scout.md, alpha-scout.md, lite-scout.md, theory-*.md, f1-design.md, verify-*.md) — the detailed mechanisms behind the TODO's ranked items.
 
 ### /save
-1. Create a session log at `docs/knowledge-base/logs/YYYY-MM-DD-description.md`
-2. Record: what was done, decisions made, pending items, any changed architectural constraints
-3. If a decision affects how a system works, note which `docs/` file needs updating
-4. **Propose the commit.** Once the owner agrees, commit and push in the same step
-5. **Push after EVERY commit** (owner, 2026-11-30): this applies to code, docs and WIP commits, not only `/save`. Push the current branch to `origin` immediately after creating each commit; use `git push -u origin HEAD` when it has no upstream, otherwise `git push`. Confirm the push succeeded and report any failure rather than leaving a silent unpushed backlog. Do not force-push or rewrite published history without explicit owner approval.
+1. If pausing, stop all live agents and confirm none are running; record any active game units so no writer can race the snapshot.
+2. Create a session log at `docs/knowledge-base/logs/YYYY-MM-DD-description.md`
+3. Record: what was done, decisions made, pending items, any changed architectural constraints; every active lane's HEAD, worktree, uncommitted files and next required gate; tracker store paths and runtime approvals still pending.
+4. Run the relevant master gates and name every pre-existing failure. If a decision affects how a system works, note which `docs/` file needs updating.
+5. **Propose the commit unless the owner explicitly says "without committing".** In that case leave the handoff log uncommitted and do not stage or commit any lane. Otherwise, once the owner agrees, commit and push in the same step.
+6. **Push after EVERY commit** (owner, 2026-11-30): this applies to code, docs and WIP commits, not only `/save`. Push the current branch to `origin` immediately after creating each commit; use `git push -u origin HEAD` when it has no upstream, otherwise `git push`. Confirm the push succeeded and report any failure rather than leaving a silent unpushed backlog. Do not force-push or rewrite published history without explicit owner approval.
+
+## Parallel development and verification
+
+For all multi-agent work, follow [docs/knowledge-base/parallel-development.md](docs/knowledge-base/parallel-development.md) and its queue states.
+
+- The orchestrator owns the shared TODO, Wine test execution, builds, game launches, runtime evidence and sequential merges.
+- Each ticket has one worktree, branch, owning agent and unique session log. Agents do not edit the shared TODO index.
+- Agents stop at the test boundary. The orchestrator measures intentional RED and controls before production, then runs focused GREEN, mutations and the full serial gate.
+- Subagents never launch the game or run Windows-target tests, and never invoke cargo while a `gta6*` unit is active.
+- Fresh-context verification is mandatory; high-risk memory-model work requires two verifiers. A FAIL returns to the owning lane and is never merged.
+- Interacting guard, descriptor, lifecycle or emitted-code changes are reviewed as one combined change, not stacked into one binary as independent experiments.
+- The orchestrator leads the highest-risk ticket and takes over repeatedly failing or stalled lanes.
+- Runtime requests wait in the external queue with exact commit, candidate hash and complete conditions. A queue entry is not launch approval; each launch needs its own explicit owner green light.
+- After every run, record it with `scripts/track_run.py` and relay its commit, FPS and correctness report.
+- Merges are sequential and require the merged-master gate. Review PASS and runtime KEEP/REVERT are separate verdicts.
 
 ## Conventions
 
