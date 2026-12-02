@@ -131,9 +131,18 @@ nothing else in production:
   legitimate prefix with it). `read_into` is still the read, and its `bool` is
   still not consulted — filling a prefix that a page fault cut short is F2's
   subject, not this fix's.
-- The helper takes `Shadow::merging.write()`, the lock a refresh writes the
-  copy's mapping under, so a fill on a key some submission is refreshing cannot
-  tear that write.
+- The helper takes `Shadow::merging.write()`. **Corrected**: that is *not* the
+  lock a refresh writes the copy's mapping under — `Shadow::update`/`copy` and
+  `take_fine` take no lock, and `merging` is held only by the landings
+  (`land_card`, `land_back`: read) and by `merge_under_writes`/`placed_copy`
+  (write), i.e. by the writers that also carry what shaders wrote. What makes a
+  fill safe against those is the lock; what it is safe against on a refresher's
+  side is that a refresh writes only the ranges `Shadow::update` leaves free.
+  The hit-path fill now asks that exclusion itself (`Shadow::busy_in`) and does
+  not fill a copy whose range a submission may be writing, so the tear this
+  sentence claimed away was real for `pending`/`card_owned` copies and is now
+  closed by the gate, not by the lock (see
+  `2026-12-02-t010-pending-hit-fill.md`).
 - Unchanged, deliberately: the cache key `(address, len)`, `Shadow::new`'s `len`
   (so `refresh` still clamps to the view's own range and never touches the
   padding), the `len.next_multiple_of(256)` allocation, the `Kept`/COM lifetime,
