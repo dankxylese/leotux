@@ -1,11 +1,10 @@
-# T010 review RED coverage: the two blocking findings, and F1
+# T010 review RED coverage, and the fix for B1/B2
 
-Tests only. No production behaviour is changed in this commit: it lands the
-deterministic RED the fresh review asked for and stops at the orchestrator's
-test boundary so the fix can be written against measured failures. Branch
+Two parts, in separate commits: the deterministic RED the review asked for with
+its measured result (tests only), then the production fix for B1 and B2. Branch
 `leotux-t010-cbv-alignment`, worktree
 `/home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/t010-cbv-alignment`,
-HEAD before this commit `cbc77dc4`.
+HEAD before the tests commits `cbc77dc4`.
 
 The review (`t010-review.md`, follow-up section) overturned PASS to **FAIL** on
 two blockers that the four landed tests structurally cannot reach, plus F1:
@@ -112,12 +111,48 @@ invalid — its result is not evidence either way.
 - F2's fix choice (`read_there` vs zero-then-fill) and F6/F7 are out of scope
   here, as instructed.
 
+## The fix (B1 and B2), `shadow.rs` only
+
+`shadow::exact_made` and a small helper, `fill_copy(shadow, address, len)` —
+nothing else in production:
+
+- **B1, fill a kept copy.** The `map.get_mut(&(address, len))` hit arm now
+  fills the existing copy when `fill` is set, before returning it. The copy may
+  have been made by `exact` (a buffer view off its copy's elements,
+  `view_home`), which does not fill; a descriptor over it would show a fresh
+  buffer's bytes until a list refreshed it. This also closes the stale half the
+  review recorded as F3 for re-made slots.
+- **B2, the justified window and zeros.** Both the hit and the miss path call
+  the same helper, which reads **only** `len` bytes from title memory into the
+  copy's mapping and then zeroes `[len, len.next_multiple_of(256))` there. The
+  rounded tail is never read from title memory: it is in no view the title
+  declared, so it is a neighbour's bytes at best and a page that is not there
+  at worst (the review's B2: a whole-range `ReadProcessMemory` failure took the
+  legitimate prefix with it). `read_into` is still the read, and its `bool` is
+  still not consulted — filling a prefix that a page fault cut short is F2's
+  subject, not this fix's.
+- The helper takes `Shadow::merging.write()`, the lock a refresh writes the
+  copy's mapping under, so a fill on a key some submission is refreshing cannot
+  tear that write.
+- Unchanged, deliberately: the cache key `(address, len)`, `Shadow::new`'s `len`
+  (so `refresh` still clamps to the view's own range and never touches the
+  padding), the `len.next_multiple_of(256)` allocation, the `Kept`/COM lifetime,
+  `exact`'s fill-free behaviour for buffer views, `buffer_copy`,
+  `constant_bytes`, the `port_cbv` counters, and F6/F7.
+- Docs corrected: `exact_filled` no longer says a kept copy is returned as it
+  is, and no longer says the rounded tail is the title's bytes (it said the read
+  "zeros what is not mapped", which `read_into` does not do).
+
+Build-checked only, no tests run here: `cargo check -p victory-gpu --target
+x86_64-pc-windows-msvc` for the lib and for `--tests` under the pinned 1.98.1
+toolchain, exit 0 with no new warnings (three pre-existing dead-code warnings in
+`draw.rs`/`list.rs`/`watch.rs`, five in the test build, none in the new code).
+
 ## Pending
 
 - Measured at `44cd879d`: B1, B2a and B2c RED; F1 and B2b GREEN as guards; the
-  existing four green. The rerun target is met — production for B1/B2 lands in
-  the commit after this one (tests-only commits stay separate).
-- After the fix (fill on a hit, fill `len` then zero `[len, filled)`) the three
-  RED tests should turn green; the doc claim in `shadow.rs` ("zeros what is not
-  mapped") is corrected with the fix, since `read_into` does not zero what it
-  cannot read.
+  existing four green. Production for B1/B2 is the commit after the tests-only
+  ones.
+- Expected after the fix: the three REDs turn green (B1's slot shows the title's
+  bytes with no refresh; B2a's padding is zero; B2c's padding dword reads 0),
+  F1 and B2b stay green, and the four existing tests stay green.

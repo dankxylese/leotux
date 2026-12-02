@@ -8125,14 +8125,42 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     exact_made(address, len, false)
 }
 
-/// [`exact`] with the title's bytes put in at the moment the copy is made:
-/// what a descriptor that shows the copy needs before any list has had the
-/// chance to bring it up to date (`crate::descriptor::host` `make_twinned`, a
-/// constant buffer view off the host's 256 bytes). The bytes put in are the
-/// title memory `[address, address + len)` as it is now; a copy already kept
-/// is returned as it is — the lists refresh it, as they do any other.
+/// [`exact`] with the title's bytes put in before the copy is shown: what a
+/// descriptor that shows the copy needs before any list has had the chance to
+/// bring it up to date (`crate::descriptor::host` `make_twinned`, a constant
+/// buffer view off the host's 256 bytes).
+///
+/// The bytes put in are the title memory `[address, address + len)` as it is
+/// now — `len`, the range the caller justified, and no more. The window the
+/// host's 256 round declares past it (`len.next_multiple_of(256)`) is zeroed
+/// in the copy: it is in no view the title declared, so it is neither a
+/// neighbour's bytes nor memory a read may depend on being there. A copy
+/// already kept is filled the same way before it is returned: it may have been
+/// made by [`exact`] (a buffer view off its copy's elements), which does not
+/// fill, and a descriptor must not show that copy's uninitialised bytes.
 pub(crate) fn exact_filled(address: u64, len: u64) -> Option<Arc<Shadow>> {
     exact_made(address, len, true)
+}
+
+/// Puts the title memory `[address, address + len)` into the copy's mapping,
+/// and zeros the rest of the 256-rounded window a constant buffer view
+/// declares. Only `len` is the view's own range: reading the rounded tail from
+/// title memory would copy a neighbour's bytes into the descriptor, and would
+/// fail the whole read on a page past the view that is not there.
+fn fill_copy(shadow: &Shadow, address: u64, len: u64) {
+    let filled = len.next_multiple_of(256) as usize;
+    debug_assert_eq!(filled as u64, shadow.width(), "the copy's buffer is not its 256-rounded window");
+    // (The lock a refresh of this copy writes the mapping under: what shaders
+    // of a submission running beside this one put back is not torn by this.)
+    let _merging = shadow.merging.write().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the copy's own mapping, `len.next_multiple_of(256)` bytes,
+    // mapped on both sides; `read_into` reads the title memory at `address`
+    // into its first `len`.
+    unsafe {
+        let data = std::slice::from_raw_parts_mut(shadow.data, filled);
+        crate::host::read_into(address as *const u8, &mut data[..len as usize]);
+        data[len as usize..].fill(0);
+    }
 }
 
 fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
@@ -8153,6 +8181,12 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
     if let Some((shadow, used)) = map.get_mut(&(address, len)) {
         *used = now;
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+        if fill {
+            // A copy this key already has may have been made by `exact`
+            // (fill = false): a descriptor over it would show a fresh
+            // buffer's bytes until a list refreshed it, so fill it here too.
+            fill_copy(shadow, address, len);
+        }
         return Some(shadow.clone());
     }
     if map.len() >= MANY {
@@ -8166,20 +8200,10 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    if fill {
-        // The copy's whole allocation, not only the view's `len`: a constant
-        // buffer view's `SizeInBytes` is rounded up to 256, and what lies
-        // between must be the title's bytes (or zeros, for memory that is not
-        // there) rather than a fresh buffer's uninitialised bytes.
-        let filled = len.next_multiple_of(256);
-        // SAFETY: the copy's own mapping: `len.next_multiple_of(256)` bytes,
-        // mapped on both sides; `read_into` reads the title memory there (and
-        // zeros what is not mapped).
-        unsafe {
-            crate::host::read_into(address as *const u8, std::slice::from_raw_parts_mut(data, filled as usize));
-        }
-    }
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    if fill {
+        fill_copy(&shadow, address, len);
+    }
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
