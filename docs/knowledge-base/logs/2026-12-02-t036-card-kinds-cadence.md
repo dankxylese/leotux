@@ -1,0 +1,83 @@
+# T036: the declaration compare block is a five-second drain, not a rate
+
+The host's `Meter::frame` makes the frame-rate line when a second has passed
+(`host.rs:10853`, `10990`-region) and sets `five = self.logged.elapsed() >= 5 s`
+(`host.rs:10878`). Every per-frame number on the five-second block is that
+line's `frames` divided into counters — correct only for counters drained on the
+same line. `CARD_KINDS` is not one of them: `card_kinds()` (`shadow.rs:570`)
+swaps all six counters to zero at `host.rs:11091`, inside the `five` block, and
+`per_kind(i) = kinds[i] / frames` (`host.rs:11094`) divides a five-second
+accumulation by one second's frames. So "card compare by declaration: per frame
+129,052 pieces (8,457.6 MB)" is a total over four to seven meter lines divided
+by the frames of the last of them. It is not a rate and no divisor recovers one:
+the drain covers a variable number of lines (a 5 s check on its own clock), and
+the denominator is one line, which can be a stalled second.
+
+Two neighbouring card counters are sound and stay: `card_stats()`
+(`shadow.rs:584`) is called at `host.rs:10984`, before the `if !five` gate, so
+it drains every meter line and its `per frame:` figures (`host.rs:11073`) are
+genuine rates — printed, however, only on the five-second line. `CARD_PASSES`
+(`host.rs:10925`) likewise drains and prints every second. That is where the
+run91 every-line 33,587 pieces comes from, and why the 80,736-piece heap share
+T007 derived from the declaration block could not be a per-frame quantity.
+
+`scripts/frame_budget.py` had no way to know: `COMPARE_RE` matched the line,
+`compare.whole_*`/`precise_*` became ordinary `last30` medians, they appeared in
+the text report beside real per-frame medians and in the two-trace delta table.
+Nothing in the output said the four numbers had a different basis.
+
+## The regression, at the test boundary
+
+`tests/test_frame_budget.py` gained two tests and the contract text they enforce.
+
+- `test_09_declaration_compare_drains_are_not_per_frame` builds one meter line
+  per ~1 s and puts the declaration and `CARD_STATS` lines on a measured drain
+  cadence, windows `[7, 5, 5, 5]`, with the third drain landing on a 3-frame
+  stall. The every-line rate is 700 whole + 30 precise pieces a frame (`730` on
+  the `CARD_STATS` line); the drain prints `[4950, 3877, 14233, 3500]`, median
+  `4413.5`. Dividing that by five gives `882.7`, 21% off the true rate, so the
+  test both requires the raw totals to survive verbatim and rejects any fixed
+  5/1 (or 5 s / 1 s) quotient on a `compare.`/`card.` series.
+- `test_10_a_drained_compare_total_cannot_decide_a_comparison` runs two traces
+  with the same per-frame rate and different cadences (`[5, 5, 7, 5]`, drained
+  medians `4413.5` vs `3823.0`, 15% apart) and requires the drained series to be
+  absent from `deltas` and `workload`, the every-line `card.pieces_compared`
+  delta to be zero, and the verdict to stay `matched-workload`.
+
+The test prints the arithmetic it expects from the rate and the windows, so it
+never re-uses the tool's own numbers to judge the tool.
+
+## What the parser fix must do
+
+1. `compare.<term>` keeps its four series and its raw values, in file order,
+   under scope `drained.last30`, each record carrying `"per_frame": false` and
+   `drain_frame_samples` (meter lines per drain, measured; `0` for adjacent
+   drains). Its text line says "not per frame". Never rescaled.
+2. `card.pieces_compared[per_frame.last30]` is parsed from the `CARD_STATS`
+   line (`host copies in the card's memory: ... per frame: ... pieces compared
+   on the card, ...`), `"per_frame": true`: the only per-frame compare basis.
+3. `comparison_report` drops every record whose `per_frame` is false from both
+   `deltas` and `workload`; the verdict inputs are unchanged, so draws,
+   submissions, title-copy and checked-MB gates behave exactly as before.
+4. Nothing in Rust changes. T036 is measurement-only: the separate findings
+   that `card_stats()` throws away four of every five drains and that
+   `CARD_PASSES` divides by one line's frames are recorded here for whoever
+   wants the whole five seconds, not fixed in this ticket.
+
+Because the series is now labelled, `compare.whole_*` values from earlier
+reports (run84…run92) cannot support a percentage share of frame time or a
+KEEP/REVERT verdict; they are totals over an unknown number of meter lines.
+Run91's declaration block has to be rederived from `CARD_STATS` or left to
+T008's class census.
+
+## Red, then resume
+
+    python -I tests/test_frame_budget.py                       # all ten tests
+    python -I tests/test_frame_budget.py -v FrameBudgetTests.test_09_declaration_compare_drains_are_not_per_frame
+    python -m compileall -q tests/test_frame_budget.py
+    python -I tests/test_ci_registration.py                    # the file is still selected
+
+On the unfixed parser `9`, `10`, and the four tests whose scope moved with the
+contract (`03`, `06`, `07`, `08`) fail — six failures, every one of them the
+cadence, and `01`, `02`, `04`, `05` still pass, so the RED is attributable.
+`TODO.md` and `scripts/frame_budget.py` are untouched by this step.
