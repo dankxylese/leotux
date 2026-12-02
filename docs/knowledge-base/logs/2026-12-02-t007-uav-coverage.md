@@ -45,15 +45,18 @@ in as well.
   end the only floor the evidence gives is the 1 MiB that admits a declaration to
   the counter (16 pieces); a joined span can cost anything up to the copy's full
   2,784, since `whole` is `to >= end` on the joined span and a span may start
-  mid-copy. The frame's every-line count of compared pieces is 45,101 at its
+  mid-copy. The frame's per-frame CARD_STATS count of compared pieces (drained
+every meter tick, printed on the five-second lines) is 45,101 at its
   largest in any sampled line of run91 (48,578 in run89), and the product exceeds
   that — which is itself the proof that the bound cannot be read as a measurement.
 - **No share of the frame is quotable.** CARD_KINDS (drained inside the
-  five-second gate) and CARD_STATS[2] (drained every line) have the same
+  five-second gate) and CARD_STATS[2] (drained every meter tick, printed on the
+five-second lines) have the same
   increments but different drain cadences and a frame count reset per line. Their
   ratio, `CARD_KINDS[0] / CARD_STATS[2]` (whole-buffer-declared pieces against
-  compared pieces), runs 1.00–19.16 (run91, median 4.58 over twelve windows) and
-  1.15–13.21 (run89, median 5.09 over nineteen). CARD_KINDS is wrong as a
+  compared pieces), runs 1.00–19.16 (run91, median 4.58 over the twelve windows
+  with CARD_KINDS[0] > 0) and 1.15–13.21 (run89, median 5.09 over the nineteen
+  such windows). CARD_KINDS is wrong as a
   per-frame rate by construction, since its counter spans five seconds and its
   divisor is one line. The repeated pin at 41,918–41,922 in run91 and
   41,843–41,924 in run89 is not interpreted as an accumulation, heap share or
@@ -100,8 +103,8 @@ not read it as MTBUF coverage.
   relative sizes — each a five-second accumulation over one line's frames, neither
   the raw drain nor a valid rate. The quoted ratio is `CARD_KINDS[0] /
   CARD_STATS[2]`, whole-buffer-declared pieces against compared pieces.
-- The every-line `CARD_STATS[2]` figure is the only per-frame compare-total
-  candidate. Its repeated sampled pin at 41,918–41,922 in run91 and
+- The per-frame `CARD_STATS[2]` figure (drained every meter tick, printed on the
+  five-second lines) is the only per-frame compare-total candidate. Its repeated sampled pin at 41,918–41,922 in run91 and
   41,843–41,924 in run89 is reported without treating it as a capacity limit or
   the heap's share.
 - The declaration rate is a `wide_write` count taken on **one ~1 s line**: `log_blame`
@@ -119,7 +122,11 @@ Runtime net-GPU validation for a journal belongs to T018; the CPU-side cycle of
 T005/T021/T006 is untouched, and a GPU journal does not replace it — a shader
 write still reaches title memory through the fetch and the landing.
 
-## Pending
+## Review and close
 
-- Orchestrator: T007 stays open in `TODO.md` until this revision is re-reviewed;
+- Fresh independent review at `a8cb631` passed with no blocking findings and
+  re-derived every load-bearing figure. Its five remaining wording nits are
+  folded into this close commit: CARD_STATS' drain/print cadence, the blame-
+  line scope, the non-negative removal-bound condition, the data-window
+  predicate, and the "attributed" qualifier. T007 is ready to merge and close;
   T008 stays conditional on its two censuses.

@@ -22,8 +22,8 @@ range of a megabyte or more either run's log names. Each is a window of the copy
 whose own length the log does not record: never more than the copy's 2,784
 pieces, never less than the 1 MiB the counter's filter admits. Together they are
 worth up to **80,736 pieces of declared span a frame (5,291 MB)** — but that is a
-**pre-join upper bound, not the compare's cost**: the frame's own every-line count
-of compared pieces is 45,101 at its largest in any sampled line of run91 (48,578
+**pre-join upper bound, not the compare's cost**: the frame's per-frame CARD_STATS count of compared pieces
+(drained every meter tick, printed on the five-second lines) is 45,101 at its largest in any sampled line of run91 (48,578
 in run89), and the per-declaration census cannot be divided by it (§1.1). What
 shaders actually write there is measured only as a floor: the menu-inclusive
 median over all sampled lines is **1.56 MB fetched back a frame** in run91 (3.42
@@ -73,8 +73,8 @@ compare's cost:
    one submission are joined into one span before a compare is built
    (`host.rs:5170-5182`), so a plan may hash the copy once for several
    declarations. How many ranges the 29 declarations become is not in any trace.
-2. **The every-line counter contradicts the product.** The number of pieces the
-   compare actually takes is printed every line (`host copies in the card's
+2. **The per-frame counter contradicts the product.** CARD_STATS drains every
+   meter tick and prints on the five-second lines (`host copies in the card's
    memory`, `CARD_STATS[2]`): in run91 its largest value in any sampled line is
    **45,101** (48,578 in run89) and it pins at **41,918–41,922** in run91 and
    **41,843–41,924** in run89. 80,736 is 1.8× that.
@@ -82,9 +82,9 @@ compare's cost:
 So 80,736 pieces / 5,291 MB is an **upper bound on the key's declared span, not
 a measurement of what the compare hashes**, and it cannot be divided by a
 per-frame total to give a share (§1.1). What it does establish is the object: one
-allocation, the only one of a megabyte or more, declared decades of times a frame
-in windows of a megabyte or more, against a frame whose entire compare is on the
-order of 10⁴ pieces.
+allocation, the only ≥1 MiB range the blame lines name, declared decades of times
+a frame in windows of a megabyte or more, against a frame whose entire compare is
+on the order of 10⁴ pieces.
 
 Three independent sources say the same thing, and the last of them names the
 join that makes a declaration unlike a compare pass:
@@ -130,8 +130,9 @@ Four consequences fix this ticket's language:
 - the ratio quoted above is `CARD_KINDS[0] / CARD_STATS[2]`: pieces under
   whole-buffer declarations against pieces compared, not left-out declarations
   against declared ones. T036 formalizes this drained, non-comparable basis;
-- the every-line `CARD_STATS[2]` figure is the only candidate for a per-frame
-  total, so **the key's share of the frame's compare is unmeasured**;
+- the per-frame `CARD_STATS[2]` figure (drained every meter tick, printed on the
+  five-second lines) is the compare-total basis, so **the key's share of the
+  frame's compare is unmeasured**;
 - the repeated sampled pin at 41,918–41,922 in run91 and 41,843–41,924 in run89
   is not interpreted as a capacity ceiling, an accumulation, or the heap's share.
 
@@ -242,7 +243,7 @@ set `whole = true` when that span reaches the copy's end (`host.rs:5200`), which
 is why the census calls the first bucket "whole-buffer" while it measures
 "reaches the end". So a pass that binds a view of the whole heap and stores four
 bytes into it declares 2,784 pieces — the ceiling, not a measurement. The
-measured declarations are the 29.0 a frame of the blame line: each is a window of
+attributed declarations are the 29.0 a frame of the blame line: each is a window of
 at least a megabyte, at an offset the trace does not record, so each costs
 somewhere between 16 and 2,784 pieces and the 29 together cannot exceed 80,736 —
 before the per-submission join, which is what the compare actually pays.
@@ -305,7 +306,7 @@ Two measured quantities bracket it, and no third one closes the bracket:
 | declarations of ≥1 MiB covering the heap's waited-on address | 29.0 | 17.6 | blame line (one ~1 s line) |
 | declared span of those declarations (ceiling) | **80,736 pieces, 5,291 MB** | **48,998 pieces, 3,211 MB** | 29.0 (17.6) × 2,784 |
 | one joined span, if the declarations merge (floor) | ≥ 16 pieces, ≤ 2,784 (174 MiB) | same | the counter's 1 MiB filter; the copy's span |
-| pieces the frame's compare actually took | largest sampled line 45,101 (pin 41,918–41,922) | largest sampled line 48,578 (pin 41,843–41,924) | `CARD_STATS[2]`, every line |
+| pieces the frame's compare actually took | largest sampled line 45,101 (pin 41,918–41,922) | largest sampled line 48,578 (pin 41,843–41,924) | `CARD_STATS[2]`, drained every tick, printed at five seconds |
 | bytes **fetched back** for the key, a floor on what was written | 1.56 MB, ≈24 pieces' worth (menu-inclusive median; max 5.00 MB) | 3.42 MB, ≈52 pieces' worth (menu-inclusive median; max 5.41 MB) | `traffic`, per copy |
 | distinct pieces fetched for it over a ~5 s window | 124.5 (median), 165 (max) | 126 (median), 158 (max) | same, windows with data |
 
@@ -323,9 +324,10 @@ pieces the shaders really stored — that set is larger than the fetched set,
 because a store that leaves the bytes as they were is never fetched and nothing
 in either trace counts written-but-identical pieces. So for a key span of S
 pieces the compare cannot end up below **≈24 pieces' worth (run91) / ≈52
-(run89)**, and the pieces a journal removes are **at most S − 24 (S − 52)** — an
-upper bound worth
-nothing until S is counted, because S is itself only bracketed, 16 to 80,736. The
+(run89)**. Where S ≥ 24 (run91) or S ≥ 52 (run89), the pieces a journal removes
+are at most S minus that floor; below it, this arithmetic gives no non-negative
+removal bound. The upper bound is worth nothing until S is counted, because S is
+itself only bracketed, 16 to 80,736. The
 *size* of the reduction and its share of the frame are both unmeasured:
 
 - the key cannot compare fewer than the **≈24 pieces' worth of bytes (run91)** /
@@ -347,7 +349,7 @@ the shape of what does land is measured and is dominated by single dwords —
 as dwords` (run91, all copies). The only figure on record for what the compare
 costs the card is `5f775e49`'s: **5–10 ms of the card's frame at 41,919 pieces
 (2.56 GiB)**, in a lighter trace — and note that its 41,919 is the same order as
-run91's every-line pin, which is corroboration that a frame's compare is on the
+run91's CARD_STATS pin, which is corroboration that a frame's compare is on the
 order of 10⁴ pieces and not 10⁵. Scaling those milliseconds to run91's workload
 is an **extrapolation across workloads**, not a measurement; run91's own card
 clock line cannot attribute the compare.
@@ -493,7 +495,7 @@ established that.
    workload's.
 6. **This allocation's share of the fetched pieces.** `traffic` is per copy and
    does separate the heap (124.5 distinct pieces a window with data in run91, 126
-   in run89), but the every-line compare counters are not keyed by range, so how
+   in run89), but the per-frame compare counters are not keyed by range, so how
    much of the frame's compare and of its fetches this heap owns cannot be read.
 
 ## 9. Limits
