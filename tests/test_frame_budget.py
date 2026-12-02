@@ -56,14 +56,15 @@ Scopes (exact names):
                                            title_copies_mb, checked_mb, guard_faults
   compare.<term>[drained.last30]           whole_pieces, whole_mb, precise_pieces,
                                            precise_mb — NOT per frame, see below
-  card.pieces_compared[per_frame.last30]   the every-line CARD_STATS basis, per frame
+  card.pieces_compared[per_frame.last30]   the every-tick CARD_STATS drain, per frame
 
 Cadence (T036, pinned): the host drains CARD_KINDS ("card compare by
 declaration") only on its five-second line, and divides that five-second total
 by the frames of the last ~1 s meter line. The four numbers on that line are
-therefore totals over a 4..7 meter-line drain divided by one line's frame count
-(one line may be a 3-frame stall), so they are not rates and no fixed divisor
--- 5, or 5 s / 1 s, or the run's mean fps -- recovers the per-frame value.
+therefore totals over a drain of as few as 3 and as many as 7 meter lines
+(3-5 in run91/run92), divided by one line's frame count (one line may be a
+3-frame stall), so they are not rates and no fixed divisor -- 5, or 5 s / 1 s,
+or the run's mean fps -- recovers the per-frame value.
   compare.<term>[drained.last30]
       The printed totals verbatim, in file order: never rescaled. The record
       carries "per_frame": false and "drain_frame_samples": [K, ...], the
@@ -74,10 +75,10 @@ therefore totals over a 4..7 meter-line drain divided by one line's frame count
       Anything rederived from a historical compare.whole_* value (a share of
       frame time, a percentage, a keep/revert verdict) is not evidence.
   card.pieces_compared[per_frame.last30]
-      From the every-line "host copies in the card's memory: ... per frame:
+      From the "host copies in the card's memory: ... per frame:
       ... pieces compared on the card, ..." line (CARD_STATS), which the host
-      drains on every meter line: the only per-frame compare basis in the
-      report. "per_frame": true.
+      drains on every meter tick but prints only on the five-second line:
+      the only per-frame compare basis in the report. "per_frame": true.
 
 Statistics (pinned): median = statistics.median; p90 = sorted[int(0.9*(n-1))].
 
@@ -87,10 +88,11 @@ Clock rows before the first frame sample are counted in
 trace.dropped_before_first_fps and dropped. No timestamp or block join.
 
 Text mode (no --json) must print, verbatim, one line per metric using the scope
-labels above, plus these three definition literals:
+labels above, plus these four definition literals:
   "p90 = sorted[int(0.9*(n-1))]"
   "busy_ms = frame_ms*busy_pct/100"
   "pair = latest preceding FPS"
+  "drained = per_frame false: totals over meter lines, never a rate"
 and is byte-identical between two runs over the same input.
 
 Fixtures are generated inline from literals; no game log is committed and no
@@ -113,7 +115,7 @@ WORLD_SCOPE = "world.draws>=500"
 PAIRED_ALL = "paired.latest_fps.all"
 PAIRED_LAST20 = "paired.latest_fps.last20"
 DRAINED_SCOPE = "drained.last30"      # over a 5 s drain of meter lines, not a frame
-PER_FRAME_SCOPE = "per_frame.last30"  # the every-line CARD_STATS basis
+PER_FRAME_SCOPE = "per_frame.last30"  # the every-tick CARD_STATS drain basis
 
 # The recorded run84 frame samples: (fps, ms/frame, draws/frame). Numbers only,
 # taken from the documented baseline so the all/world anchors are pinned.
@@ -288,11 +290,11 @@ def compare_line(whole_pieces, whole_mb, precise_pieces, precise_mb, index=0):
 
 def card_stats_line(pieces, ranges=120, sent_mb="45.9", fetched=5,
                     fetched_mb="0.3", index=0):
-    """The every-line CARD_STATS line: its numbers are already per frame.
+    """CARD_STATS, drained every tick but printed only at five seconds.
 
-    ``card_stats()`` drains on every meter line and divides by that line's
-    frames, so "pieces compared on the card" here is a rate, unlike the
-    five-second CARD_KINDS block above.
+    ``card_stats()`` drains on every meter tick and divides by that tick's
+    frames, so "pieces compared on the card" is a rate even though this text
+    appears only on the five-second line, unlike the CARD_KINDS block above.
     """
     message = (
         "host copies in the card's memory: 1200 copies 3200 MB, their bytes "
@@ -335,13 +337,13 @@ DECOYS = [
 #
 # One meter line per ~1 s, and the host's five-second line lands after a
 # variable number of them: the 5 s check is on its own clock (>= 1 s per line,
-# >= 5 s per block), so a block covers 4..7 lines, and one of those seconds can
+# >= 5 s per block), so a block covers 3..7 lines, and one of those seconds can
 # be a stall. Each line compares CARD_WHOLE_PER_FRAME pieces under whole-buffer
 # declarations and CARD_PRECISE_PER_FRAME under precise spans -- a rate that
 # does not change between the two traces.
 CARD_WHOLE_PER_FRAME = 700
 CARD_PRECISE_PER_FRAME = 30
-# What the every-line CARD_STATS counter says: both kinds together, per frame.
+# What the every-tick CARD_STATS drain says: both kinds together, per frame.
 CARD_STATS_PER_FRAME = CARD_WHOLE_PER_FRAME + CARD_PRECISE_PER_FRAME
 
 # (frames reported by each ~1 s line, 0-based indices of the five-second lines)
@@ -611,6 +613,10 @@ class FrameBudgetTests(unittest.TestCase):
                  (submissions + 1.0, title_copies + 100, checked_mb + 500))):
             lines.append(copystat_line("%.1f" % subs, copies, "3.9",
                                        "%.1f" % checked, 350, index=10 + i))
+        # Keep the compare-delta assertion non-vacuous: one drained block and
+        # one every-tick CARD_STATS drain on each side, with a real zero delta.
+        lines.append(compare_line(133436, "8744.9", 76, "5.0", index=20))
+        lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=21))
         return self.trace(name, lines)
 
     def test_06_comparison_deltas_ratios_and_verdict(self):
@@ -641,6 +647,11 @@ class FrameBudgetTests(unittest.TestCase):
             with self.subTest(delta=name):
                 keys = [key for key in delta if key.startswith("%s[" % name)]
                 self.assertTrue(keys, "no delta for %s in %s" % (name, sorted(delta)))
+        card_key = next(key for key in delta
+                        if key.startswith("card.pieces_compared["))
+        self.assertIsNotNone(delta[card_key]["delta"],
+                             "CARD_STATS must produce a measured delta, not null")
+        self.assertAlmostEqual(delta[card_key]["delta"], 0.0, places=2)
         # A five-second drain is not a change: the series is still reported on
         # each side, never offered for comparison (T036).
         self.assertEqual(
@@ -832,7 +843,7 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertIn("drained", key)
 
         # A fixed 5/1 (or 5 s / 1 s) rescale is not the rate either. The fixture
-        # is built so the printed median / 5 misses the true every-line rate,
+        # is built so the printed median / 5 misses the true every-tick rate,
         # and the tool must not put such a quotient on any compare/card series.
         rescaled = statistics.median(expected["whole_pieces"]) / 5.0
         self.assertGreater(abs(rescaled - CARD_STATS_PER_FRAME),
@@ -849,7 +860,7 @@ class FrameBudgetTests(unittest.TestCase):
                 "%s is the drained total divided by five, not a measurement"
                 % metric_name)
 
-        # The every-line CARD_STATS basis is the per-frame one.
+        # The every-tick CARD_STATS drain is the per-frame basis.
         every = metric(report, "card.pieces_compared", PER_FRAME_SCOPE)
         self.assertEqual(every["n"], len(expected["windows"]))
         self.assertAlmostEqual(every["median"], CARD_STATS_PER_FRAME, places=2)
@@ -866,6 +877,11 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertIn("drained", line)
         self.assertIn("not per frame", line.lower(),
                       "the text line must say it is not a rate: %r" % line)
+        self.assertIn("drain(s)", line,
+                      "the count is drains, not the meter lines in one drain")
+        self.assertIn("meter lines", line)
+        self.assertNotIn("line(s)", line,
+                         "ambiguous line(s) wording can be read as a rate")
 
     def test_10_a_drained_compare_total_cannot_decide_a_comparison(self):
         old, old_expected = self.card_cadence_trace("cadence-old.log",
@@ -890,7 +906,7 @@ class FrameBudgetTests(unittest.TestCase):
         every = [key for key in delta if key.startswith("card.pieces_compared[")]
         self.assertTrue(every, "no per-frame compare delta in %s" % sorted(delta))
         self.assertAlmostEqual(delta[every[0]]["delta"], 0.00, places=2,
-                               msg="the every-line rate did not change")
+                               msg="the every-tick rate did not change")
 
         self.assertEqual(
             set(comparison["workload"]),
@@ -931,6 +947,23 @@ class FrameBudgetTests(unittest.TestCase):
         every = metric(report, "card.pieces_compared", PER_FRAME_SCOPE)
         self.assertIs(every.get("per_frame"), True)
         self.assertEqual(every["median"], CARD_STATS_PER_FRAME)
+
+    def test_12_trailing_ticks_and_capture_start_stay_outside_the_drain(self):
+        # A capture may begin part-way through a drain. The first window reports
+        # only ticks present in the capture; ticks after the final drain belong
+        # to no completed drain and must not be assigned to the previous one.
+        lines = [clock_line("35.0", 50, "20.0", index=i) for i in range(3)]
+        lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=3))
+        lines.append(compare_line(129052, "8457.6", 132, "8.6", index=3))
+        lines.append(frame_line("10.0", "100.0", 3000, index=3))
+        lines.extend(clock_line("35.0", 50, "20.0", index=i) for i in (4, 5))
+        path = self.trace("cadence-truncated.log", lines)
+        report = self.report(path, "--json")
+
+        self.assertEqual(report["trace"]["clock_samples"], 5)
+        self.assertEqual(report["trace"]["fps_samples"], 1)
+        drained = metric(report, "compare.whole_pieces", DRAINED_SCOPE)
+        self.assertEqual(drained["drain_frame_samples"], [3])
 
 
 if __name__ == "__main__":
