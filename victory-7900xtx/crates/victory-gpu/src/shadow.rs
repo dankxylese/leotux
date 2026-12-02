@@ -6991,6 +6991,22 @@ impl Shadow {
         }
     }
 
+    /// Whether a fetch of `len` bytes at offset `at` of this copy may be
+    /// recorded of the copy's card side: the guard on every
+    /// `CopyBufferRegion` a relay fetch records (`host.rs:5587`), which fails
+    /// rather than queue a read that is not there.
+    ///
+    /// Bounded by the copy's own length here. What may be read of the card
+    /// side is `card_hash_size()` — the copy's length raised to the card
+    /// compare's 16-byte step, and never past the buffer — and with
+    /// `VICTORY_FETCH_CHECK` the extents fetched are the hashes' own
+    /// (`card_hashed`), which reach that step on the last piece of a copy
+    /// whose length is not a multiple of 16: 1..15 bytes past this bound
+    /// (T038; run93, 4 bytes on a copy of 0xB585AC).
+    pub(crate) fn fetch_fits(&self, at: u64, len: u64) -> bool {
+        at + len <= self.len
+    }
+
     /// The walls trace (`crate::host::walls_trace`): a piece of `fetched`
     /// bytes of this copy came back from the card and `written` of them
     /// went into title memory. Summed per buffer and logged once a frame:

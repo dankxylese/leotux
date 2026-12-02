@@ -5584,8 +5584,8 @@ impl Host {
                         // `at` is an offset in the copy: a region that leaves
                         // the card's buffer reads memory that is not there (a
                         // page fault in the queue, not a wrong wall).
-                        let size = shadow.span().1;
-                        if at as u64 + len as u64 > size {
+                        if !shadow.fetch_fits(at as u64, len as u64) {
+                            let size = shadow.span().1;
                             fail(format_args!(
                                 "a fetch of {len} bytes at {at} reads past the copy's {size} (VICTORY_RELAY=1)"
                             ));
