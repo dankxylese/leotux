@@ -1531,6 +1531,264 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
     out
 }
 
+/// The range index T011 puts beside [`CARDED`], and the seam it must keep.
+/// These tests are written against the functions `send_copied` goes through,
+/// not against a model of them: `CardedNear::reaching` selects, `sends`
+/// subtracts `pending` and clamps, and `carded_near` is the pair with the
+/// counters.
+/// (First committed red on `0981039d`: the interface did not exist yet, so
+/// the RED was the compiler's, as with the T021 counter tests, `9f2a58a2`.)
+#[cfg(test)]
+mod carded_near_tests {
+    use super::{CardedNear, Shadow, card_near_stats, carded, carded_copies, carded_near, carded_reset, outside, sends};
+    use std::sync::Arc;
+
+    /// A copy of `len` bytes of title memory at `start`, with a card side.
+    /// The room its CPU side maps stays alive with the returned vector.
+    fn copy_at(start: usize, len: usize) -> (Arc<Shadow>, Vec<u8>) {
+        let mut room = vec![0u8; len];
+        let shadow = Shadow::unbacked(start as u64, room.as_mut_ptr(), len as u64, true);
+        (shadow, room)
+    }
+
+    fn ids(selected: &[Arc<Shadow>]) -> Vec<u64> {
+        selected.iter().map(|s| s.id).collect()
+    }
+
+    fn sent_ids(sent: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<u64> {
+        sent.iter().map(|(s, _)| s.id).collect()
+    }
+
+    fn spans(sent: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<Vec<(usize, usize)>> {
+        sent.iter().map(|(_, ranges)| ranges.clone()).collect()
+    }
+
+    /// One global test at a time: `CARDED`, `TOUCHED` and the counters belong
+    /// to the process, and `carded_reset` drains them. The sparse-walk
+    /// fixtures require the same (`sparse_walk_tests`).
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        carded_reset();
+        held
+    }
+
+    /// A fixed pseudo-random sequence, so a failing query is reproducible.
+    fn next(seed: &mut u64) -> usize {
+        *seed = (*seed).wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (*seed >> 33) as usize
+    }
+
+    /// A request outside every copy reaches none, a request that only touches
+    /// a copy's edge does not overlap it, and an empty request reaches
+    /// nothing. This is the prefilter the whole ticket exists for.
+    #[test]
+    fn disjoint_copies_are_not_reached() {
+        let (a, _a) = copy_at(0x1_0000, 0x2000);
+        let (b, _b) = copy_at(0x4_0000, 0x2000);
+        let mut near = CardedNear::default();
+        near.insert(&a);
+        near.insert(&b);
+        assert!(near.reaching(0x3_0000, 0x3_1000).is_empty(), "a request in the gap reaches nothing");
+        assert!(near.reaching(0x0_8000, 0x1_0000).is_empty(), "a request ending where a copy starts does not overlap it");
+        assert!(near.reaching(0x1_2000, 0x1_4000).is_empty(), "a request starting where a copy ends does not overlap it");
+        assert!(near.reaching(0x6_0000, 0x6_1000).is_empty(), "a request past the last copy reaches nothing");
+        assert!(near.reaching(0x2_0000, 0x2_0000).is_empty(), "an empty request reaches nothing");
+        assert_eq!(ids(&near.reaching(0x1_1000, 0x1_1800)), vec![a.id], "a request inside one copy reaches exactly it");
+    }
+
+    /// Every overlapping copy is sent to, each once, even when one copy
+    /// crosses the index's internal blocks and several copies nest: the
+    /// copies' own order, their own clamped spans, and no fourth copy.
+    #[test]
+    fn an_overlapping_request_reaches_every_copy_once() {
+        let (a, _a) = copy_at(0x0ff0_0000, 0x20_0000); // across two blocks
+        let (b, _b) = copy_at(0x0fff_8000, 0x1_0000); // inside a
+        let (c, _c) = copy_at(0x1000_4000, 0xc000); // inside a, past b
+        let (d, _d) = copy_at(0x2000_0000, 0x1000); // apart
+        let mut near = CardedNear::default();
+        for shadow in [&a, &b, &c, &d] {
+            near.insert(shadow);
+        }
+        let (from, to) = (0x0fff_0000, 0x1001_0000);
+        let sent = sends(near.reaching(from, to), from, to);
+        assert_eq!(sent_ids(&sent), vec![a.id, b.id, c.id], "a, b and c, once each, in carding order; d never");
+        assert_eq!(
+            spans(&sent),
+            vec![
+                vec![(0x0fff_0000, 0x1001_0000)],
+                vec![(0x0fff_8000, 0x1000_8000)],
+                vec![(0x1000_4000, 0x1001_0000)],
+            ],
+            "each copy's span is cut to the request and to itself"
+        );
+    }
+
+    /// The index may visit entries in block order, but the result is the
+    /// order the copies were carded, not the order their starts fall in.
+    #[test]
+    fn the_order_is_the_order_they_were_carded() {
+        let (first, _first) = copy_at(0x9000_0000, 0x1000);
+        let (second, _second) = copy_at(0x8000_0000, 0x1000);
+        let (third, _third) = copy_at(0x7000_0000, 0x1000);
+        let mut near = CardedNear::default();
+        for shadow in [&first, &second, &third] {
+            near.insert(shadow);
+        }
+        assert_eq!(
+            ids(&near.reaching(0x6fff_0000, 0x9000_1000)),
+            vec![first.id, second.id, third.id],
+            "descending starts, ascending carding order"
+        );
+    }
+
+    /// `pending` is subtracted after selection: a partly pending copy sends
+    /// only what is outside the pending ranges, and a copy whose whole
+    /// clamped span is pending sends nothing at all.
+    #[test]
+    fn pending_ranges_are_left_out() {
+        let (a, _a) = copy_at(0x1000_0000, 0x1000);
+        *a.pending.lock().unwrap_or_else(|e| e.into_inner()) = vec![(0x1000_0400, 0x1000_0600)];
+        let sent = sends(vec![a.clone()], 0x1000_0000, 0x1000_1000);
+        assert_eq!(
+            spans(&sent),
+            vec![vec![(0x1000_0000, 0x1000_0400), (0x1000_0600, 0x1000_1000)]],
+            "the pending range is the hole"
+        );
+        let (b, _b) = copy_at(0x2000_0000, 0x1000);
+        *b.pending.lock().unwrap_or_else(|e| e.into_inner()) = vec![(0x2000_0000, 0x2000_1000)];
+        assert!(sends(vec![b], 0x2000_0000, 0x2000_1000).is_empty(), "a fully pending copy sends nothing");
+        let (c, _c) = copy_at(0x3000_0000, 0x1000);
+        *c.pending.lock().unwrap_or_else(|e| e.into_inner()) =
+            vec![(0x3000_0800, 0x3000_0c00), (0x2fff_f000, 0x3000_0200)];
+        assert_eq!(
+            spans(&sends(vec![c], 0x3000_0000, 0x3000_1000)),
+            vec![vec![(0x3000_0200, 0x3000_0800), (0x3000_0c00, 0x3000_1000)]],
+            "pending ranges outside the request are clipped, and the list need not be sorted"
+        );
+    }
+
+    /// A copy whose `Weak` has no strong side is not reached; pruning removes
+    /// its index entry, keeps the live entries, and does not disturb the order
+    /// of the ones that remain (including one carded after the prune).
+    ///
+    /// The dead entry is `Weak::new()` rather than a dropped `Arc`: a test
+    /// copy's COM pointers are fake and `Shadow::unbacked` leaks its `Arc` so
+    /// their release is never called. The index sees the same failed upgrade
+    /// either way.
+    #[test]
+    fn teardown_drops_the_dead_and_keeps_the_live() {
+        let (b, _b) = copy_at(0x2000_0000, 0x1000);
+        let mut near = CardedNear::default();
+        near.insert(&b);
+        near.insert_expired(0x1000_0000, 0x1000_1000);
+        assert_eq!(ids(&near.reaching(0x0fff_0000, 0x3000_0000)), vec![b.id], "the dead copy is not reached");
+        assert_eq!(near.prune_dead(), 1, "one entry was dead");
+        assert_eq!(near.len(), 1, "the live entry stays");
+        assert_eq!(ids(&near.reaching(0x0fff_0000, 0x3000_0000)), vec![b.id], "and is still reached");
+        let (c, _c) = copy_at(0x3000_0000, 0x1000);
+        near.insert(&c);
+        assert_eq!(ids(&near.reaching(0x0fff_0000, 0x4000_0000)), vec![b.id, c.id], "the order survives the prune");
+        assert_eq!(near.prune_dead(), 0, "nothing left to prune");
+    }
+
+    /// A disjoint request visits nothing, so the counters stay at zero; an
+    /// overlapping request counts the copies it reached apart from the ones
+    /// that had bytes to copy, and reading the counters drains them.
+    #[test]
+    fn disjoint_requests_visit_nothing_and_visited_is_counted_apart_from_copied() {
+        let _alone = alone();
+        let (a, _a) = copy_at(0x10_0000, 0x1_0000);
+        let (b, _b) = copy_at(0x30_0000, 0x1_0000);
+        carded(&a);
+        carded(&b);
+        assert!(carded_near(0x20_0000, 0x20_1000).is_empty(), "a request in the gap reaches nothing");
+        assert_eq!(card_near_stats(), [0, 0], "visited and copied both stay at zero");
+        *b.pending.lock().unwrap_or_else(|e| e.into_inner()) = vec![(0x30_0000, 0x31_0000)];
+        let sent = carded_near(0x10_8000, 0x31_1000);
+        assert_eq!(sent_ids(&sent), vec![a.id], "b is fully pending and copies nothing");
+        assert_eq!(spans(&sent), vec![vec![(0x10_8000, 0x11_0000)]], "a's span is cut to the request");
+        assert_eq!(card_near_stats(), [2, 1], "a and b were visited, only a was copied");
+        assert!(carded_near(0x80_0000, 0x80_1000).is_empty(), "a later disjoint request adds nothing");
+        assert_eq!(card_near_stats(), [0, 0], "the reader drained the counters");
+    }
+
+    /// The oracle is the old full walk: `carded_copies` and the old clamp and
+    /// `outside` expression. For 64 deterministic requests the indexed seam
+    /// must reach the same copies, with the same spans, in the same order, and
+    /// report the same visited/copied counts. At least one request must reach
+    /// fewer copies than the full list, so an index that returns everything
+    /// cannot pass.
+    #[test]
+    fn no_request_misses_a_copy_the_full_walk_reaches() {
+        let _alone = alone();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut rooms = Vec::new();
+        let mut shadows = Vec::new();
+        for i in 0..64 {
+            let start = 0x1000_0000 + (next(&mut seed) % 0x400) * 0x1_0000;
+            let len = 0x1000 + next(&mut seed) % 0x2_0000;
+            let (shadow, room) = copy_at(start, len);
+            if i % 3 == 0 {
+                let from = start + len / 4;
+                let to = start + len / 2;
+                *shadow.pending.lock().unwrap_or_else(|e| e.into_inner()) = vec![(from, to)];
+            }
+            carded(&shadow);
+            shadows.push(shadow);
+            rooms.push(room);
+        }
+        let (mut expected_visited, mut expected_copied) = (0u64, 0u64);
+        let (mut seen_visited, mut seen_copied) = (0u64, 0u64);
+        let mut narrowed = false;
+        for _ in 0..64 {
+            let from = 0x0f00_0000 + next(&mut seed) % 0x800_0000;
+            let len = 0x1000 + next(&mut seed) % 0x40_0000;
+            let all = carded_copies();
+            let mut oracle_ids = Vec::new();
+            let mut oracle_spans = Vec::new();
+            let (mut visited, mut copied) = (0u64, 0u64);
+            for shadow in &all {
+                let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+                let (a, b) = (from.max(start), (from + len).min(end));
+                if a >= b {
+                    continue;
+                }
+                visited += 1;
+                let busy: Vec<(usize, usize)> = shadow
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .copied()
+                    .filter(|&(x, y)| x < b && y > a)
+                    .collect();
+                let ranges = outside(a, b, busy);
+                if !ranges.is_empty() {
+                    copied += 1;
+                    oracle_ids.push(shadow.id);
+                    oracle_spans.push(ranges);
+                }
+            }
+            let sent = carded_near(from, len);
+            assert_eq!(sent_ids(&sent), oracle_ids, "request {from:#x}+{len:#x}: the copies reached");
+            assert_eq!(spans(&sent), oracle_spans, "request {from:#x}+{len:#x}: the spans sent");
+            let stats = card_near_stats();
+            assert_eq!(stats, [visited, copied], "request {from:#x}+{len:#x}: visited and copied");
+            seen_visited += stats[0];
+            seen_copied += stats[1];
+            expected_visited += visited;
+            expected_copied += copied;
+            if visited < all.len() as u64 {
+                narrowed = true;
+            }
+        }
+        assert!(narrowed, "at least one request must reach fewer copies than the full carded list");
+        assert_eq!((seen_visited, seen_copied), (expected_visited, expected_copied), "the counters add up");
+        assert_eq!(card_near_stats(), [0, 0], "one more read drains what the last request added");
+    }
+}
+
 #[cfg(test)]
 mod relay_tests {
     use super::{Flights, changed_runs, merge_piece, outside};
