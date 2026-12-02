@@ -148,11 +148,28 @@ x86_64-pc-windows-msvc` for the lib and for `--tests` under the pinned 1.98.1
 toolchain, exit 0 with no new warnings (three pre-existing dead-code warnings in
 `draw.rs`/`list.rs`/`watch.rs`, five in the test build, none in the new code).
 
-## Pending
+## Orchestrator GREEN, full gate and mutations
 
-- Measured at `44cd879d`: B1, B2a and B2c RED; F1 and B2b GREEN as guards; the
-  existing four green. Production for B1/B2 is the commit after the tests-only
-  ones.
-- Expected after the fix: the three REDs turn green (B1's slot shows the title's
-  bytes with no refresh; B2a's padding is zero; B2c's padding dword reads 0),
-  F1 and B2b stay green, and the four existing tests stay green.
+At production `4a5a2271`, the focused host-backed gate is **7/7 CBV tests and
+2/2 exact-fill tests passing**. B1 shows the rewritten title bytes with no
+refresh; both padding tests read zeros; the F1 cap and uncommitted-tail guards
+stay green. The restored-tree focused gate passes again after the mutations.
+
+The full prefixed serial gate is **548 passed, 3 failed, 42 ignored** (593
+total). The three failures are exactly the recorded runner-exposure baseline:
+`views_are_made_beside_the_heap_and_copied_in`,
+`a_fresh_table_holds_the_half_views_past_its_range_starts`, and
+`sites_are_not_written_into_the_source_tree`. No new failure appears; this is a
+baseline comparison, not a claim that the prefixed full suite is green.
+
+Two independent mutations at `4a5a2271` fail at the intended assertions:
+
+1. Removing only the cache-hit `fill_copy` makes B1 read `[0, 0, 0, 0]` instead
+   of the title's rewritten dwords (`mutation1-4a5a2271-no-fill-on-hit.log`).
+2. Reading the rounded tail and removing its zeroing makes both B2a and B2c
+   read the title's neighbours again
+   (`mutation2-4a5a2271-rounded-tail-{shadow,cbv}.log`).
+
+The original file hash was restored and verified after each mutation. The final
+gate is two fresh descriptor-lifecycle reviews of the exact branch HEAD; no game
+launch or runtime performance claim has been made.
