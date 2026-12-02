@@ -1,0 +1,220 @@
+# T039: the epoch premise lapse, and the provenance that names it
+
+Lane state: **tests-ready** (design → seams → tests; no production provenance behaviour).
+
+Branch `leotux-t039-epoch-clear-provenance`, worktree
+`worktrees/t039-epoch-clear-provenance`, base `2aca0f88` (T034+T035+T010+T037, no
+T038). Runtime tree `victory-7900xtx`. Inputs read in full:
+`leonida-reviews/t039-run96-epoch-dig.md` and `t039-run96-epoch-verify.md`, the
+second superseding the first on site enumeration, fixture shape and lock safety;
+trace `run-dirs/leotux-t034/run96-t034-t037-guard-trace.log` (ERROR `15655`, last
+epoch line `15836`).
+
+## 1. What the event is
+
+Run96's one whole-span disagreement is `epoch_compare`'s `clean && !walk` branch
+and nothing else. At the copy's take the answer is clean: the journal's
+summaries are all `<= since` **and** every block of the 64-block span is
+`PUBLISHED` (`untouched_in`, `watch.rs:2977-2990`). Between that read and the
+walk, one block of the span stopped being published — `published()` is
+`light() && PUBLISHED.all(first,last) && !BESIDE.any(first,last)`
+(`watch.rs:2798-2804`), one `Acquire` word for the span, so this was a real bit
+transition and not a torn read. The walk refused at its first leg
+(`watch.rs:1965-1967`); the other three legs are excluded (`verify` §1.2).
+
+The journal never moved: `written` is insert-only (`watch.rs:123`), and
+`clean == true` at the take already bounds `written[page] <= since` for every
+page of the span, because `summarise` raises the region, piece and block
+entries at the same asking as the note. So `page=0x0 written_at=0`
+(`first_write_after` = `None`, unrepresentable as a note: askings start at 1)
+is a statement about the *premise*, not a note.
+
+**The cause is unattributed, not benign.** There are 20 production
+`PUBLISHED.clear` sites (`verify` §2), not the dig's three, and the guard
+records that would separate them (`protected`/`clean`/`opened`/`desynced`) are
+non-atomic members of `Guards`, readable only under a shard's lock. One of the
+candidates is the T035 hazard itself in miniature (a fault-open clears the bit
+before the give-back and the note only comes at the next asking), so the honest
+label is *caught before stale bytes; cause unattributed*.
+
+The gate stays as it is: zero disagreements, `Shadow::epoch_clean_at`'s
+fail-closed return (`shadow.rs:5252-5256`) unchanged, the event still counted in
+`EPOCH[4]/[6]`. What is wrong is only the *declaration* — "an answer omitted a
+write the journal had" (`watch.rs:2950-2957`, `3074`) does not describe it.
+
+## 2. What the final production behaviour must be (not implemented here)
+
+1. **Capture the words at the existing reads, not a third read.** `published()`
+   gets one implementation with an optional capture, preserving its exact order
+   and short-circuit (`PUBLISHED` word first, then `BESIDE`). The capture goes
+   to a thread-local (the same thread runs `nothing_new_in` → `epoch_compare`),
+   so the decision's loads are the report's evidence. `light()` is captured as
+   itself rather than pretended. Recommended shape: `Bits::all`/`Bits::any`
+   grow siblings that also return the word they failed on
+   (`all_word`/`any_word`, `all`/`any` delegating) — same loads, same order,
+   same answer; no extra load.
+   *A later read must not be used.* By the time `epoch_compare` runs the span
+   can be republished by the next asking (`publish`, `watch.rs:2620-2634`), and
+   a scan there would sometimes print "nothing was wrong" for a block that
+   refused the walk.
+2. **A lock-free last-clear marker, written by every clear.** One relaxed store
+   per clear at all 20 sites, through one helper `unpublish(block, why)`, into
+   `CLEARED[block % CLEARED_SLOTS]` holding `(block, why)` in one word. A slot
+   that holds another block's mark is reported `clear=unknown`, never with that
+   block's reason (`PUT`'s modulo aliasing is fine for a count, not for an
+   attribution). No lock: a clear is legal under held notes; that is why this
+   is the substitute for reading `Guards` state at `epoch_compare`, which would
+   take a shard lock under the copy's notes mutex — a new edge in the lock
+   graph, held across a `VirtualProtect`, for a line of log text.
+3. **The existing rare line carries the provenance, additively.** Inside the
+   existing gate (`all <= 64 || all.is_power_of_two()`, `watch.rs:3064`), reusing
+   the `first_write_after` already computed (no second journal acquisition):
+   `class=premise|note`, `block=`, the captured `published_at_walk`/
+   `beside_at_walk` words, `unpublished=N`/`beside=M` of the span, and
+   `clear=<site>|unknown|none`. The declared meaning of the counter widens to
+   "an answer was withheld because the span stopped being provably clean
+   between the two reads — a note, or a lapse of the premise (a bit)".
+   Untouched: `EPOCH[4]/[6]`, no third decision read, no second counter that
+   lets the gate pass with a premise lapse present, no T006 collector change,
+   no refresh-decision change, no moving events out of `EPOCH[4]/[6]`.
+
+## 3. What this lane puts in the tree, and why none of it changes behaviour
+
+Three preparatory commits, then the tests. **No marker is stored, no word is
+captured, no report is built, no log field is added** at this handoff.
+
+**C1 (this commit) — the design and the site table.**
+
+**C2 — `watch: name every PUBLISHED clear's reason (T039)`.** A `Why` enum and
+`unpublish(block, why)`, and the 20 production `PUBLISHED.clear(x)` sites
+replaced by `unpublish(x, Why::…)`. `unpublish`'s body is
+`PUBLISHED.clear(block)` — the same `SeqCst` `fetch_and` on the same piece,
+in the same position in each site's own order, takes no lock, and reads
+nothing. The reason is carried and **discarded**: the parameter is `_why`.
+This is a rename, not a behaviour: it exists so that "every clear site
+records a marker" is a property one grep can check (`PUBLISHED.clear(` must
+appear only inside `unpublish` and the tests), and so the implementation's
+diff is the one store inside `unpublish` rather than twenty edits.
+Why each site gets a distinct reason: 5459 re-clears a block 5436 just
+cleared, so a shared reason would let a refused give-back read as an ordinary
+one; 2598 and 2629 are `put_beside`'s set-then-clear and `publish`'s
+conservative clear, which are different events; the four remap family sites
+and the three handler fallbacks are live in this run's configuration
+(`VICTORY_PROTECT_OFFLOCK=1`) and must not be lumped together.
+
+**C3 — `watch: T039 test seams and provenance contract, inert`.** Test-only
+seams and the read-side contract the tests compile against:
+
+- `arm_window_clear(block, why)` / `arm_window_beside(block)` /
+  `window_clear_in_test()` — the clear that lands in the verifier's window,
+  made by the production helper `unpublish` (a clear takes no lock, so it is
+  legal on the `held: Some` path; unlike `arm_window_note` it is **not**
+  guarded by `held.is_none()`, which exists only because a note takes the
+  journal's write lock).
+- `arm_window_republish(block)` / `window_republish_in_test()` — the next
+  asking's `publish` of the block, made between the walk and the comparison.
+  This is the seam that makes "the report must not re-read the bits" a test
+  rather than a comment.
+- `Shadow::epoch_clean_at_held_in_test(from,to,since,took)` — the private
+  `epoch_clean_at` with `held: Some(&self.copied)`, the path
+  `Shadow::nothing_new` reaches (`shadow.rs:5099`). Without it a seam that
+  copied the note's `held.is_none()` guard would never be exercised.
+- The read-side contract: `Why`, `CLEARED_SLOTS`, `last_clear(block)` (returns
+  `LastClear::None` — nothing stores a mark yet), `Class`, `Word`,
+  `LastClear`, `EpochReport`, and `epoch_report_in_test()` reading a
+  thread-local `epoch_compare` does not write yet (so it returns `None`).
+  The items a production build has no use for carry
+  `cfg_attr(not(test), allow(dead_code))`; the attribute goes when the
+  capture lands.
+
+**C4 — the tests and the commands.** Nothing else.
+
+At this handoff the tree has: no marker store, no `published()` capture, no
+report, no new log field, no counter change, no new lock, no third decision
+read, `epoch_clean_at`'s fail-closed return byte-identical, `EPOCH[4]/[6]`
+untouched, T006's collector untouched.
+
+## 4. The tests
+
+All in `watch::whole_span_verifier_tests`, serial (process-global `EPOCH`,
+`PUBLISHED`, `BESIDE`, the shared 4 MiB fixture address), counters as deltas.
+The copy is a real `Shadow::unbacked`, the answer is the real
+`Shadow::epoch_clean_at` (`_in_test`, and `_held_in_test`), the reads are the
+real `untouched_since` / `nothing_new` / `epoch_compare`, and every window is
+made by production code (`unpublish`, `PUBLISHED.set`, `Journal::note`) — no
+dropped answer and no mocked outcome.
+
+| # | test | what it pins |
+|---|---|---|
+| T1 | `a_clear_in_the_window_is_reported_as_a_premise_lapse_at_its_block` | run96 through the real method on the 1-block fixture: `!answer`, `EPOCH[2]/[4]/[6] +1`, `EPOCH[0]/[1]` unchanged, `first_write_after == None`, and the report saying `class=premise`, `block`, `unpublished=[block]`, `clear=By(Why::FaultOpen)` |
+| T2 | `a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block` | the real span shape: 64 blocks at a word boundary, all published, **no note** beyond the one that grew the summaries, clear at block 37 in the window. `unpublished == [first+37]` exactly, `block == Some(first+37)`, the captured `PUBLISHED` word has bit 37 clear, `beside` was never read (short-circuit). A report that checks the span's first word, its first block, or all-but-one without naming the block fails |
+| T3 | `a_landing_beside_in_the_window_is_reported_as_beside_and_not_as_an_unpublished_block` | the `BESIDE` variant: `unpublished == []`, `beside_blocks == [first+37]`, the captured `BESIDE` word carries bit 37, `clear=By(Why::Beside)`. Distinguished from T2 in every field — the dig's "same signature is the finding" is what must stop being true |
+| T4 | `a_republish_before_the_report_does_not_falsify_the_words_the_walk_read` | the clear in the window, then `PUBLISHED.set` between the walk and the comparison, asserted to have taken (`published(span, span+64*BLOCK)` true before the report is read). The report still says `unpublished=[37]` and `block=37`: it reports the words its decision read, not a later instant's. A report built from a second read fails here and nowhere else |
+| T5 | `the_last_clear_marker_names_its_site_or_unknown_but_never_another_blocks` | table-driven over `Why::ALL`: `unpublish(block, why)` → `last_clear(block) == By(why)`, with the site names pairwise distinct; an unmarked block reads `None`; and two blocks that share a slot (`block`, `block + CLEARED_SLOTS`) with the second cleared over the first must read `Unknown` at the first, never the second's reason |
+| T6 | the two existing controls, **unchanged** | `a_span_whose_block_is_cleared_before_the_read_is_not_a_disagreement` (clear before the read: both reads agree, `EPOCH[4]/[6]` delta 0) and `a_whole_span_answer_is_shipped_when_both_opinions_agree` (no write in the window: shipped, `EPOCH[0]/[1]` move). They prove the new seam fires only when armed, and that the new reporting path does not turn an agreeing pair into a disagreement |
+| T7 | `a_clear_in_the_window_reaches_the_path_that_holds_the_copys_notes` | the `held: Some` path: the clear still lands, the answer is still withheld, and the report names the block and `clear=By(Why::ApplyRuns)`. An implementation that copies `if held.is_none()` around the clear leaves the span published, the walk agrees, and the answer is shipped — this is the only test that can see that |
+| T8 | `a_note_in_the_window_is_reported_as_a_note_and_not_a_premise_lapse` | the other class: the existing note seam in the same window, `first_write_after` is `Some`, `class=Note`. Without it a report could label every refusal `premise` and every test above would still pass |
+
+Rejected, deliberately: the one-block free-function fixture (it never calls
+`Shadow::epoch_clean_at` and passes with the production ordering broken);
+`unguard_blocks` on the fake title address (host-dependent
+`VirtualProtect`/`desynced` state on a shared fixture); any `Guards` shard or
+journal-*write* lock inside `epoch_compare`; `since = 0` (short-circuits before
+any comparison); and `unguard_blocks`'s refusal branch as a fixture.
+
+## 5. The commands, and what RED looks like
+
+From `victory-7900xtx/`, normal diag Windows-target serial environment:
+
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::a_clear_in_the_window_is_reported_as_a_premise_lapse_at_its_block
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::a_landing_beside_in_the_window_is_reported_as_beside_and_not_as_an_unpublished_block
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::a_republish_before_the_report_does_not_falsify_the_words_the_walk_read
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::the_last_clear_marker_names_its_site_or_unknown_but_never_another_blocks
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::a_clear_in_the_window_reaches_the_path_that_holds_the_copys_notes
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::a_note_in_the_window_is_reported_as_a_note_and_not_a_premise_lapse
+
+Controls (must stay green at this same commit):
+
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::a_span_whose_block_is_cleared_before_the_read_is_not_a_disagreement
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::a_whole_span_answer_is_shipped_when_both_opinions_agree
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::whole_span_verifier_tests::a_whole_span_answer_is_not_shipped_after_its_second_opinion_disagrees
+
+Predicted RED at this commit, for each of T1–T4, T7, T8: the mechanism
+assertions pass (`!answer`, the counters, `first_write_after`) and the test
+fails at the report assertion, because `epoch_report_in_test()` returns `None`:
+
+    the verifier made no provenance report for the refusal: epoch_compare neither
+    captures the words its decision read nor classifies the lapse (T039)
+
+T5 fails at its first assertion, `last_clear` returning `LastClear::None` for a
+block a clear has just marked, because no mark is stored:
+
+    the marker at a block names the site that cleared it: FaultTold
+
+Both are assertion failures of the feature that is missing — not compile
+failures and not setup errors. The test binary installs no tracing subscriber,
+so no formatted `epoch_compare` line appears in the RED log; the report is the
+evidence, not a log string.
+
+## 6. Not in this lane
+
+No game launch, no Windows-target test run, no cargo invocation here. No
+production provenance: no marker store, no capture, no report, no new field on
+the line, no counter split, no third read, no lock. No edit to
+`Shadow::epoch_clean_at`'s fail-closed return, to `EPOCH[4]/[6]`, to T006's
+collector, or to any refresh decision. The next phase is the one store in
+`unpublish`, the capture in `published()`, the report in `epoch_compare`, and
+the added fields on the existing line — measured against these tests.
+
+## 7. Commits
+
+| commit | what | behaviour |
+|---|---|---|
+| `1dd7f5c` | this design and the site table | none (docs) |
+| `43836b9` | `Why`, `unpublish`, the 20 sites | none: same clear, reason discarded |
+| `71d4f2d` | test seams and the inert contract | none: `#[cfg(test)]`, or returns nothing |
+| `5b1f8a2` | T1–T8 and this section | tests only |
+
+State: **tests-ready**. Orchestrator runs RED, then this lane resumes for the
+implementation.
