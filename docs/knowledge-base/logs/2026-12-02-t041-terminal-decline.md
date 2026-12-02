@@ -1,7 +1,8 @@
 # T041 — the terminal record of a write the guards decline: contract and tests
 
-Lane state: **contract and tests landed, contract arithmetic corrected after measurement,
-production call sites not written.** Worktree `worktrees/t041-terminal-decline`, branch
+Lane state: **production landed** — contract, tests, and the five call sites with the
+unconditional line. Nothing is merged; the two decline tests were RED at `d32ec02c` and by
+their assertions read green from `32b2c28d` (this lane ran no `cargo test`). Worktree `worktrees/t041-terminal-decline`, branch
 `leotux-t041-terminal-decline`, base `86de421b` (the run99 candidate), issue
 `docs/knowledge-base/TODO.md` at master `8d77c5b`. Nothing is merged. This lane ran no
 `cargo test`: the RED and the contract test's first failure were **measured by the
@@ -40,7 +41,9 @@ this log.
 | `71200cb9` | the contract test, two decline tests (RED) and one taken-write control | none: tests only |
 | `d32ec02c` | this log, before measurement | none |
 | `4bd0037b` | **the contract's page/offset arithmetic**, after the measured failure of §5.2 | none: `Terminal::line` only, no call site |
-| this commit | this log's measured outcome (§5.1-§5.2) | none |
+| `2b632166` | this log's measured outcome (§5.1-§5.2) | none |
+| `32b2c28d` | **production**: `terminal_decline`, the five call sites, the loop's pass and last-open state | one `warn!` a decline; no decision, counter or protection touched |
+| this commit | §8, the production section | none |
 
 Every commit is on `origin/leotux-t041-terminal-decline`.
 
@@ -289,7 +292,7 @@ suite. `git diff --check` clean on both commits.
    loop was in (`1` here) with `opened`/`refused` from `open_fault`; `FallbackRefused` and
    `Tail` pass `3` when the loop ran out. A call site that passes a constant would make the
    dig's `break` case indistinguishable from an exhausted loop, and 4.2's `loops = 1` would
-   fail — which is the test doing its job.
+   fail — which is the test doing its job. (Landed so: §8's table.)
 2. **Take the record at the return, not at the decision.** On the tail path `came_back` runs
    *before* the return and can itself open the block (in which case there is no decline and
    no record); what the record reads is therefore the state at the return. `opened` and
@@ -319,14 +322,100 @@ suite. `git diff --check` clean on both commits.
    check which one a number is before drawing a conclusion from its alignment; §5.2 is what
    the other way round cost this lane.
 
-## 8. Not in this lane
+## 8. Production (`32b2c28d`)
 
-No call site, no `tracing` line, no switch, no new counter, no change to `Fault`/`Taken`, no
-change to any resume or protection decision, no fault-book window change, no fixture for a
-gate the existing seams cannot build, no game, Wine, `cargo test` or container run, no FPS
-claim, and no edit to the shared `TODO.md`.
+`terminal_decline` (`watch.rs:8251`) is `terminal_at`, the line printed, and the handler's
+answer — `EXCEPTION_CONTINUE_SEARCH` — so every call site is `return terminal_decline(…)`
+and the decision around it is byte for byte what it was. Five sites, one per return:
 
-## 9. Files touched
+| site | line | gate | loops | opened / refused |
+|---|---|---|---|---|
+| not a write AV | 7765 | `NotWrite` | 0 | 0 / false |
+| this thread holds a shard | 7782 | `UnderLock` | 0 | 0 / false |
+| refused give-back, all-view repair failed | 7846 | `EveryViewRefused` | the loop's pass | that pass's `opened`, `refused` |
+| the `desynced` fallback's all-view repair failed | 7991 | `FallbackRefused` | the pass the loop ended on | the last open's |
+| the tail, after `came_back` | 8003 | `Tail` | the pass the loop ended on (3 when it ran out) | the last open's |
 
-`victory-7900xtx/crates/victory-gpu/src/watch.rs` (the contract at `8010-8265`, the tests at
-`13683-13901` of `71200cb9`) and this log. Nothing else.
+Three details of the accounting, because the record is only worth what they are:
+
+* **The pass.** `passes` is a `u8` beside the loop, incremented at its top: 3 when all three
+  passed and opened nothing, the pass it `break`ed on otherwise. That is what makes the dig's
+  "handed back but not at the fault's address" (`Tail`, `loops < 3`, `opened > 0`)
+  distinguishable from an exhausted loop (`Tail`, `loops = 3`, `opened = 0`) — the two states
+  that end at the same return and that run99's region shape cannot separate.
+* **`opened` / `refused` after the loop.** The loop's own tuple is scoped to the pass, so the
+  last pass's two answers are kept in `opened_last` / `refused_last` for the two sites after
+  it. Nothing reads them to choose; the freeze is the record's.
+* **`Tail` after `came_back`.** The record is taken in the `None` arm *after* `came_back`'s
+  answer, so `opened = 0` there means "the loop's last open brought nothing back", not
+  "nothing was tried": `came_back`'s own attempt is not that count and, when it succeeds, the
+  arm is not reached at all.
+
+`UnderLock` reads none of the shards' sets: `terminal_at` answers `Marks::default()` for that
+gate instead of trying, so `marks.known` is false **by construction**. The gate exists for a
+thread inside the guards, where nothing may be read of them — and a `try_lock` that happened
+to succeed from a *different* shard would say something the record cannot act on and the next
+reader would over-read. That record does read the census (for `elsewhere` and the region
+walk) while the thread holds a shard, which is the order `passed_over` already takes under the
+same lock in `apply_runs`; no new lock order is introduced, and nothing waits.
+
+Nothing else moved. The three resume returns are untouched (7807, 7848, 7970 — a resume is no
+decline and records nothing); `open_fault`, `open_every_view`, `came_back`,
+`came_back_with_record` and `journal_write` keep their order and their answers; no protection,
+counter, refresh or journal state is written; the shard is only ever `try_lock`ed and no
+`Held` is made; nothing of `crate::faultbook` is read or written, so the record is
+independent of its window and of `VICTORY_FAULT_BOOK*`; and no store is skipped
+(`titlewrite::store` is where it was, on the guarded path only). The inert phase's ten
+`#[cfg_attr(not(test), allow(dead_code))]` attributes are gone, since every item is used now.
+`install`'s `use` list lost `EXCEPTION_CONTINUE_SEARCH`: the helper is the one place that
+names it.
+
+**One consequence, by design.** The handler cannot know whether the process will survive a
+decline, so a decline the title's own handler then answers (`skip_null_faults`, a store
+through a small pointer) prints too — `gate=tail`, `at` small, `marks` all false, the walk's
+`regions_any` false. Nothing is deduplicated or rate-limited: the line before the end is the
+one that was fatal, and a filter that hid an earlier one could hide it too. A run's log is
+read for the last `gate=` line.
+
+### 8.1 What the tests read now
+
+Unchanged assertions, and the values production must produce (§4.2, §4.3):
+
+* `every_view_refused_decline_leaves_one_terminal_record` (`assert_eq!` at `watch.rs:13814`):
+  `Some(Gate::EveryViewRefused)`, one record, `loops = 1`, `opened = 0`, `refused = true`,
+  `!writable`, `!bit`, `!in_flight`, `marks.known`, `!protected`, `!clean`, `desynced`,
+  `regions_any && !regions_all`.
+* `an_unbookmarked_read_only_view_decline_leaves_one_terminal_record` (`:13869`):
+  `Some(Gate::Tail)`, one record, `loops = 3`, `opened = 0`, `refused = false`, `!writable`,
+  `!bit`, `!in_flight`, every `Marks` membership false with `known`, `regions_any &&
+  !regions_all`, `elsewhere = 0`.
+* `a_taken_write_leaves_no_terminal_record` and the contract test: unchanged, green.
+
+Not run here: the RED-to-GREEN transition is the orchestrator's measurement, as before.
+
+### 8.2 Compile evidence
+
+    cargo check -p victory-gpu --lib --tests --locked --target x86_64-pc-windows-msvc --profile diag --features diagnostics
+
+at `32b2c28d`: `Finished` in 13.15 s, exit 0. The lib build has the tree's one warning
+(`draw.rs`), the lib-test build two (`host/card_steps.rs`'s `forget` and the same `draw`
+one) — **none from `watch.rs`**, and none of the contract's items is unused any more.
+
+## 9. Not in this lane
+
+No switch (the record is unconditional), no new guard or journal counter, no change to
+`Fault`/`Taken` or to any resume, protection, refresh or journal decision, no fault-book
+window change, no store skip, no fixture for a gate the existing seams cannot build, and no
+assertion on the record of `UnderLock` or `FallbackRefused`: `a_write_is_declined_on_a_thread_that_holds_the_guards`
+already reaches `under-lock` and now leaves a record with `marks.known = false`, but nothing
+checks it — a one-line addition there would pin the rule, and it is not this commit's (the
+brief forbids editing the RED tests, and that test is a control). `NotWrite` has no in-process
+rescue that a test could use (`DecliningProbe` answers write faults only, so a read decline
+would end the test process), and `FallbackRefused` needs an aliased page (§7.4-§7.5). No game,
+Wine, `cargo test` or container run, no FPS claim, and no edit to the shared `TODO.md`.
+
+## 10. Files touched
+
+`victory-7900xtx/crates/victory-gpu/src/watch.rs` only: the contract (`Gate`/`Marks`/`Terminal`
+and the helpers), the five call sites in `on_write` (`7765-8003`) and the tests, all as of
+`32b2c28d`; and this log. Nothing else.
