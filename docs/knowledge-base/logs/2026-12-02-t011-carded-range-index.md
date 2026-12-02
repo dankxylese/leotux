@@ -140,3 +140,22 @@ narrowing test must fail) are also the orchestrator's.
    `visited` with the carded count and `copied` with the old path's sends, then
    the last-30 submit-lane median with run84's 4.5 ms.
 3. Only after the A/B update `TODO.md`; this session leaves it untouched.
+
+## Orchestrator gates and mutation
+
+Focused GREEN at `7a1d34cc`: **7 passed, 0 failed**. Full serial Windows gate:
+**549 passed, 0 failed, 42 ignored**. Logs are in
+`run-dirs/review-gates/t011/`.
+
+Two mutation outcomes were distinguished deliberately:
+
+- Replacing only the bucket lookup with an all-entry scan kept the exact
+  overlap filter and passed. That mutation removes the coarse CPU shortcut,
+  but cannot restore the old behavior of upgrading disjoint copies, so a
+  semantic/copied-count failure was not expected.
+- Removing exact overlap filtering as well made `reaching` return disjoint
+  copies and was caught by the tests (exit 101). The code was restored exactly,
+  `git diff --exit-code` was clean, and the focused gate passed again.
+
+Independent review and the runtime A/B remain; this is not a merge or a
+performance claim yet.
