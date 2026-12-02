@@ -237,7 +237,10 @@ the added fields on the existing line — measured against these tests.
 | `534a909e` | this section, state `tests-ready` | none (docs) |
 | `8881ad27` | the ordering import dropped where no counter is read | none (tests) |
 | `e55b6637` | T3 arms the `BESIDE` leg, not an ordinary landing | none (tests) |
-| `57b9b5d8` | T3's doc names the state it arms — **the commit to measure** | none (tests) |
+| `57b9b5d8` | T3's doc names the state it arms — **the last commit that changes code** | none (tests) |
+| `cb405f32` and after | lane-record wording only | none (docs) |
+
+Measure the branch head: everything after `57b9b5d8` is this log.
 
 Files touched, and nothing else: `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
 `victory-7900xtx/crates/victory-gpu/src/shadow.rs`, this log. `git diff --check`
