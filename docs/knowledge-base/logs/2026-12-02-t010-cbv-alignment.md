@@ -135,26 +135,85 @@ trick: `an_oversized_constant_buffer_view_leaves_the_device_alive`.
 
 | Test | What it pins | Today |
 | --- | --- | --- |
-| `an_unaligned_constant_is_viewed_through_an_aligned_copy_of_its_bytes` | CBV at page+0x110 (16-aligned, not 256): the slot must hold a non-null view reading the title's bytes | **fails**: refused, slot null, reads zeros |
-| `an_aligned_constant_is_viewed_where_the_copy_holds_it` | the same view at page+0x100: in place, bytes right | passes (control) |
-| `a_changed_constant_shows_through_the_copy_the_unaligned_slot_shows` | the title refills the same 64 bytes behind the same descriptor; `buffer_copy` names the copy the slot shows and a list refreshes it; the second draw reads the new bytes | **fails**: refused, and `buffer_copy` answers nothing for a constant |
-| `a_large_unaligned_constant_is_copied_no_wider_than_a_shader_can_index` | 128 KiB asked for at page+0x110: the view is the 64 KiB a shader can index, its last dword is the title's, device alive | **fails**: refused |
+| `an_unaligned_constant_is_viewed_through_an_aligned_copy_of_its_bytes` | CBV at page+0x110 (16-aligned, not 256): a descriptor must be made, on a copy that begins with the title's bytes | **fails**: no descriptor at all; the slot keeps the null view and the program reads zeros |
+| `an_aligned_constant_is_viewed_where_the_copy_holds_it` | the same view at page+0x100: made on the copy the slot shows, bytes right | passes (control) |
+| `a_changed_constant_shows_through_the_copy_the_unaligned_slot_shows` | the title refills the same 64 bytes behind the same descriptor; `buffer_copy` names the copy the slot shows and a list refreshes it; the second draw reads the new bytes | **fails**: no descriptor, and `buffer_copy` answers nothing for a constant |
+| `a_large_unaligned_constant_is_copied_no_wider_than_a_shader_can_index` | 128 KiB asked for at page+0x110: the view is the 64 KiB a shader can index, its last dword is the title's, device alive | **fails**: no descriptor |
+
+Each test asserts three things, in this order:
+
+1. **A descriptor at all** — `make` returns `Some`, on a buffer that is not the
+   shadow's and starts on 256 bytes (`copied`). This is the direct
+   descriptor/CBV-location claim; under renderer port 5 the same view is a
+   *null* CBV, so this is also what fails there.
+2. **The descriptor's bytes** — the buffer the descriptor names begins with
+   the title's 16 bytes, read on the CPU (`head_of`; the layer's copies are
+   `shared_buffer`, mapped on both sides). A constant buffer view can only
+   begin on 256 bytes, so a buffer that begins with the view's bytes is a view
+   of exactly them, whatever offset the implementation chose.
+3. **What a shader reads** — the compute read-back, unchanged and not
+   weakened, with a **sentinel** dword the program writes past the ones it
+   reads, so a read-back that shows zeros or the pattern means the program ran.
+
+### Why the first RED was vacuous, and what changed
+
+The first version of these tests began with
+
+```rust
+let Some(host) = host() else { eprintln!(…); return };
+if crate::port_cbv::on() { eprintln!(…); return }
+```
+
+and both are silent passes. The gate's RED ran them under Wine, hit
+`dxgi_factory_EnumAdapterByGpuPreference` **twice** (the one `host()` attempt),
+and finished 4 passed in **0.12 s** — no `HostHeap`, no `D3DCompile`, no
+dispatch. Every test returned before the builder: either `host()` was `None`
+(then only a `tracing::warn!` is logged, which a test binary never prints) or
+`VICTORY_PORT_CBV=1` was in the environment.
+
+That is now impossible to repeat:
+
+- `fixture()` **panics** instead of returning: `"no host D3D12 device was
+  made, … This test needs the host GPU; where host() fails it must fail here
+  rather than pass without looking"`.
+- The read-back asserts its own **sentinel**, so a program that never ran is a
+  failure rather than an answer.
+- Each test prints one diagnostic line — the renderer-port state, the title
+  address, the host copy's address and its remainder past 256, whether a
+  descriptor was made, and the dwords read. libtest shows captured output for a
+  failing test, so the RED log names the path it was on. (The port is not
+  asserted: with `VICTORY_PORT_CBV=1` the same views fail here anyway — the
+  port's `constant_twinned` puts a *null* CBV where the copy belongs — and the
+  line says which mode the run was in.)
 
 Predicted RED (`cargo test --profile diag -p victory-gpu --lib --target
-x86_64-pc-windows-msvc -- --test-threads=1 cbv_alignment_tests`):
-3 failed, 1 passed. The first failure is
+x86_64-pc-windows-msvc -- --test-threads=1 cbv_alignment_tests`), where
+`host()` succeeds and the port is off — 3 failed, 1 passed:
 
 ```
 ---- descriptor::host::cbv_alignment_tests::an_unaligned_constant_is_viewed_through_an_aligned_copy_of_its_bytes ----
-assertion `left == right` failed: the shader does not read the constant buffer's bytes: a null view (false)
-  left: [0, 0, 0, 0]
- right: [2779054148, 2779054149, 2779054150, 2779054151]
+unaligned: the title's bytes at 0x7f…110, the host copy at 0x7f…110 (0x10 past 256); descriptor made: false; the program read [0, 0, 0, 0]
+panicked at …: the constant buffer at 0x7f…110 was refused (its host address is 0x10 past 256): the slot
+keeps the null view made before it, and the program read [0, 0, 0, 0] where the title has [2779054148,
+2779054149, 2779054150, 2779054151]
 ```
 
-with the same zeros for the changed-bytes and 128 KiB tests, and the aligned
-control green in the same run. The whole binary must still build: this commit
-only adds tests and uses production items that already exist (`make`, `Null`,
-`null_make`, `buffer_copy`, `shadow::find`, `shadow::exact`).
+The `a_changed_…` and 128 KiB tests fail the same way; the aligned control is
+green in the same run (its read-back proves the harness reads a CBV).
+
+If the log instead shows `no host D3D12 device was made`, the RED has no
+evidence to give: the gate ran the suite where `host()` fails, which every
+other device test in this crate tolerates by returning. That is a statement
+about the gate, not about T010, and it needs a runner whose D3D12 device is up
+(the title's own environment) rather than a change to these tests.
+
+Nothing in the module returns quietly: it needs `host()` to succeed, and with
+`VICTORY_PORT_CBV=1` it fails on the port's null CBV instead of the default
+path's refusal.
+
+The whole binary still builds: this commit only adds tests and uses production
+items that already exist (`make`, `Null`, `null_make`, `buffer_copy`,
+`shadow::find`), and `cargo check --tests` for the target is clean.
 
 ## Commands
 
@@ -176,11 +235,9 @@ Compile-checked from Linux with the xwin SDK (not a test run):
 `cargo check -p victory-gpu --tests --target x86_64-pc-windows-msvc
 --offline` — clean.
 
-The four tests return early, with an `eprintln!`, when there is no host GPU
-or when `VICTORY_PORT_CBV` is on: everything they assert is what the device
-reads, and the port-5 path builds its CBV differently (below). The gate
-machine has the device; a run without one says so on stdout rather than
-passing silently.
+Nothing in the module returns quietly: it needs `host()` to succeed and
+`VICTORY_PORT_CBV` to be unset, and it says which of the two is missing when
+they are.
 
 ## Not in scope (recorded, not done)
 
