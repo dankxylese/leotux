@@ -7922,18 +7922,23 @@ void main(uint3 id : SV_DispatchThreadID) {{
         );
     }
 
-    /// T010 review F1: `constant_bytes` caps the declared size at 64 KiB and
-    /// then rounds *up past* that cap, so 65535 becomes 65792, and the rescue
-    /// derives `SizeInBytes` from it (`bytes.next_multiple_of(256)`). The host
-    /// removes the device for a constant buffer view wider than 65536.
+    /// T010 review F1, kept as an immediate-GREEN guard: the review's
+    /// arithmetic was wrong. `constant_bytes` caps at 64 KiB and then rounds
+    /// up, but the rounding cannot pass the cap: any declared size at or below
+    /// 65536 rounds to 65536 at most (65536 is itself a multiple of 256 —
+    /// e.g. 65535 → 65536, not 65792). So the rescue's `SizeInBytes`
+    /// (`bytes.next_multiple_of(256)`, with `bytes <= constant_bytes(size)`)
+    /// never exceeds the 65536 D3D12 allows.
     ///
-    /// The claim asserted first — and the one this test is RED on — is the
-    /// justified length the descriptor is built from: `bytes <= 65536`, which
-    /// holds exactly when `bytes.next_multiple_of(256) <= 65536` does. The
-    /// slot's own size word is checked after it where the host's view heap
-    /// holds a D3D12 descriptor (measured at `8e64b470`: it does not here —
-    /// the word is zero, so a non-null-descriptor assertion at that offset is
-    /// not evidence either way and is not made).
+    /// Measured green at `44cd879d`; nothing in `constant_bytes` or the cap
+    /// changes. The claim is asserted as the justified length the descriptor
+    /// is built from — `bytes <= 65536`, exactly equivalent to
+    /// `bytes.next_multiple_of(256) <= 65536` — and the slot's own size word is
+    /// checked after it where the host's view heap holds a D3D12 descriptor
+    /// (measured: it does not here — the word is zero, so a non-null assertion
+    /// at that offset is not evidence either way and is not made). The test
+    /// therefore fails only if a future change makes the 256-rounding of a
+    /// size at or below the cap exceed it.
     #[test]
     fn a_constant_at_the_hosts_cap_is_never_declared_past_it() {
         let host = fixture("a constant at the host's cap");
