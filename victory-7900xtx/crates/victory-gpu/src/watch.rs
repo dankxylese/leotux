@@ -14180,8 +14180,10 @@ mod whole_span_verifier_tests {
         assert_eq!(word & !(1 << 37), u64::MAX, "and every other bit of the span's word was set");
     }
 
-    /// T039 (T3): the other bit — a landing beside the guard, in `put_beside`'s
-    /// order. Its refusal has the same *shape* as a cleared `PUBLISHED` bit
+    /// T039 (T3): the other leg — `BESIDE` set at a block whose `PUBLISHED` bit
+    /// is still set, the state `put_beside` passes through between its two
+    /// loops and the only one in which `published()`'s short-circuit reaches
+    /// the `BESIDE` word. Its refusal has the same *shape* as a cleared bit
     /// (clean, then not published, no note, `page=0x0`), which is exactly why
     /// run96's line could not tell the two apart. The report must: every block
     /// is still published here, and `BESIDE` is what the walk refused on.
