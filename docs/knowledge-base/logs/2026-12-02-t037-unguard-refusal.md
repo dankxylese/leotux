@@ -89,14 +89,58 @@ test remained valid RED at `watch.rs:10459` with the same missing-provenance
 assertion (`red-hardened-unguard-refusal.log`). The new `PROTECTED` premise
 passed before that target assertion.
 
+## Production
+
+`df64708815d4b4ebdc3af4f809b1f9172a0bbb60` (`guards: record a refused unguard
+give-back per block (T037)`), pushed to `origin/leotux-t037-unguard-refusal`:
+`watch.rs` only, 31 added and 2 removed lines, tests unchanged.
+
+Root cause: `unguard_blocks` strips `protected`, `clean` and `PUBLISHED`, calls
+`make_writable(&group)` and discards its answer. A refused give-back leaves a
+block read-only with no entry, no `PROTECTED` bit and no `desynced` record, and
+all three ways `on_write` could take it miss — `open_fault` opens only
+`protected` blocks, the off-lock rescue needs the bit, the fallback needs the
+record — so the store is declined with `EXCEPTION_CONTINUE_SEARCH`.
+
+The fix is inside `unguard_blocks` only, so `views_mapped` (6291),
+`title_memory_regrouped`'s refused set (6882) and `Held::drop`'s cross-shard
+blocks (4103) all inherit it: when the give-back answers false, each block of
+the group is asked (`regions_writable`, 5668) — the same re-ask `open_fault`
+already makes for the same decision (6044-6062) — and only a block that is not
+writable now has `clean` and `PUBLISHED` cleared again and is inserted in
+`Guards::desynced`. A block that did come back is never recorded (a record there
+is one the fallback would take a writable block by, and the success control's
+negative); a block whose regions could not be looked at is recorded, because
+`Regions` answers not-writable for an unknown walk. Nothing of `desynced_block`
+was widened, no title-store skip was added, and `make_writable*`, the success
+path, aliases and title/foreign read-only refusals are unchanged.
+
+Grouped and partial: the aggregate is one bool for the group and cannot become
+per-block records. A false answer after a refused run may still have given
+several blocks back (the per-block retry in `make_writable_with`), so the
+records are made from each block's own state, never from the group's answer.
+
+## Build check on the production commit
+
+```sh
+CARGO_BUILD_JOBS=2 nice -n 19 cargo check --tests -p victory-gpu --locked --target x86_64-pc-windows-msvc --profile diag
+```
+
+exited 0 in 6.89 s with the same 5 pre-existing dead-code/assignment warnings and
+no error, run from `victory-7900xtx` after confirming no active `gta6*` unit and
+no running `cargo`/`rustc` (another lane's `-p victory --bins` build was
+finishing, and was waited for). No test binary, Wine run or game launch was made
+for it, so it is not GREEN evidence.
+
 ## Next gate
 
-The T034+T035 integration
-`2d5c38752d58f6ace952b23523a9c0e18ff827ae` (full serial gate **547/0/42**) is
-merged into this lane at `d040d222`, and `unguard_blocks` there still discards
-`make_writable`'s answer, so the lane's production step is the minimal
-per-block refusal recording in `unguard_blocks`.
-The success path, aliases and foreign/title-owned protections must not change.
-The orchestrator then runs focused GREEN, named negative controls, a targeted
-mutation and the full serial gate before two fresh memory-model reviews.
-No runtime candidate or game launch is authorized by this lane.
+Focused GREEN on `df647088` in the environment and command shape of the RED,
+with the success control and both of T034's tests: the refusal test must pass
+with the record present and the control must stay **1/1** with no record. Then
+the named negative controls, a mutation that removes the new
+`if !make_writable(&group)` branch (the refusal test must go RED at the same
+10459 assertion while the control stays green), the full serial gate (547/0/42
+plus this ticket's pair), and two fresh memory-model reviews. The exact command
+shapes, mutation and residual risks are in
+`/home/manse/.hermes/cache/scratch/t037-production-findings.md`. No runtime
+candidate or game launch is authorized by this lane.
