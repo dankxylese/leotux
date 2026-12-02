@@ -3166,8 +3166,9 @@ pub(crate) fn armed_verify(rate: usize, dropped: Option<usize>) -> ArmedVerify {
 /// bytes, verifications of whole spans and the bytes they walked, disagreements
 /// this line and since the start (an answer was withheld because the span
 /// stopped being provably clean between the two reads: a note the journal had —
-/// `class=note` on the line — or a lapse of the premise, a block that stopped
-/// being published with no note anywhere, `class=premise`; found by the
+/// `class=note` on the line — or a lapse of the premise, the bits refusing with
+/// no note anywhere: a block that stopped being published, or one that landed
+/// beside its guard and is still published — `class=premise`; found by the
 /// whole-span verifier, or by the collection one short of the journal's own
 /// notes), the misses (an answer said more was written than the journal had: no
 /// harm, no win), and — apart from the whole-span counts, so one span checked
@@ -3362,8 +3363,11 @@ pub(crate) fn epoch_sample(start: usize, end: usize) -> bool {
 }
 
 /// Which of the two classes a refusal falls in: a note the journal made after
-/// the copy took the span (run92's), or a lapse of the answer's premise — a
-/// block that stopped being published with no note anywhere (run96's).
+/// the copy took the span (run92's), or a lapse of the answer's premise — the
+/// bits refused with no note anywhere: a block that stopped being published, or
+/// one that landed beside its guard and is still published (run96's). The leg
+/// is not in this name; the report's `published`/`beside`/`unpublished` fields
+/// say which it was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Class {
     Note,
@@ -3442,8 +3446,10 @@ pub(crate) struct EpochReport {
     /// The blocks of the `BESIDE` word it read that have a bit set (empty where
     /// the decision's short-circuit never read it).
     pub beside_blocks: Vec<usize>,
-    /// The one block to name, when exactly one block of the span failed the
-    /// predicate — on either leg: `unpublished` and `beside_blocks` together.
+    /// The one block to name, when exactly one block of the word it read failed
+    /// the predicate — on either leg: `unpublished` and `beside_blocks`
+    /// together. (A span wider than one word reports the first failing word
+    /// only, so a later word's blocks are not named.)
     pub block: Option<usize>,
     /// The last clear recorded at `block`, where one is named. It is the cause
     /// only when the walk refused on `PUBLISHED`: a `BESIDE` leg refusal names
@@ -3600,9 +3606,10 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
                 clear = report.clear.name(),
                 "a refresh's whole-span answer said nothing was written since the copy took it, and its own walk \
                  disagreed: the clean answer is withheld and the ordinary copy is taken. `class=note` is a write the \
-                 journal had (`page`/`written_at`); `class=premise` is a block that stopped being published with no \
-                 note anywhere, which no journal read can explain — the line names that block and the last clear \
-                 recorded there (VICTORY_EPOCH_VERIFY=1)"
+                 journal had (`page`/`written_at`); `class=premise` is no note anywhere — a block that stopped being \
+                 published, or one that landed beside its guard and is still published (`published_at_walk` and \
+                 `beside_at_walk` say which), which no journal read can explain. The line names that block and the \
+                 last clear recorded there (VICTORY_EPOCH_VERIFY=1)"
             );
             #[cfg(test)]
             LAST_REPORT.with(|slot| *slot.borrow_mut() = Some(report));
@@ -3669,8 +3676,8 @@ pub(crate) fn epoch_line(frames: f64) -> String {
     format!(
         "{:.0} spans answered clean ({:.1} MB), {:.1} whole-span verifications over {:.1} MB, {:.1} \
          collection verifications over {:.1} MB; disagreements {:.1} a frame, {} since the start (an \
-         answer withheld: the journal had a note, or a block stopped being published); misses {:.1} a \
-         frame, {} since the start (an answer said more was written than the journal had)",
+         answer withheld: the journal had a note, or a block stopped being published or became beside); \
+         misses {:.1} a frame, {} since the start (an answer said more was written than the journal had)",
         of(0),
         of(1) / 1e6,
         of(2),
