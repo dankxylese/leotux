@@ -7376,9 +7376,79 @@ pub(crate) fn list_views() -> bool {
 /// of it, not what the builder meant. The title memory they view is a page of
 /// the test's own: a copy of memory outside any buffer object is made from the
 /// address itself ([`crate::shadow::find`]), so no title is needed.
+///
+/// Nothing here returns quietly: a fixture that cannot reach the builder
+/// (no host GPU, or `VICTORY_PORT_CBV=1` selecting renderer port 5) fails and
+/// says why. A test that returned would pass, and a vacuous pass is worse than
+/// no test — the reason the rest of this module's neighbours can be run
+/// without a device is not a reason for these to be.
 #[cfg(test)]
 mod cbv_alignment_tests {
     use super::*;
+
+    /// What the test's program writes past the dwords it reads: with it, a
+    /// read-back that shows the sentinel proves the program ran, so a zeros
+    /// answer or a pattern answer means something.
+    const SENTINEL: u32 = 0x5eed_c0de;
+
+    /// The host GPU, without which nothing here can be read back. A test that
+    /// returned instead would pass without looking: the rest of this crate's
+    /// device tests do that, which is why a gate without a device looks green.
+    fn fixture(what: &str) -> &'static crate::host::Host {
+        match host() {
+            Some(host) => host,
+            None => panic!(
+                "{what}: no host D3D12 device was made, so nothing can be read back through the \
+                 constant buffer view. This test needs the host GPU; where `host()` fails it must \
+                 fail here rather than pass without looking"
+            ),
+        }
+    }
+
+    /// The resource the descriptor names. A descriptor refused leaves `None`:
+    /// the slot then holds the null view the test made before it.
+    fn kept_of(made: &Option<Kept>) -> ID3D12Resource {
+        made
+            .as_ref()
+            .and_then(|kept| kept.as_ref())
+            .expect("the descriptor names no resource: the view was refused and the slot left null")
+            .clone()
+    }
+
+    /// [`kept_of`], and the proof that the descriptor names a copy of the
+    /// view's own bytes rather than the title's memory: a different buffer,
+    /// which starts on the host's 256 bytes.
+    fn copied(made: &Option<Kept>, shadow: &crate::shadow::Shadow) -> ID3D12Resource {
+        let kept = kept_of(made);
+        // SAFETY: live buffers.
+        let (base, own) = unsafe { (kept.GetGPUVirtualAddress(), shadow.buffer.GetGPUVirtualAddress()) };
+        assert_eq!(base % 256, 0, "the descriptor names a buffer that does not start on 256 bytes");
+        assert_ne!(
+            windows::core::Interface::as_raw(&kept),
+            windows::core::Interface::as_raw(&shadow.buffer),
+            "the descriptor names the title's memory at {own:#x}, off the host's 256 bytes, not a copy \
+             of the view's bytes"
+        );
+        kept
+    }
+
+    /// The first `len` bytes of the buffer a descriptor names, read on the CPU
+    /// (the layer's copies are made from `shared_buffer`, which is mapped on
+    /// both sides). A constant buffer view can only begin on 256 bytes, so a
+    /// view of a buffer that begins with its bytes is a view of exactly them.
+    fn head_of(resource: &ID3D12Resource, len: usize) -> Vec<u8> {
+        let mut at = std::ptr::null_mut();
+        // SAFETY: a live, CPU-visible host buffer; the mapping is released
+        // before this returns.
+        unsafe {
+            resource.Map(0, None, Some(&mut at)).expect("the descriptor's buffer is CPU-visible");
+            assert!(!at.is_null(), "the descriptor's buffer mapped nothing");
+            let mut bytes = vec![0u8; len];
+            std::ptr::copy_nonoverlapping(at.cast::<u8>(), bytes.as_mut_ptr(), len);
+            resource.Unmap(0, None);
+            bytes
+        }
+    }
 
     /// The title memory these tests view: page-aligned, and as many dwords of
     /// distinct non-zero patterns past it as are asked for.
@@ -7428,7 +7498,8 @@ mod cbv_alignment_tests {
 
     /// The compute program: `slots` dwords of a constant buffer at table 0,
     /// one dword of it into each of `threads` dwords of a buffer at table 1,
-    /// from index `picked`.
+    /// from index `picked`. One dword past those is [`SENTINEL`], written by
+    /// the program alone: the read-back then says whether it ran.
     fn program(slots: u32, threads: u32, picked: &str) -> String {
         format!(
             r#"
@@ -7437,34 +7508,39 @@ cbuffer C : register(b0) {{ uint v[{slots}]; }};
 RWBuffer<uint> out : register(u0);
 [RootSignature(RS)]
 [numthreads({threads}, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {{ out[id.x] = v[{picked}]; }}
+void main(uint3 id : SV_DispatchThreadID) {{
+    out[id.x] = v[{picked}];
+    if (id.x == 0) out[{threads}] = 0x5eedc0de;
+}}
 "#
         )
     }
 
     /// Runs `program` over the heap's constant buffer view in slot 0 and
-    /// returns the `out` dwords it wrote. `refresh` (a copy and the title
-    /// range it holds) is brought up to date on the same list, as a draw's
-    /// does at submission.
+    /// returns the `dwords` it wrote from the view. `refresh` (a copy and the
+    /// title range it holds) is brought up to date on the same list, as a
+    /// draw's does at submission. The sentinel past those dwords must be
+    /// there, or nothing of this is evidence.
     fn read_back(
         host: &'static crate::host::Host,
         heap: &HostHeap,
         source: &str,
-        out: u32,
+        dwords: u32,
         threads: u32,
         refresh: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     ) -> Vec<u32> {
         let code = crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
-        let (out_buffer, to) = host.shared_buffer(u64::from(out) * 4).expect("a buffer");
+        let all = dwords + 1;
+        let (out_buffer, to) = host.shared_buffer(u64::from(all) * 4).expect("a buffer");
         let list = host.new_list().expect("a host list");
         if let Some((copy, address, len)) = &refresh {
             copy.refresh(&list, *address, *len);
         }
         // SAFETY: the shader's own root signature and plain creation calls;
-        // the mapping holds `out` dwords; the views are of live buffers, in
+        // the mapping holds `all` dwords; the views are of live buffers, in
         // slots of `heap`; an open list.
-        unsafe {
-            std::ptr::write_bytes(to, 0xee, out as usize * 4);
+        let read = unsafe {
+            std::ptr::write_bytes(to, 0xee, all as usize * 4);
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
             let pso: ID3D12PipelineState = host
                 .device
@@ -7482,7 +7558,7 @@ void main(uint3 id : SV_DispatchThreadID) {{ out[id.x] = v[{picked}]; }}
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
-                        NumElements: out,
+                        NumElements: all,
                         ..Default::default()
                     },
                 },
@@ -7500,8 +7576,13 @@ void main(uint3 id : SV_DispatchThreadID) {{ out[id.x] = v[{picked}]; }}
             list.close();
             host.execute(&[&list]);
             assert!(host.device.GetDeviceRemovedReason().is_ok(), "the device, after reading the constant buffer");
-            std::slice::from_raw_parts(to.cast::<u32>(), out as usize).to_vec()
-        }
+            std::slice::from_raw_parts(to.cast::<u32>(), all as usize).to_vec()
+        };
+        assert_eq!(
+            read[dwords as usize], SENTINEL,
+            "the test's program did not run: the buffer still holds what it was filled with"
+        );
+        read[..dwords as usize].to_vec()
     }
 
     /// The view heap these tests make slots in: slot 0 the constant buffer,
@@ -7512,34 +7593,49 @@ void main(uint3 id : SV_DispatchThreadID) {{ out[id.x] = v[{picked}]; }}
 
     /// T010 RED: a constant buffer 0x110 into a page of the title's, as the
     /// console allows and D3D12 does not. The slot must hold a 256-aligned
-    /// view of the title's bytes; today the view is refused and the slot
-    /// keeps the null one made before it, so every read is zeros.
+    /// copy of the view's bytes; today the view is refused and the slot keeps
+    /// the null one made before it, so every read is zeros. The direct claim
+    /// is asserted first (a descriptor, on a copy of the view's bytes), the
+    /// device read after it.
     #[test]
     fn an_unaligned_constant_is_viewed_through_an_aligned_copy_of_its_bytes() {
-        let Some(host) = host() else {
-            eprintln!("no host GPU: the constant buffer view is not read back");
-            return;
-        };
-        if crate::port_cbv::on() {
-            eprintln!("VICTORY_PORT_CBV is on: the path these tests drive is not the one in use");
-            return;
-        }
+        let host = fixture("an unaligned constant");
         let title = Title::new(0x2000);
         let address = title.page() + 0x110;
-        let copy = crate::shadow::find(address, 64).expect("a copy of the title's memory there");
-        assert_eq!(copy.gpu(address) % 256, 0x10, "the fixture's host address is aligned: nothing would be rescued");
+        let shadow = crate::shadow::find(address, 64).expect("a copy of the title's memory there");
+        assert_eq!(
+            shadow.gpu(address) % 256,
+            0x10,
+            "the fixture's host address is aligned: nothing would be rescued"
+        );
         let heap = heap();
         // What the slot shows if the view is refused: a null constant buffer.
         null_make(Null::Cbv, heap.cpu(0));
         let made = make(&View::Constant(address, 64), heap.cpu(0));
+        let expected = dwords(title.bytes(0x110, 16));
         let read = read_back(host, &heap, &program(4, 4, "id.x"), 4, 4, None);
-        assert_eq!(
-            read,
-            dwords(title.bytes(0x110, 16)),
-            "the shader does not read the constant buffer's bytes: a null view ({})",
+        eprintln!(
+            "renderer port 5: {}; unaligned: the title's bytes at {address:#x}, the host copy at {:#x} \
+             ({:#x} past 256); descriptor made: {}; the program read {read:?}",
+            crate::port_cbv::on(),
+            shadow.gpu(address),
+            shadow.gpu(address) % 256,
             made.is_some()
         );
-        assert!(made.is_some(), "the view was refused: the slot keeps its null constant buffer");
+        assert!(
+            made.is_some(),
+            "the constant buffer at {address:#x} was refused (its host address is {:#x} past 256): the \
+             slot keeps the null view made before it, and the program read {read:?} where the title has \
+             {expected:?}",
+            shadow.gpu(address) % 256
+        );
+        let kept = copied(&made, &shadow);
+        assert_eq!(
+            head_of(&kept, 16),
+            title.bytes(0x110, 16).to_vec(),
+            "the descriptor's buffer does not begin with the view's bytes: the view is not of a copy of them"
+        );
+        assert_eq!(read, expected, "the shader does not read the constant buffer's bytes");
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "the device, after making the view");
     }
@@ -7548,24 +7644,29 @@ void main(uint3 id : SV_DispatchThreadID) {{ out[id.x] = v[{picked}]; }}
     /// where the copy has it, and reads the title's bytes today and after.
     #[test]
     fn an_aligned_constant_is_viewed_where_the_copy_holds_it() {
-        let Some(host) = host() else {
-            eprintln!("no host GPU: the constant buffer view is not read back");
-            return;
-        };
-        if crate::port_cbv::on() {
-            eprintln!("VICTORY_PORT_CBV is on: the path these tests drive is not the one in use");
-            return;
-        }
+        let host = fixture("an aligned constant");
         let title = Title::new(0x2000);
         let address = title.page() + 0x100;
-        let copy = crate::shadow::find(address, 64).expect("a copy of the title's memory there");
-        assert_eq!(copy.gpu(address) % 256, 0, "the fixture's host address is not aligned");
+        let shadow = crate::shadow::find(address, 64).expect("a copy of the title's memory there");
+        assert_eq!(shadow.gpu(address) % 256, 0, "the fixture's host address is not aligned");
         let heap = heap();
         null_make(Null::Cbv, heap.cpu(0));
         let made = make(&View::Constant(address, 64), heap.cpu(0));
-        let read = read_back(host, &heap, &program(4, 4, "id.x"), 4, 4, Some((copy, address, 64)));
+        let read = read_back(host, &heap, &program(4, 4, "id.x"), 4, 4, Some((shadow.clone(), address, 64)));
+        eprintln!(
+            "renderer port 5: {}; aligned: the host copy at {:#x} (on 256); descriptor made: {}; the \
+             program read {read:?}",
+            crate::port_cbv::on(),
+            shadow.gpu(address),
+            made.is_some()
+        );
         assert_eq!(read, dwords(title.bytes(0x100, 16)), "the shader does not read the constant buffer's bytes");
-        assert!(made.is_some(), "an aligned view was refused");
+        let kept = kept_of(&made);
+        assert_eq!(
+            windows::core::Interface::as_raw(&kept),
+            windows::core::Interface::as_raw(&shadow.buffer),
+            "an aligned view is not made on the copy that holds it: the descriptor names another buffer"
+        );
     }
 
     /// The writable control: the title refills the constant buffer behind the
@@ -7575,22 +7676,35 @@ void main(uint3 id : SV_DispatchThreadID) {{ out[id.x] = v[{picked}]; }}
     /// made with.
     #[test]
     fn a_changed_constant_shows_through_the_copy_the_unaligned_slot_shows() {
-        let Some(host) = host() else {
-            eprintln!("no host GPU: the constant buffer view is not read back");
-            return;
-        };
-        if crate::port_cbv::on() {
-            eprintln!("VICTORY_PORT_CBV is on: the path these tests drive is not the one in use");
-            return;
-        }
+        let host = fixture("a changed constant");
         let mut title = Title::new(0x2000);
         let address = title.page() + 0x110;
+        let shadow = crate::shadow::find(address, 64).expect("a copy of the title's memory there");
+        assert_eq!(shadow.gpu(address) % 256, 0x10, "the fixture's host address is aligned: nothing would be rescued");
         let heap = heap();
         null_make(Null::Cbv, heap.cpu(0));
         let view = View::Constant(address, 64);
         let made = make(&view, heap.cpu(0));
         let first = read_back(host, &heap, &program(4, 4, "id.x"), 4, 4, None);
-        assert_eq!(first, dwords(title.bytes(0x110, 16)), "the shader does not read the constant buffer's bytes");
+        let was = dwords(title.bytes(0x110, 16));
+        eprintln!(
+            "renderer port 5: {}; changed: the title's bytes at {address:#x}, the host copy at {:#x} \
+             ({:#x} past 256); descriptor made: {}; the program read {first:?}",
+            crate::port_cbv::on(),
+            shadow.gpu(address),
+            shadow.gpu(address) % 256,
+            made.is_some()
+        );
+        assert!(
+            made.is_some(),
+            "the constant buffer at {address:#x} was refused (its host address is {:#x} past 256): the \
+             slot keeps the null view made before it, and the program read {first:?} where the title has \
+             {was:?}",
+            shadow.gpu(address) % 256
+        );
+        assert_eq!(first, was, "the shader does not read the constant buffer's bytes");
+        let kept = copied(&made, &shadow);
+        assert_eq!(head_of(&kept, 16), title.bytes(0x110, 16).to_vec(), "the descriptor's buffer does not begin with the view's bytes");
         title.rewrite(0x110, 64, 0x5a5a_0000);
         let (copy, at, len) = buffer_copy(&view).expect("the copy the slot shows");
         assert_eq!(at, address, "the copy the slot shows is not of the view's bytes");
@@ -7601,7 +7715,6 @@ void main(uint3 id : SV_DispatchThreadID) {{ out[id.x] = v[{picked}]; }}
             dwords(title.bytes(0x110, 16)),
             "the slot shows the bytes from before the title's write"
         );
-        assert!(made.is_some(), "the view was refused: the slot keeps its null constant buffer");
     }
 
     /// The bound: a constant buffer the title calls larger than the 64 KiB a
@@ -7609,27 +7722,39 @@ void main(uint3 id : SV_DispatchThreadID) {{ out[id.x] = v[{picked}]; }}
     /// device takes, and its last dword is the title's.
     #[test]
     fn a_large_unaligned_constant_is_copied_no_wider_than_a_shader_can_index() {
-        let Some(host) = host() else {
-            eprintln!("no host GPU: the constant buffer view is not read back");
-            return;
-        };
-        if crate::port_cbv::on() {
-            eprintln!("VICTORY_PORT_CBV is on: the path these tests drive is not the one in use");
-            return;
-        }
+        let host = fixture("a large unaligned constant");
         let title = Title::new(0x2_0000);
         let address = title.page() + 0x110;
-        // 128 KiB asked for: a shader can index 64 KiB of it.
+        let shadow = crate::shadow::find(address, 0x2_0000).expect("a copy of the title's memory there");
+        assert_eq!(shadow.gpu(address) % 256, 0x10, "the fixture's host address is aligned: nothing would be rescued");
         let heap = heap();
         null_make(Null::Cbv, heap.cpu(0));
+        // 128 KiB asked for: a shader can index 64 KiB of it.
         let made = make(&View::Constant(address, 0x2_0000), heap.cpu(0));
         let read = read_back(host, &heap, &program(1 << 14, 1, "16383"), 1, 1, None);
+        let expected = dwords(title.bytes(0x110 + 0xFFFC, 4));
+        eprintln!(
+            "renderer port 5: {}; large: the title's bytes at {address:#x} of 128 KiB, the host copy at \
+             {:#x} ({:#x} past 256); descriptor made: {}; the program read {read:?}",
+            crate::port_cbv::on(),
+            shadow.gpu(address),
+            shadow.gpu(address) % 256,
+            made.is_some()
+        );
+        assert!(
+            made.is_some(),
+            "the 128 KiB constant buffer at {address:#x} was refused (its host address is {:#x} past \
+             256): the slot keeps the null view made before it, and the program read {read:?} where the \
+             title has {expected:?}",
+            shadow.gpu(address) % 256
+        );
+        let kept = copied(&made, &shadow);
+        assert_eq!(head_of(&kept, 16), title.bytes(0x110, 16).to_vec(), "the descriptor's buffer does not begin with the view's bytes");
         assert_eq!(
             read,
-            dwords(title.bytes(0x110 + 0xFFFC, 4)),
+            expected,
             "the last dword a constant buffer view may hold is not the title's"
         );
-        assert!(made.is_some(), "the view was refused: the slot keeps its null constant buffer");
         // A view of the title's own 128 KiB would have removed the device.
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "the device, after a view of 128 KiB");
