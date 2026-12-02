@@ -37,10 +37,10 @@ only the test that states that, and the test-only seams it needs.
   `Journal::note`, the journal's own writer, under the journal's own lock — the
   window, not a dropped answer (`DROPPED_IN_TEST`) and not a mocked outcome.
   Cleared on drop, and consumed by the one call it arms.
-- Two tests, plus a fixture (`published_span()`): a 4 MiB title span (the
-  summaries reach only below 64 GiB, so a heap or a mapped view of this process
-  cannot be used), its block's `PUBLISHED` bit set as `publish` would leave it,
-  and the journal quiet at the copy's take. The copy is a real `Shadow`
+- Three tests, plus a fixture (`published_span()`): a 64 KiB block at a 4 MiB
+  title address (the summaries reach only below 64 GiB, so a heap or a mapped
+  view of this process cannot be used), its block's `PUBLISHED` bit set as
+  `publish` would leave it, and the journal quiet at the copy's take. The copy is a real `Shadow`
   (`Shadow::unbacked`), the answer is the real `Shadow::epoch_clean_at`, the
   reads are the real `untouched_since`/`nothing_new`/`epoch_compare`.
 
@@ -60,6 +60,7 @@ additions on the production side are all `#[cfg(test)]`.
 
     watch::whole_span_verifier_tests::a_whole_span_answer_is_not_shipped_after_its_second_opinion_disagrees
     watch::whole_span_verifier_tests::a_span_whose_block_is_cleared_before_the_read_is_not_a_disagreement
+    watch::whole_span_verifier_tests::a_whole_span_answer_is_shipped_when_both_opinions_agree
 
 The first arranges clean = true (journal quiet at `since`, block published),
 makes one note in the window, and asserts the refresh's answer is **not** clean.
@@ -72,8 +73,9 @@ and the mandate is the withheld answer.
 The control clears the block's `PUBLISHED` bit before the clean read — what a
 fault, a guard take or `publish`'s conservative clear does — with the journal
 still quiet at `since`. Both reads then agree (not clean), nothing is counted,
-and the answer is not clean: a verifier (or a test) that disagreed
-unconditionally fails here.
+and the answer is not clean: a verifier that counted unconditionally fails here.
+The positive guard ships clean when both reads agree, so an unconditional refusal
+fails there instead.
 
 ## Command
 
@@ -92,14 +94,11 @@ The first command builds and runs the one test; it fails at
     the refresh answered clean though its own second opinion found the span written:
     the copy is skipped and the span stays stale on the card for a refresh
 
-after `epoch_compare` has printed the run92-shaped line
-
-    a refresh's whole-span answer said nothing was written since the copy took it,
-    and walking its pages found a write: ... span=0x400000..0x410000 since=<S>
-    page=0x400000 written_at=<S+1>
-
-and before the counter assertions run. No `journal collection left out` line is
-printed. The second command passes: the control's two answers agree.
+before the counter assertions run. The test binary installs no tracing
+subscriber, so the RED log has no formatted `epoch_compare` line; the intended
+answer-assertion panic is the evidence, not a missing mechanism. No `journal
+collection left out` line is printed. The second command passes: the control's
+two answers agree.
 
 Green is the fix withholds the answer (`clean && !walk`) and the span falls
 through to `writes_taken` / the walk, which copies the page; whether the
@@ -133,10 +132,25 @@ failed, and the shared-state suite later aborted in
 at `inplace.rs:471`. Both reproduce at pre-test master `6c0d7c4f` and at the
 T035 tests-only tree with the production return removed. The census test fails
 alone; the unmapped test passes alone. They are baseline-known all-features
-failures, not T035 regressions and not a clean all-features gate. Logs are under
-`run-dirs/review-gates/t035/`.
+failures, not T035 regressions and not a clean all-features gate. The
+all-features run aborts before the alphabetically later
+`watch::whole_span_verifier_tests`, so those tests are covered by the diag gate,
+not by that aborted run. Logs are under `run-dirs/review-gates/t035/`.
 
-The remaining gate is fresh-context review of the exact production HEAD. A
-runtime candidate would keep `VICTORY_EPOCH_VERIFY=1` and require no new
-whole-span disagreement to ship a stale answer; queueing it is not launch
+The first fresh memory-model review passed at `cf24f441`. Its follow-ups are
+folded in before the required second review: a positive agreeing-read guard,
+the `held: None` lock-order restriction, the corrected fixture/RED wording and
+the fail-closed consequence in the existing error text. The disagreement count
+stays; no separate withheld counter or optional `dirty_remember` change is
+added. A runtime candidate must enable both `VICTORY_REFRESH_EPOCH=1` and
+`VICTORY_EPOCH_VERIFY=1`: without the former no clean answer is shipped, and
+without the latter there is no second opinion. Queueing it is not launch
 approval.
+
+The follow-up focused gate passed **3/3**. The first follow-up full diag run had
+one timing-sensitive failure in
+`watch::many_askers_tests::no_write_to_resting_views_is_lost_between_askers` at
+`watch.rs:12766`; that test passed three isolated runs and the complete rerun
+passed **545, ignored 42, failed 0** (587 total). Both the initial failure and
+the successful rerun are preserved, not hidden. The second fresh memory-model
+review is the remaining deterministic gate.

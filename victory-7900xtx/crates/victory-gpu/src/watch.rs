@@ -2871,11 +2871,10 @@ pub(crate) fn summarised() -> bool {
 /// default). T006's collector is checked the same way and one span in the same
 /// rate: its list against the journal's own notes ([`collected_verified`]).
 ///
-/// A disagreement where the summary said "clean" and the walk did not is a
-/// write that changed title memory with nothing telling the journal: a copy
-/// left stale on the card, and the one failure of [`untouched_since`] that
-/// cannot be seen otherwise (R1). It must be 0 before the summary is
-/// defaulted on.
+/// A disagreement where the summary said "clean" and the walk did not proves
+/// the first answer was stale. Since T035, that answer is withheld and the raw
+/// walk is taken instead of leaving a copy stale on the card. The disagreement
+/// remains loud and counted: it must be 0 before the summary is defaulted on.
 pub(crate) fn verifying() -> bool {
     // (Tests only: the verifier as a test asks for it, without the environment
     // or its cached read — [`armed_verify`].)
@@ -3008,7 +3007,9 @@ thread_local! {
 /// read and its second opinion — the write in the verifier's window, made by
 /// [`Journal::note`] under the journal's own lock, so the second opinion sees
 /// exactly what a write of the title's would leave. Cleared when the guard is
-/// dropped.
+/// dropped. Arm this only through `Shadow::epoch_clean_at_in_test` (`held:
+/// None`): a caller already holding the copy's notes must not take the journal's
+/// write lock here, which would invert the production lock order.
 #[cfg(test)]
 pub(crate) struct ArmedWindow(());
 
@@ -3069,7 +3070,7 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
                 since,
                 page = format_args!("{:#x}", page * PAGE),
                 written_at = at,
-                "a refresh's whole-span answer said nothing was written since the copy took it, and walking its pages found a write: a write of the title's with nothing in the journal (VICTORY_EPOCH_VERIFY=1)"
+                "a refresh's whole-span answer said nothing was written since the copy took it, and walking its pages found a write: the clean answer is withheld and the raw walk is taken (VICTORY_EPOCH_VERIFY=1)"
             );
         }
     } else if walk && !clean {
@@ -13346,7 +13347,8 @@ mod whole_span_verifier_tests {
     /// the bit differs: the answer is not clean at either read (`untouched_since`
     /// reads the journal first and the bits after; `nothing_new` reads the bits
     /// first), the two agree, nothing is counted, and the span is not shipped
-    /// clean. A verifier — or a test — that disagreed unconditionally fails here.
+    /// clean. A verifier that counted a disagreement unconditionally fails here;
+    /// the positive guard below catches an unconditional refusal instead.
     #[test]
     fn a_span_whose_block_is_cleared_before_the_read_is_not_a_disagreement() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -13369,10 +13371,34 @@ mod whole_span_verifier_tests {
         assert_eq!(EPOCH[4].load(Relaxed) - before[1], 0, "and nothing on this line");
     }
 
-    /// T035's fixture: a 4 MiB title span (the summaries reach it; a heap or a
-    /// view address of this process is past their 64 GiB), its block published,
-    /// and the room the copy's CPU side is in. `span` is page aligned and `block`
-    /// its page number.
+    /// T035's positive guard: with no write in the window, both opinions agree
+    /// and the clean answer is shipped. This catches an unconditional `clean =>
+    /// false` mutant that the disagreement and early-transition controls cannot.
+    #[test]
+    fn a_whole_span_answer_is_shipped_when_both_opinions_agree() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let before = [EPOCH[0].load(Relaxed), EPOCH[1].load(Relaxed), EPOCH[2].load(Relaxed), EPOCH[6].load(Relaxed)];
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(answer, "two agreeing reads must not withhold the clean answer");
+        assert_eq!(EPOCH[0].load(Relaxed) - before[0], 1, "one clean span answered");
+        assert_eq!(EPOCH[1].load(Relaxed) - before[1], BLOCK as u64, "and its bytes");
+        assert_eq!(EPOCH[2].load(Relaxed) - before[2], 1, "with one whole-span comparison");
+        assert_eq!(EPOCH[6].load(Relaxed) - before[3], 0, "and no disagreement");
+    }
+
+    /// T035's fixture: a 64 KiB block at the 4 MiB title address (the summaries
+    /// reach it; a heap or a view address of this process is past their 64 GiB),
+    /// its block published, and the room the copy's CPU side is in. `span` is
+    /// page aligned and `block` its page number.
     fn published_span() -> (usize, usize, Vec<u8>) {
         const SPAN: usize = 0x0040_0000;
         let room = vec![0u8; BLOCK];
