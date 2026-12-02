@@ -76,13 +76,18 @@ pub(crate) fn raw_ok(gpu: u64) -> bool {
 
 /// Since the last frame-rate line: constant buffer views the host cannot name
 /// on its 256 bytes (`crate::descriptor::host` `make_twinned`) that got an
-/// exact 256-aligned copy of their own bytes, the bytes copied, and those no
-/// copy could be made for — they stay null, and every read through them is
-/// zeros. These are every run's numbers, with the renderer port off as well.
+/// exact 256-aligned copy of their own bytes, the view bytes they justify, and
+/// those no copy could be made for — they stay null, and every read through
+/// them is zeros. These are every run's numbers, with the renderer port off as
+/// well.
 static RESCUE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A constant buffer view off the host's 256 bytes was given an exact aligned
-/// copy of its `bytes` bytes, and a descriptor on that.
+/// copy of its own bytes and a descriptor on that; `bytes` is the range the
+/// view justifies. Counted whether the copy was made now or handed back kept
+/// from the cache (and not filled then), so this is the views' bytes, not the
+/// bytes filled: the copy's window is `bytes.next_multiple_of(256)`, and a copy
+/// already up to date is not copied again.
 pub(crate) fn rescued(bytes: u64) {
     RESCUE[0].fetch_add(1, Relaxed);
     RESCUE[1].fetch_add(bytes, Relaxed);
@@ -95,8 +100,8 @@ pub(crate) fn still_null() {
 }
 
 /// The frame line's rescue clause, when it engaged: per frame, the views
-/// rescued with a copy of their own bytes, the bytes copied, and the ones
-/// left null. Printed whether renderer port 5 is on or off: a view off the
+/// rescued with a copy of their own bytes, the view bytes they declare, and the
+/// ones left null. Printed whether renderer port 5 is on or off: a view off the
 /// host's 256 bytes is the default path's problem.
 fn rescue_line(frames: f64) {
     let rescued = RESCUE[0].swap(0, Relaxed);
@@ -106,7 +111,7 @@ fn rescue_line(frames: f64) {
         return;
     }
     tracing::info!(
-        "constant buffer views off the host's 256 bytes per frame: {:.1} rescued with an exact aligned copy ({:.1} KB copied), {:.1} left null",
+        "constant buffer views off the host's 256 bytes per frame: {:.1} rescued with an exact aligned copy ({:.1} KB of view bytes), {:.1} left null",
         rescued as f64 / frames.max(1e-9),
         bytes as f64 / frames.max(1e-9) / 1024.0,
         null as f64 / frames.max(1e-9),

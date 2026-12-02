@@ -7407,9 +7407,11 @@ pub(crate) fn list_views() -> bool {
 /// refused: [`make_twinned`] logged once ("constant buffer not 256-byte
 /// aligned on the host") and left the slot null, and every read through it was
 /// zeros (run84, `0xdce38cbb0`). What is pinned here is the rescue: an exact
-/// 256-aligned copy of the view's own bytes, made once, brought up to date
-/// like any other copy ([`buffer_copy`]) and never wider than the 64 KiB a
-/// shader can index through a constant buffer view.
+/// 256-aligned copy of the view's own bytes, filled from title memory when it is
+/// made and again whenever the cache hands a copy back that no submission's
+/// shaders may be writing, brought up to date like any other copy
+/// ([`buffer_copy`]) and never wider than the 64 KiB a shader can index through
+/// a constant buffer view.
 ///
 /// Each test drives the descriptor builder and then reads the view back on the
 /// device through a compute program, so what is checked is what a shader reads

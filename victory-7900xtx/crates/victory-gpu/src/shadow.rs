@@ -4601,6 +4601,30 @@ impl Shadow {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
+    /// Whether title memory `[from, to)` holds bytes a whole copy of the
+    /// title's must not be put over: shaders of a submission not yet copied
+    /// back may be writing them, or the card keeps them and the write watch
+    /// cannot say which pages the title wrote ([`Shadow::card_owns`],
+    /// `VICTORY_WC_NO_BACK`). The ranges [`Shadow::update`] leaves alone, asked
+    /// here for [`exact_filled`], whose fill would otherwise put title memory's
+    /// older bytes over what those shaders wrote.
+    fn busy_in(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        if self.writes_pending_in(from, to) {
+            return true;
+        }
+        // As `update`: what the card keeps is left out only where the write
+        // watch cannot say which pages the CPU wrote (the card's bytes are then
+        // the newest there, and title memory's older).
+        if matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return false;
+        }
+        let owned = self.card_owned.lock().unwrap_or_else(|e| e.into_inner());
+        !owned.is_empty() && owned.overlapping(from, to).next().is_some()
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
     /// title bytes behind: a range shaders may be writing holds a page the
     /// title wrote since the copy last took it. The answer comes from the
@@ -8137,7 +8161,13 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// neighbour's bytes nor memory a read may depend on being there. A copy
 /// already kept is filled the same way before it is returned: it may have been
 /// made by [`exact`] (a buffer view off its copy's elements), which does not
-/// fill, and a descriptor must not show that copy's uninitialised bytes.
+/// fill, and a descriptor must not show that copy's uninitialised bytes. Not
+/// where a submission not yet copied back may be writing the range, or the card
+/// keeps it: there the copy holds what its shaders wrote and title memory is
+/// older, so the copy is returned as it is and the flight's copy back publishes
+/// those bytes ([`Shadow::busy_in`]). Its rounded tail is zeros either way: it
+/// lies in no declared range, so nothing but a fill has ever written it, and a
+/// fill zeroes it.
 pub(crate) fn exact_filled(address: u64, len: u64) -> Option<Arc<Shadow>> {
     exact_made(address, len, true)
 }
@@ -8147,15 +8177,27 @@ pub(crate) fn exact_filled(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// declares. Only `len` is the view's own range: reading the rounded tail from
 /// title memory would copy a neighbour's bytes into the descriptor, and would
 /// fail the whole read on a page past the view that is not there.
+///
+/// For a copy no submission may be writing, only: the caller asks first
+/// ([`Shadow::busy_in`]). The lock taken here is not the one a plain refresh
+/// takes ([`Shadow::update`] takes none); it holds out the writers of a copy's
+/// bytes that carry what shaders wrote — a flight's landing
+/// ([`Shadow::land_card`], which puts the card's bytes in) and the title's bytes
+/// put in under shader writes ([`Shadow::merge_under_writes`],
+/// [`Shadow::placed_copy`]). A plain refresh of the copy can run beside a fill;
+/// it writes title memory's bytes as this does, and on the ranges the caller's
+/// condition leaves, what a fill meets there is a second read of the same title
+/// memory, not a submission's bytes.
 fn fill_copy(shadow: &Shadow, address: u64, len: u64) {
     let filled = len.next_multiple_of(256) as usize;
-    debug_assert_eq!(filled as u64, shadow.width(), "the copy's buffer is not its 256-rounded window");
-    // (The lock a refresh of this copy writes the mapping under: what shaders
-    // of a submission running beside this one put back is not torn by this.)
+    // (The copy's buffer is its 256-rounded window: `exact_made` allocates that
+    // and `Shadow::new` keeps `len`. Checked in every build — the `unsafe` below
+    // writes `filled` bytes of the mapping — not only in a debug one.)
+    assert_eq!(filled as u64, shadow.width(), "the copy's buffer is not its 256-rounded window");
     let _merging = shadow.merging.write().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the copy's own mapping, `len.next_multiple_of(256)` bytes,
-    // mapped on both sides; `read_into` reads the title memory at `address`
-    // into its first `len`.
+    // SAFETY: the copy's own mapping, `filled` bytes (asserted above to be the
+    // buffer's width), mapped on both sides; `read_into` reads the title memory
+    // at `address` into its first `len`.
     unsafe {
         let data = std::slice::from_raw_parts_mut(shadow.data, filled);
         crate::host::read_into(address as *const u8, &mut data[..len as usize]);
@@ -8185,7 +8227,18 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
             // A copy this key already has may have been made by `exact`
             // (fill = false): a descriptor over it would show a fresh
             // buffer's bytes until a list refreshed it, so fill it here too.
-            fill_copy(shadow, address, len);
+            //
+            // Not where a submission not yet copied back may be writing the
+            // range, or the card keeps it: what its shaders wrote is in the
+            // copy and title memory there is older, so a fill would put the
+            // title's bytes over them and the copy back would find nothing of
+            // the shaders' to put in title memory — the exclusion
+            // `Shadow::update` makes, asked here. The descriptor shows the copy
+            // as it is; those bytes are the shaders' until the flight lands, and
+            // that flight's copy back publishes them.
+            if !shadow.busy_in(address as usize, (address + len) as usize) {
+                fill_copy(shadow, address, len);
+            }
         }
         return Some(shadow.clone());
     }
