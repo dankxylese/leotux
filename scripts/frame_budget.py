@@ -140,8 +140,9 @@ def parse_trace(path, world_draws):
     guard = {term: [] for term in GUARD_TERMS}
     workload = {term: [] for term in WORKLOAD_TERMS}
     compare = {term: [] for term in COMPARE_TERMS}
-    # Meter lines since the previous declaration line: the drain the host
-    # divided by one line's frames covered this many seconds' worth of work.
+    # Meter ticks since the previous declaration line. The card-clock line is
+    # printed on every tick; the FPS text is printed only on the five-second
+    # declaration drain and therefore cannot measure the drain's cadence.
     drain_frame_samples = []
     meter_lines_since_drain = 0
     card_pieces = []
@@ -149,7 +150,6 @@ def parse_trace(path, world_draws):
     for line in text.splitlines():
         match = FRAME_RE.search(line)
         if match:
-            meter_lines_since_drain += 1
             frame_ms = float(match.group("ms"))
             frames.append({
                 "fps": float(match.group("fps")),
@@ -160,6 +160,7 @@ def parse_trace(path, world_draws):
             continue
         match = CLOCK_RE.search(line)
         if match:
+            meter_lines_since_drain += 1
             clock_samples += 1
             if latest_frame_ms is None:
                 dropped_before_first_fps += 1
