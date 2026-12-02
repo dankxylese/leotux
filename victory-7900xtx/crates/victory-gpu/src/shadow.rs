@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -513,8 +513,132 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
+/// One reach of the carded range index: 1 MiB.
+const NEAR: usize = 1 << 20;
+
+/// A carded copy's range, and the copy itself while it lives.
+struct NearEntry {
+    start: usize,
+    end: usize,
+    shadow: std::sync::Weak<Shadow>,
+}
+
+/// The carded copies by title range, so `send_copied` reaches the copies that
+/// hold the bytes the title just wrote instead of upgrading every one of them
+/// first. Entries are in carding order; the buckets are a coarse prefilter,
+/// and [`CardedNear::reaching`] keeps only exact overlaps afterwards.
+///
+/// A bucket is 1 MiB: a small title copy probes one, while the 174 MiB heap
+/// copy costs 175 entries rather than the 44,544 a 4 KiB bucket would.
+#[derive(Default)]
+struct CardedNear {
+    entries: Vec<NearEntry>,
+    /// Block -> the indices of the entries that reach it.
+    by_reach: BTreeMap<usize, Vec<u32>>,
+    /// Entries found dead since the last prune, for the query-side prune.
+    dead: AtomicUsize,
+}
+
+impl CardedNear {
+    const EMPTY: CardedNear = CardedNear { entries: Vec::new(), by_reach: BTreeMap::new(), dead: AtomicUsize::new(0) };
+
+    /// Adds the copy's `[start, start + len)` to the index.
+    fn insert(&mut self, shadow: &Arc<Shadow>) {
+        let (start, len) = shadow.span();
+        self.insert_weak(start as usize, (start + len) as usize, Arc::downgrade(shadow));
+    }
+
+    /// For tests: an entry with no strong side, as a released copy leaves.
+    #[cfg(test)]
+    fn insert_expired(&mut self, start: usize, end: usize) {
+        self.insert_weak(start, end, std::sync::Weak::new());
+    }
+
+    fn insert_weak(&mut self, start: usize, end: usize, shadow: std::sync::Weak<Shadow>) {
+        if start >= end {
+            return;
+        }
+        let at = self.entries.len() as u32;
+        self.entries.push(NearEntry { start, end, shadow });
+        for block in start / NEAR..=(end - 1) / NEAR {
+            self.by_reach.entry(block).or_default().push(at);
+        }
+    }
+
+    /// The live copies whose ranges overlap `[from, to)`, in carding order.
+    /// The buckets are coarse, so an entry is kept only after the exact
+    /// overlap test; a dead entry is skipped and counted for pruning.
+    fn reaching(&self, from: usize, to: usize) -> Vec<Arc<Shadow>> {
+        if from >= to {
+            return Vec::new();
+        }
+        let mut hits: Vec<u32> = Vec::new();
+        for (_, at) in self.by_reach.range(from / NEAR..=(to - 1) / NEAR) {
+            hits.extend_from_slice(at);
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        let mut out = Vec::new();
+        for at in hits {
+            let entry = &self.entries[at as usize];
+            if entry.start >= to || entry.end <= from {
+                continue;
+            }
+            match entry.shadow.upgrade() {
+                Some(shadow) => out.push(shadow),
+                None => {
+                    self.dead.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        out
+    }
+
+    /// Drops the entries whose copies are gone, rebuilding the buckets around
+    /// the ones that remain (their indices moved).
+    fn prune_dead(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.shadow.strong_count() > 0);
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            let mut by_reach: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+            for (at, entry) in self.entries.iter().enumerate() {
+                for block in entry.start / NEAR..=(entry.end - 1) / NEAR {
+                    by_reach.entry(block).or_default().push(at as u32);
+                }
+            }
+            self.by_reach = by_reach;
+        }
+        self.dead.store(0, Ordering::Relaxed);
+        removed
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether enough dead entries have piled up since the last prune to make
+    /// a rebuild worth it.
+    fn wants_prune(&self) -> bool {
+        let dead = self.dead.load(Ordering::Relaxed);
+        dead > 16 && dead.saturating_mul(8) > self.entries.len()
+    }
+}
+
+/// [`CARDED`]'s list and its range index, grown together under one lock.
+struct Carded {
+    /// The old `CARDED`, in carding order.
+    list: Vec<std::sync::Weak<Shadow>>,
+    near: CardedNear,
+}
+
+impl Carded {
+    const EMPTY: Carded = Carded { list: Vec::new(), near: CardedNear::EMPTY };
+}
+
 /// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+static CARDED: Mutex<Carded> = Mutex::new(Carded::EMPTY);
 
 /// The copies in the card's memory something was put into `dirty` of since
 /// they were last asked ([`card_dirty`]): what `VICTORY_CARD_TOUCHED=1` asks
@@ -547,13 +671,25 @@ fn carded(shadow: &Arc<Shadow>) {
             TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
         }
     }
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    carded.list.push(weak);
+    carded.near.insert(shadow);
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Since the last frame line: carded copies the range index reached, and those
+/// among them that had at least one range to copy (their pending ranges taken
+/// out). The two apart are what says the prefilter engaged.
+pub(crate) static CARD_NEAR_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`CARD_NEAR_STATS`], taken.
+pub(crate) fn card_near_stats() -> [u64; 2] {
+    [0, 1].map(|i| CARD_NEAR_STATS[i].swap(0, Ordering::Relaxed))
+}
 
 /// Since the last frame-rate line, what the compare of copies in the card's
 /// memory did, by the kind of declaration that asked for it: [0] pieces
@@ -586,7 +722,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).list.iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -909,7 +1045,11 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         // The dead ones go once in a while, not at every asking.
         static ASKED: AtomicU64 = AtomicU64::new(0);
         if ASKED.fetch_add(1, Ordering::Relaxed) % 4096 == 4095 {
-            carded.retain(|weak| weak.strong_count() > 0);
+            let before = carded.list.len();
+            carded.list.retain(|weak| weak.strong_count() > 0);
+            if carded.list.len() != before {
+                carded.near.prune_dead();
+            }
         }
         return out;
     }
@@ -920,7 +1060,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             c.listed.store(false, Ordering::Release);
         }
     }
-    carded.retain(|weak| {
+    let before = carded.list.len();
+    carded.list.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
@@ -944,6 +1085,9 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         }
         true
     });
+    if carded.list.len() != before {
+        carded.near.prune_dead();
+    }
     out
 }
 
@@ -1020,20 +1164,61 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     }
 }
 
+/// What the selected copies send: each one's clamped span without the ranges
+/// shaders in the air may still be writing. A copy whose whole span is busy
+/// sends nothing and is left out.
+fn sends(selected: Vec<Arc<Shadow>>, from: usize, to: usize) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    selected
+        .into_iter()
+        .filter_map(|shadow| {
+            let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+            let (lo, hi) = (from.max(start), to.min(end));
+            if lo >= hi {
+                return None;
+            }
+            let busy: Vec<(usize, usize)> = shadow
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < hi && b > lo)
+                .collect();
+            let ranges = outside(lo, hi, busy);
+            (!ranges.is_empty()).then_some((shadow, ranges))
+        })
+        .collect()
+}
+
+/// The copies whose ranges hold `[dst, dst + len)`, with the ranges to copy:
+/// [`CardedNear::reaching`] selects through the range index, [`sends`] applies
+/// the old clamp and pending subtraction. The counters are added here, so
+/// `visited` counts the copies the prefilter reached and `copied` the ones
+/// that had bytes to send.
+pub(crate) fn carded_near(dst: usize, len: usize) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    let to = dst + len;
+    let selected = {
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        let selected = carded.near.reaching(dst, to);
+        if carded.near.wants_prune() {
+            carded.near.prune_dead();
+        }
+        selected
+    };
+    let visited = selected.len() as u64;
+    let sent = sends(selected, dst, to);
+    CARD_NEAR_STATS[0].fetch_add(visited, Ordering::Relaxed);
+    CARD_NEAR_STATS[1].fetch_add(sent.len() as u64, Ordering::Relaxed);
+    sent
+}
+
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
-        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
-        if from >= to {
-            continue;
-        }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
-        for (a, b) in outside(from, to, busy) {
+    for (shadow, ranges) in carded_near(dst, len) {
+        for (a, b) in ranges {
             shadow.copy(a, b);
         }
     }
@@ -1075,7 +1260,20 @@ struct Later {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).list.iter().filter_map(std::sync::Weak::upgrade).collect()
+}
+
+/// For tests: forget every carded copy and drain the index's counters, so a
+/// global fixture starts from the same state. Not in any runtime build.
+#[cfg(test)]
+pub(crate) fn carded_reset() {
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    carded.list.clear();
+    carded.near = CardedNear::EMPTY;
+    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    for counter in &CARD_NEAR_STATS {
+        counter.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -1545,14 +1743,14 @@ mod carded_near_tests {
         let (b, _b) = copy_at(0x30_0000, 0x1_0000);
         carded(&a);
         carded(&b);
-        assert!(carded_near(0x20_0000, 0x20_1000).is_empty(), "a request in the gap reaches nothing");
+        assert!(carded_near(0x20_0000, 0x1000).is_empty(), "a request in the gap reaches nothing");
         assert_eq!(card_near_stats(), [0, 0], "visited and copied both stay at zero");
         *b.pending.lock().unwrap_or_else(|e| e.into_inner()) = vec![(0x30_0000, 0x31_0000)];
-        let sent = carded_near(0x10_8000, 0x31_1000);
+        let sent = carded_near(0x10_8000, 0x20_9000);
         assert_eq!(sent_ids(&sent), vec![a.id], "b is fully pending and copies nothing");
         assert_eq!(spans(&sent), vec![vec![(0x10_8000, 0x11_0000)]], "a's span is cut to the request");
         assert_eq!(card_near_stats(), [2, 1], "a and b were visited, only a was copied");
-        assert!(carded_near(0x80_0000, 0x80_1000).is_empty(), "a later disjoint request adds nothing");
+        assert!(carded_near(0x80_0000, 0x1000).is_empty(), "a later disjoint request adds nothing");
         assert_eq!(card_near_stats(), [0, 0], "the reader drained the counters");
     }
 
