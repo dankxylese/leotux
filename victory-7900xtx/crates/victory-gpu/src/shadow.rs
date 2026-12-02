@@ -5347,6 +5347,13 @@ impl Shadow {
             return false;
         }
         let clean = crate::watch::untouched_since(from, to, since);
+        // (The asking counter as the clean answer was computed: one relaxed
+        // load, taken here and carried to the comparison, so the rare line can
+        // say how many askings its window let through (`read_at`/`window`).
+        // Not `since` — that is the range's take, which can be arbitrarily
+        // older — and not a second journal read: the sampled verification's own
+        // window work comes after this line.)
+        let read_at = crate::watch::asking_now();
         if !clean {
             dirty_remember(self.id, took, from, to);
         }
@@ -5389,7 +5396,7 @@ impl Shadow {
             // the span clean here.)
             #[cfg(test)]
             crate::watch::window_republish_in_test();
-            crate::watch::epoch_compare(from, to, since, clean, walk, self.id);
+            crate::watch::epoch_compare(from, to, since, read_at, clean, walk, self.id);
             if clean && !walk {
                 // The first answer is stale by the verifier's own evidence:
                 // fall through to the walk rather than skipping the write.

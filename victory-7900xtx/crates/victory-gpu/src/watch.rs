@@ -487,6 +487,19 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// The asking counter as it stands: one relaxed load, no lock, no ordering of
+/// its own, and nothing decided from it.
+///
+/// [`Shadow::epoch_clean_at`](crate::shadow::Shadow) takes it **once, immediately
+/// after the clean answer**, and carries that value to [`epoch_compare`]: a load
+/// taken when the report is written would be after the verifier's own window
+/// work, and one taken before the answer would sometimes predate the range's
+/// take. What it adds to the line is the difference between it and `since` — the
+/// askings this reader let through, `window`.
+pub(crate) fn asking_now() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,
@@ -3427,10 +3440,10 @@ impl LastClear {
 /// pretending the word was read.
 ///
 /// `read_at`/`window` are the note window's measure (T040): the asking counter
-/// as the clean answer was computed, and the askings between that and the
-/// note, so a `class=note` line can say whether it was the very next asking or
-/// a reader delayed across other threads' writing sections. Both are inert in
-/// this contract — carried, defaulted to `None`, and printed nowhere.
+/// as the clean answer was computed ([`asking_now`]), and the askings between
+/// that and the note — so a `class=note` line says whether it was the very next
+/// asking (`window=1`, the reader lost the journal's hand-off once) or a reader
+/// delayed across other threads' writing sections.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EpochReport {
     pub class: Class,
@@ -3465,20 +3478,18 @@ pub(crate) struct EpochReport {
     /// is the last one recorded, not necessarily the one in the window.)
     pub clear: LastClear,
     /// The asking counter as it stood immediately after the clean answer was
-    /// computed ([`ASKED`], one relaxed load — the capture T040 adds next).
-    /// `None` until then: this contract carries the field and nothing loads
-    /// it, so no refusal's report changes.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// computed ([`asking_now`], one relaxed load, taken there and carried here).
+    /// `Some` on every refusal this comparison reports: it is not the range's
+    /// take (`since`), which can be arbitrarily older than the answer.
     pub read_at: Option<u64>,
     /// How wide the two-read window was, in askings: the note's asking less
     /// `read_at` ([`window_of`]). `Some` only where both are known — a named
     /// note and a captured counter — so a `class=premise` line, which has no
-    /// note to measure from, carries `None`. `window == 1` is the narrowest
-    /// window there is: the note was the very next asking, and the reader lost
-    /// the journal's hand-off once; a larger one is a reader delayed across
-    /// other threads' writing sections (run98 §6.2). `None` until the capture
-    /// lands.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// note to measure from, carries `None` and prints `window=none`.
+    /// `window == 1` is the narrowest window there is: the note was the very
+    /// next asking, and the reader lost the journal's hand-off once; a larger
+    /// one is a reader delayed across other threads' writing sections
+    /// (run98 §6.2).
     pub window: Option<u64>,
 }
 
@@ -3550,9 +3561,11 @@ fn blocks_of(first: usize, last: usize, word: Word, set: bool) -> Vec<usize> {
 
 /// The report of one `clean && !walk` refusal: the words its decision read
 /// (taken from [`Words`], and never read again), the blocks of the span those
-/// words say failed, the one block to name, the last clear recorded at it, and
-/// the class the journal's own note — or its absence — gives the event.
-fn epoch_report(start: usize, end: usize, note: Option<(usize, u64)>) -> EpochReport {
+/// words say failed, the one block to name, the last clear recorded at it, the
+/// class the journal's own note — or its absence — gives the event, and the
+/// asking counter the clean answer was computed at (`read_at`) with the width of
+/// the window that follows from it.
+fn epoch_report(start: usize, end: usize, note: Option<(usize, u64)>, read_at: u64) -> EpochReport {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (The capture of this span, or none: a capture of another span is not this
     // report's evidence. `light` is the switch as it stands, which one
@@ -3567,12 +3580,11 @@ fn epoch_report(start: usize, end: usize, note: Option<(usize, u64)>) -> EpochRe
         ([one], []) | ([], [one]) => Some(*one),
         _ => None,
     };
-    // (No capture yet (T040): the field the line and the tests will read is
-    // carried and left `None`. The implementation adds one relaxed load of
-    // [`ASKED`] right after the clean answer, carries it here, and then
-    // `window_of` answers a note's width from it. Nothing in this comparison
-    // loads the counter, and the line prints neither.)
-    let read_at: Option<u64> = None;
+    // (The counter the clean answer was computed at, as `epoch_clean_at` took it:
+    // one relaxed load, before this comparison's own work. `window` is the one
+    // thing derived from it, and only where the journal gave a note to measure
+    // to.)
+    let read_at = Some(read_at);
     EpochReport {
         class: match note {
             Some(_) => Class::Note,
@@ -3598,10 +3610,12 @@ fn epoch_report(start: usize, end: usize, note: Option<(usize, u64)>) -> EpochRe
 ///
 /// The line names the class of the refusal — a note in the journal
 /// (`class=note`) or a lapse of the premise with no note anywhere
-/// (`class=premise`) — the block that failed, and the last clear the marker
-/// recorded there; the words it names are the ones the walk read
-/// ([`epoch_report`]), never a read of its own.
-pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, walk: bool, id: u64) {
+/// (`class=premise`) — the block that failed, the last clear the marker
+/// recorded there, and how wide the two-read window was (`read_at`, the counter
+/// the clean answer was computed at, and `window`, the note's asking less it);
+/// the words it names are the ones the walk read ([`epoch_report`]), never a
+/// read of its own.
+pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, read_at: u64, clean: bool, walk: bool, id: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     EPOCH[2].fetch_add(1, Relaxed);
     EPOCH[3].fetch_add((end - start) as u64, Relaxed);
@@ -3618,7 +3632,7 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
             // the span had no note at all.)
             let note = journal().first_write_after(start, end, since);
             let (page, at) = note.unwrap_or((0, 0));
-            let report = epoch_report(start, end, note);
+            let report = epoch_report(start, end, note, read_at);
             let block = report
                 .block
                 .map_or_else(|| "none".to_string(), |block| format!("{:#x}", block * BLOCK));
@@ -3630,12 +3644,20 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
                 Some(word) => format!("{:#x}@{:#x}", word.bits, word.index),
                 None => "not-read".to_string(),
             };
+            // (The note's asking less the counter's: the askings the reader let
+            // through. `none` where there is no note to measure to — a premise
+            // lapse — because a zero would read as a window of no askings.)
+            let window = report
+                .window
+                .map_or_else(|| "none".to_string(), |askings| askings.to_string());
             tracing::error!(
                 id,
                 span = format_args!("{start:#x}..{end:#x}"),
                 since,
                 page = format_args!("{:#x}", page * PAGE),
                 written_at = at,
+                read_at,
+                window = window.as_str(),
                 class = report.class.name(),
                 block = block.as_str(),
                 blocks = report.last - report.first,
@@ -3645,11 +3667,14 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
                 beside_at_walk = beside_at_walk.as_str(),
                 clear = report.clear.name(),
                 "a refresh's whole-span answer said nothing was written since the copy took it, and its own walk \
-                 disagreed: the clean answer is withheld and the ordinary copy is taken. `class=note` is a write the \
+                 disagreed: the clean answer is withheld and the ordinary copy is taken. `class=note` is a note the \
                  journal had (`page`/`written_at`); `class=premise` is no note anywhere — a block that stopped being \
                  published, or one that landed beside its guard and is still published (`published_at_walk` and \
                  `beside_at_walk` say which), which no journal read can explain. The line names that block and the \
-                 last clear recorded there (VICTORY_EPOCH_VERIFY=1)"
+                 last clear recorded there. `read_at` is the asking counter as the clean answer was computed and \
+                 `window` the askings to the note (`written_at - read_at`): 1 is the very next asking — the reader \
+                 lost the journal's hand-off once — and more is a reader delayed across other threads' sections \
+                 (VICTORY_EPOCH_VERIFY=1)"
             );
             #[cfg(test)]
             LAST_REPORT.with(|slot| *slot.borrow_mut() = Some(report));
@@ -14097,14 +14122,17 @@ mod epoch_tests {
     fn a_disagreement_is_counted_where_the_summary_said_clean() {
         use std::sync::atomic::Ordering::Relaxed;
         let before = [EPOCH[2].load(Relaxed), EPOCH[6].load(Relaxed), EPOCH[7].load(Relaxed)];
+        // (The counter as `epoch_clean_at` takes it after the clean answer: a real
+        // asking, not the take. The counters below are all this test reads.)
+        let read_at = next_asking();
         // (Both said clean: no disagreement.)
-        epoch_compare(AT, AT + PAGE, 7, true, true, 1);
+        epoch_compare(AT, AT + PAGE, 7, read_at, true, true, 1);
         assert_eq!([EPOCH[2].load(Relaxed) - before[0], EPOCH[6].load(Relaxed) - before[1]], [1, 0]);
         // (The summary said clean, the walk did not: the one that matters.)
-        epoch_compare(AT, AT + PAGE, 7, true, false, 2);
+        epoch_compare(AT, AT + PAGE, 7, read_at, true, false, 2);
         assert_eq!([EPOCH[2].load(Relaxed) - before[0], EPOCH[6].load(Relaxed) - before[1]], [2, 1]);
         // (The walk said clean, the summary did not: no harm, no win.)
-        epoch_compare(AT, AT + PAGE, 7, false, true, 3);
+        epoch_compare(AT, AT + PAGE, 7, read_at, false, true, 3);
         assert_eq!(EPOCH[7].load(Relaxed) - before[2], 1);
         assert_eq!(EPOCH[6].load(Relaxed) - before[1], 1);
     }
