@@ -58,14 +58,6 @@ Scopes (exact names):
                                            precise_mb — NOT per frame, see below
   card.pieces_compared[per_frame.last30]   the every-tick CARD_STATS drain, per frame
 
-Cadence (T036, pinned): the host drains CARD_KINDS ("card compare by
-declaration") only on its five-second line, and divides that total by the
-frames of the last ~1 s meter line. The four numbers on that line are therefore
-totals over a measured, variable number of meter lines, divided by one line's
-frame count (one line may be a 3-frame stall), so they are not rates and no
-fixed divisor -- 5, or 5 s / 1 s, or the run's mean fps -- recovers the
-per-frame value. The committed traces show 3-5 lines per completed drain;
-adjacent drains measure 0, and neither observation is a hard upper bound.
   compare.<term>[drained.last30]
       The printed totals verbatim, in file order: never rescaled. The record
       carries "per_frame": false and "drain_frame_samples": [K, ...], the
@@ -82,6 +74,16 @@ adjacent drains measure 0, and neither observation is a hard upper bound.
       the only per-frame compare basis in the report. "per_frame": true. The
       printed sample is real, but a stall in one of the other four seconds is
       invisible in this series; clock_samples records the full tick coverage.
+
+Cadence (T036, pinned): the host drains CARD_KINDS ("card compare by
+declaration") only on its five-second line, and divides that total by the
+frames of the last ~1 s meter line. The four numbers on that line are therefore
+totals over a measured, variable number of meter lines, divided by one line's
+frame count (one line may be a 3-frame stall), so they are not rates and no
+fixed divisor -- 5, or 5 s / 1 s, or the run's mean fps -- recovers the
+per-frame value. The reference traces under run-dirs/ show 3-5 lines per
+completed drain; adjacent drains measure 0. Neither is a hard bound in either
+direction.
 
 Statistics (pinned): median = statistics.median; p90 = sorted[int(0.9*(n-1))].
 
@@ -341,7 +343,8 @@ DECOYS = [
 #
 # One meter line per ~1 s, and the host's five-second line lands after a
 # variable number of them. These synthetic windows stay inside the 3-5 range
-# measured in the committed traces; that range is evidence, not a host limit.
+# measured in the reference traces under run-dirs/; that range is evidence,
+# not a host limit.
 # Each line compares CARD_WHOLE_PER_FRAME pieces under whole-buffer declarations
 # and CARD_PRECISE_PER_FRAME under precise spans -- a rate that does not change
 # between the two traces.

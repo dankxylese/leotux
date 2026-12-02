@@ -12,8 +12,8 @@ accumulation by one second's frames. So "card compare by declaration: per frame
 meter lines divided by the frames of the last of them. It is not a rate and no
 divisor recovers one: the drain covers a variable number of lines (a 5 s check
 on its own clock), and the denominator is one line, which can be a stalled
-second. Completed drains in the committed traces cover 3–5 lines; adjacent
-drains cover 0, and neither observation is a hard upper bound.
+second. Completed drains in the reference traces under `run-dirs/` cover 3–5
+lines; adjacent drains cover 0. Neither is a hard bound in either direction.
 
 Two neighbouring card counters are sound and stay: `card_stats()`
 (`shadow.rs:584`) is called at `host.rs:10984`, before the `if !five` gate, so
@@ -38,9 +38,9 @@ Nothing in the output said the four numbers had a different basis.
   four-line drain landing on a 3-frame stall. The every-line rate is 700 whole
   + 30 precise pieces a frame (`730` on the `CARD_STATS` line); the drain prints
   `[4620, 4760, 3600, 10967, 3500]`, median `4620`. Dividing that by five gives
-  `924`, 27% off the `CARD_STATS` rate, so the test both requires the raw totals
-  to survive verbatim and rejects any fixed 5/1 (or 5 s / 1 s) quotient on a
-  `compare.`/`card.` series.
+  `924`, 27% off the `CARD_STATS` rate, so the test both requires the median of
+  the raw totals, un-rescaled, and rejects any fixed 5/1 (or 5 s / 1 s)
+  quotient on a `compare.`/`card.` series.
 - `test_10_a_drained_compare_total_cannot_decide_a_comparison` runs two traces
   with the same per-frame rate and different cadences (`[4, 4, 5, 5, 4]`,
   drained medians `4620` vs `3015`, 53% apart) and requires the drained series
@@ -151,11 +151,12 @@ deduplicating that JSON is outside this ticket.
 The next fresh review at `57b0a83` failed on the cleanup's own contract, not the
 parser: the fourth definition literal was still absent from `REQUIRED_TEXT`, and
 `3..7` was pinned as a host cadence range despite adjacent-drain zeroes and only
-3–5 appearing in the committed traces. The literal is now in `REQUIRED_TEXT`;
+3–5 appearing in the reference traces (run91/run92) and the other single-process
+captures under `run-dirs/`. The literal is now in `REQUIRED_TEXT`;
 deleting it from `text_report` makes test 08 fail on that exact string
 (`run-dirs/review-gates/t036/mutation-remove-drained-literal.log`). The contract
-now states measured cadence without a hard upper bound, and both synthetic
-fixtures stay within the observed 3–5 range. Tests 09 and 11 include a mid-run
+now states measured cadence without a hard bound in either direction, and both
+synthetic fixtures stay within the observed 3–5 range. Tests 09 and 11 include a mid-run
 three-line drain; test 11 now expects `[5,3,5]`. The earlier `[7,5,5]` RED above
 is retained only as the historical record of commit `c7cab908`.
 
@@ -164,5 +165,7 @@ real, but it prints on only one second in five, so a stall in another second is
 invisible in that series. The closing gate is 12 frame-budget, 24 tracker and 14
 CI-registration tests passing, compileall and diff checks clean. Run91, run92 and
 their comparison reproduce the `5c4519e4` JSON/text evidence byte-for-byte; only
-tests and documentation changed in this closure. A fresh review of the new exact
-HEAD is required before merge.
+tests and documentation changed in this closure. Final independent review at
+`05d7e143` passed with no blocking findings; its four wording/provenance nits
+are folded into this close commit without another re-review, as that review
+explicitly allowed.
