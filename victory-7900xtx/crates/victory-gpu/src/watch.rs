@@ -8129,10 +8129,9 @@ pub(crate) struct Terminal {
 #[cfg_attr(not(test), allow(dead_code))]
 impl Terminal {
     /// The line the record ends up in: the gate first, then every field the
-    /// decision saw, so one line of a run's log answers which return it was and
-    /// what was true there. (The page is printed as well as the block: run99's
-    /// read-only run began 0xf000 into its block, and the offset is part of what
-    /// the line is read for.)
+    /// decision saw, so one line answers which return it was and what was true there.
+    /// `page` and `off` are the 4 KiB [`KERNEL_PAGE`] the write landed in and the offset
+    /// within it; `block` is the 64 KiB block the guards book (run99: page + 0xfe8, block + 0xffe8).
     fn line(&self) -> String {
         let marks = &self.marks;
         format!(
@@ -8141,9 +8140,10 @@ impl Terminal {
              absent={} held={} desynced={} foreign={} left-alone={} aliased={}}}",
             self.gate.id(),
             self.at,
-            self.at & !(PAGE - 1),
+            // (`PAGE` here is the 64 KiB block, and the block has a field of its own: the page is the 4 KiB one.)
+            self.at & !(KERNEL_PAGE - 1),
             self.block,
-            self.at - self.block * BLOCK,
+            self.at & (KERNEL_PAGE - 1),
             self.loops,
             self.opened,
             self.refused,
@@ -13734,7 +13734,7 @@ mod tests {
             "at=0x89fcffe8",
             "page=0x89fcf000",
             "block=0x89fc",
-            "off=0xffe8",
+            "off=0xfe8",
             "loops=3",
             "opened=0",
             "refused=false",
