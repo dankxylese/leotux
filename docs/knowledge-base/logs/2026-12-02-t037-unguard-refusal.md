@@ -185,6 +185,11 @@ The full prefixed suite reported **557 passed, 3 failed, 42 ignored**
 runner-exposure failures and no new named failure. Conditions are preserved in
 `integ-3f03d780-conditions.txt`.
 
-A fresh final composed review is next. T037 itself has no separate runtime
-request in its done contract; T034, T035 and T010's already queued runtime
-requirements remain separate. No game has been launched.
+The final composed review **PASSED** at exact HEAD `2aca0f88` with no blocking
+or security finding
+(`/home/manse/.hermes/cache/scratch/t037-integrated-review-2aca0f88.md`). It
+verified T034/T035/T010 merge survival, all-view and foreign/title-owned
+protections, partial-success handling and both full-suite environments. Master
+was fast-forwarded to that exact reviewed tree, and T037 is **merged and closed**
+in `TODO.md`. Its own done contract needs no runtime request; T034, T035, T010
+and T011's queued runtime requirements remain separate. No game was launched.
