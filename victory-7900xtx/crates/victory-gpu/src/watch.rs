@@ -3176,6 +3176,98 @@ pub(crate) fn window_note_in_test() {
     journal_mut().note(page, WHOLE, at);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A clear a test has the refresh make between its clean read and its
+    /// second opinion, once ([`arm_window_clear`], [`arm_window_beside`]): the
+    /// block, and the site — `None` for a landing beside, which sets
+    /// [`BESIDE`] and then clears the bit.
+    static WINDOW_CLEAR_IN_TEST: std::cell::Cell<Option<(usize, Option<Why>)>> = const { std::cell::Cell::new(None) };
+    /// A republish a test has made between the second opinion's walk and the
+    /// comparison that reports it, once ([`arm_window_republish`]).
+    static WINDOW_REPUBLISH_IN_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ArmedWindowClear(());
+
+#[cfg(test)]
+impl Drop for ArmedWindowClear {
+    fn drop(&mut self) {
+        WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(None));
+    }
+}
+
+/// Test only: a clear of `block` in `Shadow::epoch_clean_at`'s window, at the
+/// site `why` names, once — what a give-back, a fault's open or a booking does
+/// to a block's bit.
+///
+/// A `PUBLISHED.clear` takes no lock, so unlike [`arm_window_note`] this may be
+/// armed on the path that already holds the copy's notes (`held: Some`) — the
+/// path a refresh's own walk reads them on. It must not inherit that seam's
+/// `held.is_none()` guard, which exists only because a note takes the
+/// journal's write lock.
+#[cfg(test)]
+pub(crate) fn arm_window_clear(block: usize, why: Why) -> ArmedWindowClear {
+    WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(Some((block, Some(why)))));
+    ArmedWindowClear(())
+}
+
+/// Test only: a landing beside the guard at `block` in the same window, once:
+/// [`put_beside`]'s order — [`BESIDE`] set, then the bit cleared through the
+/// same production helper.
+#[cfg(test)]
+pub(crate) fn arm_window_beside(block: usize) -> ArmedWindowClear {
+    WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(Some((block, None))));
+    ArmedWindowClear(())
+}
+
+/// Test only: the clear [`arm_window_clear`] or [`arm_window_beside`] armed,
+/// made now and disarmed. No production path makes a clear here.
+#[cfg(test)]
+pub(crate) fn window_clear_in_test() {
+    let Some((block, why)) = WINDOW_CLEAR_IN_TEST.with(|arm| arm.take()) else {
+        return;
+    };
+    match why {
+        Some(why) => unpublish(block, why),
+        None => {
+            BESIDE.set(block);
+            unpublish(block, Why::Beside);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ArmedWindowRepublish(());
+
+#[cfg(test)]
+impl Drop for ArmedWindowRepublish {
+    fn drop(&mut self) {
+        WINDOW_REPUBLISH_IN_TEST.with(|arm| arm.set(None));
+    }
+}
+
+/// Test only: `PUBLISHED.set(block)` between the second opinion's walk and the
+/// comparison that follows it, once — what the next asking's [`publish`] does
+/// to a span. A report that reads the bits again instead of reporting the words
+/// its own decision read cannot survive this; one that keeps them is unaffected.
+#[cfg(test)]
+pub(crate) fn arm_window_republish(block: usize) -> ArmedWindowRepublish {
+    WINDOW_REPUBLISH_IN_TEST.with(|arm| arm.set(Some(block)));
+    ArmedWindowRepublish(())
+}
+
+/// Test only: the republish [`arm_window_republish`] armed, made now and
+/// disarmed.
+#[cfg(test)]
+pub(crate) fn window_republish_in_test() {
+    let Some(block) = WINDOW_REPUBLISH_IN_TEST.with(|arm| arm.take()) else {
+        return;
+    };
+    PUBLISHED.set(block);
+}
+
 /// Whether this span is one of the sampled ones ([`verify_rate`]): a hash of
 /// its address and length, so the sample is spread over the frame's spans
 /// and the same span is not always taken.
@@ -3185,6 +3277,96 @@ pub(crate) fn epoch_sample(start: usize, end: usize) -> bool {
     }
     let n = start.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (end.rotate_left(17)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
     (n >> 24) as usize % verify_rate() == 0
+}
+
+/// Which of the two classes a refusal falls in: a note the journal made after
+/// the copy took the span (run92's), or a lapse of the answer's premise — a
+/// block that stopped being published with no note anywhere (run96's).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
+    Note,
+    Premise,
+}
+
+/// One [`Bits`] word as a read of it found it.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Word {
+    /// Which word of the bits it is (`block / 64`).
+    pub index: usize,
+    pub bits: u64,
+}
+
+/// The last clear recorded at a block ([`CLEARED_SLOTS`]).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LastClear {
+    /// No clear has marked it.
+    None,
+    /// The slot holds another block's mark: this block's is unknown.
+    Unknown,
+    /// The site that last cleared it.
+    By(Why),
+}
+
+/// The provenance of one `clean && !walk` refusal: what the loud line says
+/// beside `page` and `written_at`, and what a test of it reads.
+///
+/// The words are the ones the decision read (`nothing_new_in`'s `published()`),
+/// not a read made when the report is written. Between the walk and the report
+/// the next asking may publish the span again ([`publish`]), and a report that
+/// read the bits a second time would sometimes say nothing was wrong about a
+/// block that refused the walk. `beside` is `None` where the decision's
+/// short-circuit never reached it — `published()` asks `PUBLISHED` first and
+/// `BESIDE` only if that answered yes — and the report says so rather than
+/// pretending the word was read.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EpochReport {
+    pub class: Class,
+    /// The span's blocks: `first..last`.
+    pub first: usize,
+    pub last: usize,
+    /// `light()` as the decision read it. False: neither word was read.
+    pub light: bool,
+    /// The `PUBLISHED` word the walk refused on (None: it did not refuse there,
+    /// or did not get that far).
+    pub published: Option<Word>,
+    /// The `BESIDE` word, when the decision reached it.
+    pub beside: Option<Word>,
+    /// The span's blocks with no `PUBLISHED` bit at the walk.
+    pub unpublished: Vec<usize>,
+    /// The span's blocks with a `BESIDE` bit at the walk (empty if not read).
+    pub beside_blocks: Vec<usize>,
+    /// The one block to name, when exactly one of them failed.
+    pub block: Option<usize>,
+    /// The last clear recorded at `block`, where one is named.
+    pub clear: LastClear,
+}
+
+/// The last site that cleared `block`'s [`PUBLISHED`] bit, as far as the marker
+/// can say.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn last_clear(block: usize) -> LastClear {
+    // (T039 tests-ready: nothing stores a mark yet, so nothing is known of any
+    // block. The store is the implementation's one line in `unpublish`.)
+    let _ = block;
+    LastClear::None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The report the last refusal on this thread made ([`epoch_compare`]), for
+    /// a test of it.
+    static LAST_REPORT: std::cell::RefCell<Option<EpochReport>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test only: the [`EpochReport`] the last `clean && !walk` comparison on this
+/// thread made.
+#[cfg(test)]
+pub(crate) fn epoch_report_in_test() -> Option<EpochReport> {
+    LAST_REPORT.with(|report| report.borrow().clone())
 }
 
 /// The span `[start, end)` of copy `id` was answered `clean` by the summary

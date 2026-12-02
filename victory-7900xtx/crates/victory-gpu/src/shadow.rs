@@ -5223,6 +5223,13 @@ impl Shadow {
             dirty_remember(self.id, took, from, to);
         }
         if crate::watch::epoch_sample(from, to) {
+            // (Tests only: the clear that lands in the same window — a
+            // give-back, a fault's open, a landing beside — at the block a
+            // test armed. A clear takes no lock, so it is legal here with
+            // `held: Some` too; only the note below is kept to `held: None`,
+            // because it takes the journal's write lock.)
+            #[cfg(test)]
+            crate::watch::window_clear_in_test();
             // (Tests only: the write that lands between the answer just
             // computed and the second opinion that checks it — the window
             // run92's whole-span disagreement is in. Made by the journal's own
@@ -5248,6 +5255,12 @@ impl Shadow {
             let read = crate::watch::read();
             let walk = read.nothing_new(from, to, self.start as usize / PAGE, &notes.pages, since);
             drop(read);
+            // (Tests only: the next asking's publish of the block, between the
+            // walk and the report that follows it. A report that read the bits
+            // again instead of keeping the words its decision read would call
+            // the span clean here.)
+            #[cfg(test)]
+            crate::watch::window_republish_in_test();
             crate::watch::epoch_compare(from, to, since, clean, walk, self.id);
             if clean && !walk {
                 // The first answer is stale by the verifier's own evidence:
@@ -7175,6 +7188,18 @@ impl Shadow {
     /// count the answer is remembered against.
     pub(crate) fn epoch_clean_at_in_test(&self, from: usize, to: usize, since: u64, took: u64) -> bool {
         self.epoch_clean_at(from, to, since, took, None)
+    }
+
+    /// [`Shadow::epoch_clean_at`] as `nothing_new` asks it when the caller
+    /// already holds the copy's notes (`held: Some`): the notes are locked here
+    /// for the whole call, which is what a refresh's own walk does. A test of
+    /// the window's clear goes through this path because a `PUBLISHED.clear`
+    /// takes no lock and so is legal with the notes held, while a note in the
+    /// window is not made here (`window_note_in_test` takes the journal's write
+    /// lock, which must never be taken with the notes held).
+    pub(crate) fn epoch_clean_at_held_in_test(&self, from: usize, to: usize, since: u64, took: u64) -> bool {
+        let notes = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        self.epoch_clean_at(from, to, since, took, Some(&notes))
     }
 
     /// What shaders wrote goes into title memory ([`put_changed`]).
