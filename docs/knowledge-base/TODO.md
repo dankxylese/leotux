@@ -391,9 +391,10 @@ T017 arm.
 Deterministic evidence: integration `28a4d499` landed before the second
 review and is preserved; real-method RED, focused 3/3 and gate 545/0/42.
 First review passed `cf24f441`; second at `53e58ca6` FAILED the close record
-and premature merge while clearing production. Correction fixes record/comment
-and pins counters; final review pending. Runtime requires `VICTORY_REFRESH_EPOCH=1`
-and `VICTORY_EPOCH_VERIFY=1`, world engagement, zero faults/disagreements/losses.
+and premature merge while clearing production; `5acf19ba`'s re-review cleared
+mechanism/tests but failed one lock-wording error. Corrected; final review is
+pending. Runtime requires `VICTORY_REFRESH_EPOCH=1` and `VICTORY_EPOCH_VERIFY=1`,
+world engagement, zero unhandled faults, disagreements or descriptor losses.
 
 ## [x] T036 — Stop reporting 5-second CARD_KINDS totals as per-frame
 

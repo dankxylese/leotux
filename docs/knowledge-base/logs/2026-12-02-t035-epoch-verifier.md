@@ -169,17 +169,23 @@ but rejected the false two-PASS record, the merge ahead of its verdict, and the
 statement here that a second review passed at `cbd5f931` was therefore wrong.
 
 The merge is preserved under the no-rewrite rule and corrected forward. The
-comment now states the actual journal-before-notes order, the diagnostic says
-that the ordinary copy is taken rather than claiming the collector's raw-list
-fallback, and the disagreement fixture also pins `EPOCH[0]/[1]` unchanged for a
-withheld answer. The corrected focused gate passed **3/3** and the normal diag
+comment now distinguishes the fixture's journal WRITE, which must finish before
+the notes guard, from the later journal READ under that guard; it does not
+claim a blanket journal-before-notes rule. The diagnostic says that the
+ordinary copy is taken rather than claiming the collector's raw-list fallback,
+and the disagreement fixture also pins `EPOCH[0]/[1]` unchanged for a withheld
+answer. The corrected focused gate passed **3/3** and the normal diag
 serial gate passed **545, ignored 42, failed 0**; their logs are
 `green-review2-correction-focused.log` and
 `green-review2-correction-full-diag.log`. An earlier accidental host-target
 command failed at Windows-only imports before running a test and is not counted
-as a result. A further fresh review of this corrected HEAD is required; T035
-does not yet have two passing memory-model reviews and remains open for that
-and its runtime gate. A withheld span can be compared twice in one flush
+as a result. The follow-up review at `5acf19ba` again cleared the mechanism,
+tests and evidence, but failed the one remaining documentation finding: that
+correction still called journal-before-notes the required rule. This second
+wording correction names the WRITE/READ distinction above and changes no
+production behavior. A fresh re-review is required; T035 does not yet have two
+passing memory-model reviews and remains open for that and its runtime gate.
+A withheld span can be compared twice in one flush
 (`nothing_new`, then `update`), so `EPOCH[2]/[3]` count asks rather than unique
 spans; that is a bounded cost and counter-semantics observation, not a
 correctness change in this ticket.

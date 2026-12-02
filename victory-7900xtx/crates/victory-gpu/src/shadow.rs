@@ -5205,10 +5205,12 @@ impl Shadow {
             // `note`, never by a mocked answer: `crate::watch::arm_window_note`.)
             #[cfg(test)]
             if held.is_none() {
-                // Only the unheld fixture may take the journal here: this
-                // happens before the notes guard below, preserving the required
-                // journal-before-notes order. With `held: Some` the notes lock
-                // is already held, so taking the journal would invert it.
+                // Only the unheld fixture may take the journal's WRITE lock
+                // here: with `held: Some` the notes lock is already held, and
+                // `window_note_in_test`'s `journal_mut` must not be taken under
+                // it. With `held: None` the write finishes before the notes
+                // guard below; that guard then lives across the journal READ,
+                // which is the order this function uses.
                 crate::watch::window_note_in_test();
             }
             let mine;
