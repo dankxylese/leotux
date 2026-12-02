@@ -2437,15 +2437,26 @@ impl Bits {
 
     /// Whether a bit of `[first, last)` is set.
     fn any(&self, first: usize, last: usize) -> bool {
+        self.any_word(first, last).0
+    }
+
+    /// [`Bits::any`], with the word it read last (or the one that had a bit):
+    /// what a report names as the word the decision refused on. The reads and
+    /// their order are [`Bits::any`]'s — one piece is looked at only when the
+    /// span reaches it, and a piece that was never made is skipped.
+    fn any_word(&self, first: usize, last: usize) -> (bool, Option<Word>) {
         let mut block = first;
+        let mut read = None;
         while block < last {
             let word = block / 64;
             let until = ((word + 1) * 64).min(last);
             let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
             match self.piece(word) {
                 Some(piece) => {
-                    if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst) & mask != 0 {
-                        return true;
+                    let bits = piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst);
+                    read = Some(Word { index: word, bits });
+                    if bits & mask != 0 {
+                        return (true, read);
                     }
                     block = until;
                 }
@@ -2453,25 +2464,34 @@ impl Bits {
                 None => block = (word / Bits::WORDS + 1) * Bits::WORDS * 64,
             }
         }
-        false
+        (false, read)
     }
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
     fn all(&self, first: usize, last: usize) -> bool {
+        self.all_word(first, last).0
+    }
+
+    /// [`Bits::all`], with the word that was not all set (or, where no piece
+    /// was ever made for it, that word as zero): what a report names as the
+    /// word the decision refused on. The reads and their order are
+    /// [`Bits::all`]'s.
+    fn all_word(&self, first: usize, last: usize) -> (bool, Option<Word>) {
         let mut block = first;
         while block < last {
             let word = block / 64;
             let until = ((word + 1) * 64).min(last);
             let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
             let Some(piece) = self.piece(word) else {
-                return false;
+                return (false, Some(Word { index: word, bits: 0 }));
             };
-            if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire) & mask != mask {
-                return false;
+            let bits = piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire);
+            if bits & mask != mask {
+                return (false, Some(Word { index: word, bits }));
             }
             block = until;
         }
-        first < last
+        (first < last, None)
     }
 }
 
@@ -2494,6 +2514,159 @@ impl Bits {
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
+
+/// The site that cleared a block's [`PUBLISHED`] bit: what a report of a
+/// premise lapse names.
+///
+/// The guards' own record of a block (`Guards::protected`, `clean`, `opened`,
+/// `desynced`) is a non-atomic member of a shard's state, readable only under
+/// that shard's lock — which a refresh holding a copy's notes must not take
+/// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.1, `shadow.rs`'s
+/// `epoch_clean_at`). So the site is named where the clear is made instead,
+/// by a store that takes no lock at all.
+///
+/// Each is a distinct *site*, never merely a distinct state: 5459 clears a
+/// block that 5436 cleared two lines earlier, for every block of a group whose
+/// give-back Windows then refused, so one reason for both would let a refusal
+/// read as an ordinary give-back. The numbers are the marker's, not an ABI.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Why {
+    /// `put_beside`: the title's bytes landed at our view of the block.
+    Beside = 1,
+    /// `publish`: the bit was just set and cleared again because `BESIDE` held it.
+    PublishBeside,
+    /// `title_memory_allocated`: the block was given up as a placeholder.
+    Allocated,
+    /// `look_at_holes`: a placeholder was found filled.
+    HoleFilled,
+    /// `Held::drop`: memory of our own turned foreign.
+    HeldDropped,
+    /// `apply_runs`: an off-lock protection call gave the block back.
+    ApplyRuns,
+    /// `unguard_blocks`: an ordinary give-back.
+    Unguard,
+    /// `unguard_blocks`: the give-back was refused and the block recorded.
+    UnguardRefused,
+    /// `open_fault`: the block and its aliases told written before the store.
+    FaultTold,
+    /// `open_fault`: the block opened for the title's store.
+    FaultOpened,
+    /// `open_fault`: the kernel's own write let in over a placeholder.
+    FaultKernel,
+    /// `title_memory_splitting`: the view was split, so no page of it is clean.
+    Splitting,
+    /// `title_memory_unmapping_with_census`: the view was unmapped.
+    Unmapping,
+    /// `title_memory_regrouped`: the view was mapped again in another extent.
+    Regrouped,
+    /// `title_memory_freed`: the title's memory was freed.
+    Freed,
+    /// `title_memory_changed_with_census`: the runtime changed the mapping.
+    Changed,
+    /// `install`: the off-lock fallback resumed the store.
+    OffLockResumed,
+    /// `install`: the off-lock fallback's give-back was refused.
+    OffLockRefused,
+    /// `install`: a `desynced` block opened through its fallback.
+    DesyncedFallback,
+    /// `open_every_view`: every view of the page was opened.
+    EveryView,
+}
+
+impl Why {
+    /// Every site, so that a test can require the marker's table is complete.
+    pub(crate) const ALL: [Why; 20] = [
+        Why::Beside,
+        Why::PublishBeside,
+        Why::Allocated,
+        Why::HoleFilled,
+        Why::HeldDropped,
+        Why::ApplyRuns,
+        Why::Unguard,
+        Why::UnguardRefused,
+        Why::FaultTold,
+        Why::FaultOpened,
+        Why::FaultKernel,
+        Why::Splitting,
+        Why::Unmapping,
+        Why::Regrouped,
+        Why::Freed,
+        Why::Changed,
+        Why::OffLockResumed,
+        Why::OffLockRefused,
+        Why::DesyncedFallback,
+        Why::EveryView,
+    ];
+
+    /// The site's name in a report (`clear=fault_opened`).
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Why::Beside => "beside",
+            Why::PublishBeside => "publish_beside",
+            Why::Allocated => "allocated",
+            Why::HoleFilled => "hole_filled",
+            Why::HeldDropped => "held_dropped",
+            Why::ApplyRuns => "apply_runs",
+            Why::Unguard => "unguard",
+            Why::UnguardRefused => "unguard_refused",
+            Why::FaultTold => "fault_told",
+            Why::FaultOpened => "fault_opened",
+            Why::FaultKernel => "fault_kernel",
+            Why::Splitting => "splitting",
+            Why::Unmapping => "unmapping",
+            Why::Regrouped => "regrouped",
+            Why::Freed => "freed",
+            Why::Changed => "changed",
+            Why::OffLockResumed => "off_lock_resumed",
+            Why::OffLockRefused => "off_lock_refused",
+            Why::DesyncedFallback => "desynced_fallback",
+            Why::EveryView => "every_view",
+        }
+    }
+
+    /// The site a marker's low byte names, if it names one: [`Why::ALL`] is
+    /// searched rather than the discriminants being written a second time, so
+    /// a site added to the table is a site the marker can read back.
+    fn from_u8(mark: u8) -> Option<Why> {
+        Why::ALL.into_iter().find(|why| *why as u8 == mark)
+    }
+}
+
+/// How many blocks' last clear a report can name, by
+/// `block % CLEARED_SLOTS`: 8,192 slots of one word — the shape [`PUT`] has,
+/// with a mark rather than a count in each.
+///
+/// One word a slot holds the block and the site, so a block that finds
+/// another's mark there is reported unknown and never with that block's
+/// reason: a count may alias, an attribution may not.
+pub(crate) const CLEARED_SLOTS: usize = 1 << 13;
+
+/// The last clear recorded at each block, by `block % CLEARED_SLOTS`:
+/// `(block << 8) | why`, one relaxed store from the clear site.
+///
+/// Read for the verifier's line only, with no lock: the guards' own record of
+/// a block is a non-atomic member of a shard's state, and taking that shard's
+/// lock under a copy's notes is the one thing a refresh holding them must not
+/// do (`docs/knowledge-base/t021-dirty-index-decision.md` 7.1). No ordering is
+/// derived from this store and none is needed — the block is in the word, so
+/// an old, delayed or overwritten mark is answered as another block's or as
+/// none rather than as a reason.
+static CLEARED: [std::sync::atomic::AtomicU64; CLEARED_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; CLEARED_SLOTS];
+
+/// [`PUBLISHED`]'s bit of `block` is cleared, at the site `why` names.
+///
+/// Every place that stops trusting a block's bit clears it through here — a
+/// give-back, a fault's open, a landing beside, a remap, a booking — so that a
+/// block's last lapse is attributed to the site that made it. The clear is
+/// [`Bits::clear`]'s, unchanged: the same `SeqCst` `fetch_and` on the same
+/// piece, in the same place in each site's own order, under the lock that site
+/// already holds (and, for [`put_beside`], none). The mark beside it is one
+/// relaxed store and takes no lock either.
+fn unpublish(block: usize, why: Why) {
+    PUBLISHED.clear(block);
+    CLEARED[block % CLEARED_SLOTS].store(((block as u64) << 8) | why as u64, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
@@ -2595,7 +2768,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
         BESIDE.set(view / BLOCK);
     }
     for view in shown.iter().filter(|&&view| view != 0) {
-        PUBLISHED.clear(view / BLOCK);
+        unpublish(view / BLOCK, Why::Beside);
     }
     Beside::Done
 }
@@ -2626,7 +2799,7 @@ fn publish(pages: &[usize]) {
                 // (Put there since: whoever did clears the bit after this is
                 // set, or its own bit is found here.)
                 if BESIDE.any(block, block + 1) {
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::PublishBeside);
                 }
             }
         }
@@ -2721,7 +2894,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         let blocks: Vec<usize> = g.held.range(from..to).collect();
         for block in blocks {
             g.held.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Allocated);
         }
     }
 }
@@ -2774,7 +2947,7 @@ pub(crate) fn look_at_holes() {
             let mut g = guards_at(block * BLOCK);
             if g.held.contains(block) && uncommitted_end(block) <= block {
                 g.held.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::HoleFilled);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::warn!(
@@ -2793,14 +2966,56 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// What [`published`] read for one span, on this thread: the words the
+/// verifier's decision used, kept so that the report written after the walk
+/// names them and not a read made then ([`EpochReport`]).
+///
+/// One [`published`] call overwrites it, and the walk's is the last before
+/// `epoch_compare` on the same thread — a thread-local because only that
+/// thread reads it, and no atomic is needed for a report of one span.
+#[derive(Clone, Copy)]
+struct Words {
+    first: usize,
+    last: usize,
+    light: bool,
+    /// The `PUBLISHED` word the read refused on (None: it did not refuse there).
+    published: Option<Word>,
+    /// The `BESIDE` word, where the read got that far.
+    beside: Option<Word>,
+}
+
+thread_local! {
+    static READ_WORDS: std::cell::Cell<Option<Words>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
+///
+/// The words it reads are kept ([`Words`]) for the report of a refusal: the
+/// same two loads, in the same order and with the same short-circuits as
+/// before, and no read is made again later — by the time a report is written
+/// the next asking may have published the span again.
 fn published(start: usize, end: usize) -> bool {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (In this order: who puts something in beside a guard sets the one bit,
     // then clears the other, which an asking that is publishing the block may
     // just be setting.)
-    light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last)
+    let light = light();
+    let mut published = None;
+    let mut beside = None;
+    let mut answer = false;
+    if light {
+        let (all, word) = PUBLISHED.all_word(first, last);
+        if all {
+            let (any, word) = BESIDE.any_word(first, last);
+            beside = word;
+            answer = !any;
+        } else {
+            published = word;
+        }
+    }
+    READ_WORDS.with(|words| words.set(Some(Words { first, last, light, published, beside })));
+    answer
 }
 
 /// Whether a refresh may answer "nothing new" for a span from the journal's
@@ -2949,12 +3164,16 @@ pub(crate) fn armed_verify(rate: usize, dropped: Option<usize>) -> ArmedVerify {
 
 /// Since the last line: spans an answer said nothing was written of, their
 /// bytes, verifications of whole spans and the bytes they walked, disagreements
-/// this line and since the start (an answer omitted a write the journal had: the
-/// summary against the walk, or the collector short of the journal's own notes),
-/// the misses (an answer said more was written than the journal had: no harm, no
-/// win), and — apart from the whole-span counts, so one span checked twice is
-/// not counted twice — the refreshes whose collection was verified and the bytes
-/// they covered.
+/// this line and since the start (an answer was withheld because the span
+/// stopped being provably clean between the two reads: a note the journal had —
+/// `class=note` on the line — or a lapse of the premise, the bits refusing with
+/// no note anywhere: a block that stopped being published, or one that landed
+/// beside its guard and is still published — `class=premise`; found by the
+/// whole-span verifier, or by the collection one short of the journal's own
+/// notes), the misses (an answer said more was written than the journal had: no
+/// harm, no win), and — apart from the whole-span counts, so one span checked
+/// twice is not counted twice — the refreshes whose collection was verified and
+/// the bytes they covered.
 static EPOCH: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// [`untouched_since`]'s answer for `[start, end)` at asking `since`: whether
@@ -3039,6 +3258,99 @@ pub(crate) fn window_note_in_test() {
     journal_mut().note(page, WHOLE, at);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A clear a test has the refresh make between its clean read and its
+    /// second opinion, once ([`arm_window_clear`], [`arm_window_beside`]): the
+    /// block, and the site — `None` for a landing beside, which sets
+    /// [`BESIDE`] and then clears the bit.
+    static WINDOW_CLEAR_IN_TEST: std::cell::Cell<Option<(usize, Option<Why>)>> = const { std::cell::Cell::new(None) };
+    /// A republish a test has made between the second opinion's walk and the
+    /// comparison that reports it, once ([`arm_window_republish`]).
+    static WINDOW_REPUBLISH_IN_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ArmedWindowClear(());
+
+#[cfg(test)]
+impl Drop for ArmedWindowClear {
+    fn drop(&mut self) {
+        WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(None));
+    }
+}
+
+/// Test only: a clear of `block` in `Shadow::epoch_clean_at`'s window, at the
+/// site `why` names, once — what a give-back, a fault's open or a booking does
+/// to a block's bit.
+///
+/// A `PUBLISHED.clear` takes no lock, so unlike [`arm_window_note`] this may be
+/// armed on the path that already holds the copy's notes (`held: Some`) — the
+/// path a refresh's own walk reads them on. It must not inherit that seam's
+/// `held.is_none()` guard, which exists only because a note takes the
+/// journal's write lock.
+#[cfg(test)]
+pub(crate) fn arm_window_clear(block: usize, why: Why) -> ArmedWindowClear {
+    WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(Some((block, Some(why)))));
+    ArmedWindowClear(())
+}
+
+/// Test only: [`BESIDE`] set at `block` in the same window, once, and nothing
+/// else — the state [`put_beside`] passes through between setting the bit and
+/// clearing `PUBLISHED` for the views, and the one `publish` can be caught in
+/// (its comment: whoever clears does so after the bit is set). It is the only
+/// state in which `published()`'s short-circuit reaches the `BESIDE` word, so
+/// it is the only way a test can see that leg refuse; an ordinary landing
+/// clears `PUBLISHED` too and refuses on that leg, which T2 already covers.
+#[cfg(test)]
+pub(crate) fn arm_window_beside(block: usize) -> ArmedWindowClear {
+    WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(Some((block, None))));
+    ArmedWindowClear(())
+}
+
+/// Test only: the clear [`arm_window_clear`] or the landing [`arm_window_beside`]
+/// armed, made now and disarmed. No production path makes either here.
+#[cfg(test)]
+pub(crate) fn window_clear_in_test() {
+    let Some((block, why)) = WINDOW_CLEAR_IN_TEST.with(|arm| arm.take()) else {
+        return;
+    };
+    match why {
+        Some(why) => unpublish(block, why),
+        None => BESIDE.set(block),
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ArmedWindowRepublish(());
+
+#[cfg(test)]
+impl Drop for ArmedWindowRepublish {
+    fn drop(&mut self) {
+        WINDOW_REPUBLISH_IN_TEST.with(|arm| arm.set(None));
+    }
+}
+
+/// Test only: `PUBLISHED.set(block)` between the second opinion's walk and the
+/// comparison that follows it, once — what the next asking's [`publish`] does
+/// to a span. A report that reads the bits again instead of reporting the words
+/// its own decision read cannot survive this; one that keeps them is unaffected.
+#[cfg(test)]
+pub(crate) fn arm_window_republish(block: usize) -> ArmedWindowRepublish {
+    WINDOW_REPUBLISH_IN_TEST.with(|arm| arm.set(Some(block)));
+    ArmedWindowRepublish(())
+}
+
+/// Test only: the republish [`arm_window_republish`] armed, made now and
+/// disarmed.
+#[cfg(test)]
+pub(crate) fn window_republish_in_test() {
+    let Some(block) = WINDOW_REPUBLISH_IN_TEST.with(|arm| arm.take()) else {
+        return;
+    };
+    PUBLISHED.set(block);
+}
+
 /// Whether this span is one of the sampled ones ([`verify_rate`]): a hash of
 /// its address and length, so the sample is spread over the frame's spans
 /// and the same span is not always taken.
@@ -3050,9 +3362,205 @@ pub(crate) fn epoch_sample(start: usize, end: usize) -> bool {
     (n >> 24) as usize % verify_rate() == 0
 }
 
+/// Which of the two classes a refusal falls in: a note the journal made after
+/// the copy took the span (run92's), or a lapse of the answer's premise — the
+/// bits refused with no note anywhere: a block that stopped being published, or
+/// one that landed beside its guard and is still published (run96's). The leg
+/// is not in this name; the report's `published`/`beside`/`unpublished` fields
+/// say which it was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
+    Note,
+    Premise,
+}
+
+impl Class {
+    /// The class's name in a report (`class=premise`).
+    fn name(self) -> &'static str {
+        match self {
+            Class::Note => "note",
+            Class::Premise => "premise",
+        }
+    }
+}
+
+/// One [`Bits`] word as a read of it found it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Word {
+    /// Which word of the bits it is (`block / 64`).
+    pub index: usize,
+    pub bits: u64,
+}
+
+/// The last clear recorded at a block ([`CLEARED_SLOTS`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LastClear {
+    /// No clear has marked it.
+    None,
+    /// The slot holds another block's mark: this block's is unknown.
+    Unknown,
+    /// The site that last cleared it.
+    By(Why),
+}
+
+impl LastClear {
+    /// Its name in a report: the site's, or `unknown`, or `none`.
+    fn name(self) -> &'static str {
+        match self {
+            LastClear::None => "none",
+            LastClear::Unknown => "unknown",
+            LastClear::By(why) => why.name(),
+        }
+    }
+}
+
+/// The provenance of one `clean && !walk` refusal: what the loud line says
+/// beside `page` and `written_at`, and what a test of it reads.
+///
+/// The words are the ones the decision read (`nothing_new_in`'s `published()`),
+/// not a read made when the report is written. Between the walk and the report
+/// the next asking may publish the span again ([`publish`]), and a report that
+/// read the bits a second time would sometimes say nothing was wrong about a
+/// block that refused the walk. `beside` is `None` where the decision's
+/// short-circuit never reached it — `published()` asks `PUBLISHED` first and
+/// `BESIDE` only if that answered yes — and the report says so rather than
+/// pretending the word was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EpochReport {
+    pub class: Class,
+    /// The span's blocks: `first..last`.
+    pub first: usize,
+    pub last: usize,
+    /// `light()` as the decision read it. False: neither word was read.
+    pub light: bool,
+    /// The `PUBLISHED` word the walk refused on (None: it did not refuse there,
+    /// or did not get that far).
+    pub published: Option<Word>,
+    /// The `BESIDE` word, when the decision reached it.
+    pub beside: Option<Word>,
+    /// The blocks of the word the walk refused on that have no `PUBLISHED` bit
+    /// (empty where the walk did not refuse there: there is no failing word to
+    /// read them from). For a span of more than one word, only that word's
+    /// blocks — the first word that was not all set.
+    pub unpublished: Vec<usize>,
+    /// The blocks of the `BESIDE` word it read that have a bit set (empty where
+    /// the decision's short-circuit never read it).
+    pub beside_blocks: Vec<usize>,
+    /// The one block to name, when exactly one block of the word it read failed
+    /// the predicate — on either leg: `unpublished` and `beside_blocks`
+    /// together. (A span wider than one word reports the first failing word
+    /// only, so a later word's blocks are not named.)
+    pub block: Option<usize>,
+    /// The last clear recorded at `block`, where one is named. It is the cause
+    /// only when the walk refused on `PUBLISHED`: a `BESIDE` leg refusal names
+    /// a block whose bit is still set, so its last clear is an older event and
+    /// the line says so by printing `beside_at_walk` beside it. (A clear of the
+    /// same block between the window and the line overwrites the slot, so this
+    /// is the last one recorded, not necessarily the one in the window.)
+    pub clear: LastClear,
+}
+
+/// The last site that cleared `block`'s [`PUBLISHED`] bit, as far as the marker
+/// can say: [`LastClear::None`] if no clear has marked the block,
+/// [`LastClear::Unknown`] if the slot holds another block's mark, and
+/// [`LastClear::By`] otherwise. Lock-free, and the caller's own thread may
+/// have written the mark it reads.
+pub(crate) fn last_clear(block: usize) -> LastClear {
+    let mark = CLEARED[block % CLEARED_SLOTS].load(std::sync::atomic::Ordering::Relaxed);
+    if mark == 0 {
+        return LastClear::None;
+    }
+    if (mark >> 8) as usize != block {
+        return LastClear::Unknown;
+    }
+    match Why::from_u8(mark as u8) {
+        Some(why) => LastClear::By(why),
+        // (A block in the word with no site of the table's in it: no clear of
+        // this process wrote that mark.)
+        None => LastClear::Unknown,
+    }
+}
+
+/// Test only: forget the marker at `block`'s slot, so that a fixture can read a
+/// block that no clear of *this test* has marked.
+///
+/// The table is process-global and every test that unguards real memory writes
+/// marks into it, so a fixture block's slot (`block % CLEARED_SLOTS`) may hold
+/// another test's mark by the time it is read. Zeroing the one slot the fixture
+/// uses changes nothing a production path reads: no clear makes a zero mark,
+/// and `last_clear` answers it as [`LastClear::None`] either way.
+#[cfg(test)]
+pub(crate) fn forget_clear(block: usize) {
+    CLEARED[block % CLEARED_SLOTS].store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The report the last refusal on this thread made ([`epoch_compare`]), for
+    /// a test of it.
+    static LAST_REPORT: std::cell::RefCell<Option<EpochReport>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test only: the [`EpochReport`] the last `clean && !walk` comparison on this
+/// thread made.
+#[cfg(test)]
+pub(crate) fn epoch_report_in_test() -> Option<EpochReport> {
+    LAST_REPORT.with(|report| report.borrow().clone())
+}
+
+/// The blocks of `[first, last)` that lie in `word` and whose bit is `set`.
+fn blocks_of(first: usize, last: usize, word: Word, set: bool) -> Vec<usize> {
+    let lo = first.max(word.index * 64);
+    let hi = last.min((word.index + 1) * 64);
+    let want = u64::from(set);
+    (lo..hi).filter(|&block| (word.bits >> (block % 64)) & 1 == want).collect()
+}
+
+/// The report of one `clean && !walk` refusal: the words its decision read
+/// (taken from [`Words`], and never read again), the blocks of the span those
+/// words say failed, the one block to name, the last clear recorded at it, and
+/// the class the journal's own note — or its absence — gives the event.
+fn epoch_report(start: usize, end: usize, note: Option<(usize, u64)>) -> EpochReport {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // (The capture of this span, or none: a capture of another span is not this
+    // report's evidence. `light` is the switch as it stands, which one
+    // `OnceLock` fixes for the run.)
+    let (light, published, beside) = match READ_WORDS.with(|words| words.take()) {
+        Some(words) if words.first == first && words.last == last => (words.light, words.published, words.beside),
+        _ => (light(), None, None),
+    };
+    let unpublished = published.map_or_else(Vec::new, |word| blocks_of(first, last, word, false));
+    let beside_blocks = beside.map_or_else(Vec::new, |word| blocks_of(first, last, word, true));
+    let block = match (unpublished.as_slice(), beside_blocks.as_slice()) {
+        ([one], []) | ([], [one]) => Some(*one),
+        _ => None,
+    };
+    EpochReport {
+        class: match note {
+            Some(_) => Class::Note,
+            None => Class::Premise,
+        },
+        first,
+        last,
+        light,
+        published,
+        beside,
+        unpublished,
+        beside_blocks,
+        block,
+        clear: block.map_or(LastClear::None, last_clear),
+    }
+}
+
 /// The span `[start, end)` of copy `id` was answered `clean` by the summary
-/// and `walk` by the full [`nothing_new`]: compared, counted, and said
-/// loudly if the summary answered clean and the walk did not.
+/// and `walk` by the full [`nothing_new`]: compared, counted, and said loudly
+/// if the summary answered clean and the walk did not.
+///
+/// The line names the class of the refusal — a note in the journal
+/// (`class=note`) or a lapse of the premise with no note anywhere
+/// (`class=premise`) — the block that failed, and the last clear the marker
+/// recorded there; the words it names are the ones the walk read
+/// ([`epoch_report`]), never a read of its own.
 pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, walk: bool, id: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     EPOCH[2].fetch_add(1, Relaxed);
@@ -3061,18 +3569,50 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
         EPOCH[4].fetch_add(1, Relaxed);
         let all = EPOCH[6].fetch_add(1, Relaxed) + 1;
         // Loudly: every one of the first 64, then one in a power of two.
-        if all <= 64 || all.is_power_of_two() {
-            let (page, at) = journal()
-                .first_write_after(start, end, since)
-                .unwrap_or((0, 0));
+        // (Tests: every one, so a test's report does not depend on how many
+        // the suite has counted before it.)
+        if all <= 64 || all.is_power_of_two() || cfg!(test) {
+            // (One read of the journal, the one this line has always made: the
+            // note it finds, or none. `written_at = 0` is neither a page nor a
+            // time — askings start at 1 — so a report of `class=premise` says
+            // the span had no note at all.)
+            let note = journal().first_write_after(start, end, since);
+            let (page, at) = note.unwrap_or((0, 0));
+            let report = epoch_report(start, end, note);
+            let block = report
+                .block
+                .map_or_else(|| "none".to_string(), |block| format!("{:#x}", block * BLOCK));
+            let published_at_walk = match report.published {
+                Some(word) => format!("{:#x}@{:#x}", word.bits, word.index),
+                None => "none".to_string(),
+            };
+            let beside_at_walk = match report.beside {
+                Some(word) => format!("{:#x}@{:#x}", word.bits, word.index),
+                None => "not-read".to_string(),
+            };
             tracing::error!(
                 id,
                 span = format_args!("{start:#x}..{end:#x}"),
                 since,
                 page = format_args!("{:#x}", page * PAGE),
                 written_at = at,
-                "a refresh's whole-span answer said nothing was written since the copy took it, and walking its pages found a write: the clean answer is withheld and the ordinary copy is taken (VICTORY_EPOCH_VERIFY=1)"
+                class = report.class.name(),
+                block = block.as_str(),
+                blocks = report.last - report.first,
+                unpublished = report.unpublished.len(),
+                beside = report.beside_blocks.len(),
+                published_at_walk = published_at_walk.as_str(),
+                beside_at_walk = beside_at_walk.as_str(),
+                clear = report.clear.name(),
+                "a refresh's whole-span answer said nothing was written since the copy took it, and its own walk \
+                 disagreed: the clean answer is withheld and the ordinary copy is taken. `class=note` is a write the \
+                 journal had (`page`/`written_at`); `class=premise` is no note anywhere — a block that stopped being \
+                 published, or one that landed beside its guard and is still published (`published_at_walk` and \
+                 `beside_at_walk` say which), which no journal read can explain. The line names that block and the \
+                 last clear recorded there (VICTORY_EPOCH_VERIFY=1)"
             );
+            #[cfg(test)]
+            LAST_REPORT.with(|slot| *slot.borrow_mut() = Some(report));
         }
     } else if walk && !clean {
         EPOCH[5].fetch_add(1, Relaxed);
@@ -3136,8 +3676,8 @@ pub(crate) fn epoch_line(frames: f64) -> String {
     format!(
         "{:.0} spans answered clean ({:.1} MB), {:.1} whole-span verifications over {:.1} MB, {:.1} \
          collection verifications over {:.1} MB; disagreements {:.1} a frame, {} since the start (an \
-         answer omitted a write the journal had); misses {:.1} a frame, {} since the start (an answer \
-         said more was written than the journal had)",
+         answer withheld: the journal had a note, or a block stopped being published or became beside); \
+         misses {:.1} a frame, {} since the start (an answer said more was written than the journal had)",
         of(0),
         of(1) / 1e6,
         of(2),
@@ -4088,7 +4628,7 @@ impl Drop for Held {
             self.protected.remove(block);
             self.clean.remove(block);
             alias_forgotten(self, block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::HeldDropped);
             PROTECTED.clear(block);
         }
         let _ = GUARDS_HELD.try_with(|h| h.set(None));
@@ -5143,7 +5683,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     // change with no fault to tell the journal — a page it
                     // answered "nothing new" for would keep the bytes from
                     // before the write.)
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::ApplyRuns);
                     back.push(block);
                 }
             }
@@ -5433,7 +5973,7 @@ fn unguard_blocks(blocks: &[usize]) {
         for &block in &group {
             g.protected.remove(block);
             g.clean.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Unguard);
         }
         // ([`make_writable`] counts its own time, which the asks line prints
         // as changing protections.) Its answer is the group's — one bool for
@@ -5456,7 +5996,7 @@ fn unguard_blocks(blocks: &[usize]) {
                 // exact — read-only, no entry, no bit, the page shown once,
                 // which is the provenance [`desynced_block`] asks.)
                 g.clean.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::UnguardRefused);
                 g.desynced.insert(block);
             }
         }
@@ -5965,7 +6505,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             let mut g = Guards::lock(shard_of_block);
             for block in group {
                 g.clean.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::FaultTold);
                 if !one {
                     alias_forgotten(&mut g, block);
                 }
@@ -6014,7 +6554,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                 g.protected.remove(block);
                 g.clean.remove(block);
                 alias_forgotten(&mut g, block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::FaultOpened);
                 // (A title's write opening a block a protection call is over:
                 // when that call lands the block is read-only again with no
                 // bit or entry of ours, and the write after it is the
@@ -6075,7 +6615,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::FaultKernel);
                 }
             }
             g.kernel.push((from, to));
@@ -6316,7 +6856,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         let mut g = Guards::lock(shard);
         for block in group {
             g.clean.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Splitting);
         }
     }
     open(at, at.saturating_add(len));
@@ -6729,7 +7269,7 @@ fn title_memory_unmapping_with_census(at: usize, len: usize, forget_views: bool)
         for &block in whole.iter().filter(|block| (from..to).contains(*block)) {
             g.protected.remove(block);
             g.clean.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Unmapping);
             PROTECTED.clear(block);
             g.desynced.remove(&block);
         }
@@ -6858,7 +7398,7 @@ pub fn title_memory_regrouped(at: usize, len: usize, section: usize, offset: u64
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::Regrouped);
                 }
             }
             let blocks: Vec<usize> = g.protected.range(first..last).collect();
@@ -6943,7 +7483,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         for block in absent {
             g.absent.remove(block);
             if g.held.remove(block) {
-                PUBLISHED.clear(block);
+                unpublish(block, Why::Freed);
             }
         }
         let foreign: Vec<usize> = g.foreign.range(from..to).copied().collect();
@@ -7079,7 +7619,7 @@ fn title_memory_changed_with_census(at: usize, len: usize, forget_views: bool) {
         for block in absent {
             g.absent.remove(block);
             if g.held.remove(block) {
-                PUBLISHED.clear(block);
+                unpublish(block, Why::Changed);
             }
         }
         let foreign: Vec<usize> = g.foreign.range(from..to).copied().collect();
@@ -7302,7 +7842,7 @@ pub(crate) fn install() {
                 // success clears the bit, as before.)
                 if make_writable(&[block]) {
                     g.clean.remove(block);
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::OffLockResumed);
                     g.desynced.remove(&block);
                     #[cfg(feature = "diagnostics")]
                     crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
@@ -7322,7 +7862,7 @@ pub(crate) fn install() {
                 // recovery refused. Nothing of the page is left clean or
                 // published for a copy to trust.)
                 g.clean.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::OffLockRefused);
                 g.desynced.insert(block);
             }
         }
@@ -7350,7 +7890,7 @@ pub(crate) fn install() {
                 // is writable, and nothing is noted as opened unless it is.)
                 if one_view && make_writable(&[block]) {
                     g.clean.remove(block);
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::DesyncedFallback);
                     g.desynced.remove(&block);
                     g.opened(block);
                     #[cfg(feature = "diagnostics")]
@@ -7497,7 +8037,7 @@ fn open_every_view(block: usize) -> bool {
     for &each in &views {
         let mut g = Guards::lock(shard_of(each));
         g.clean.remove(each);
-        PUBLISHED.clear(each);
+        unpublish(each, Why::EveryView);
         alias_forgotten(&mut g, each);
     }
     // (Every one the guards hold read-only — the fault's own block included,
@@ -13728,5 +14268,296 @@ mod whole_span_verifier_tests {
         PUBLISHED.set(block);
         assert!(published(SPAN, SPAN + BLOCK), "the fixture's block is published");
         (SPAN, block, room)
+    }
+
+    /// T039's fixture: `blocks` blocks from the same 4 MiB title address, every
+    /// bit published and none beside. Run96's span shape is `blocks == 64`: one
+    /// `Bits` word over 4 MiB of 64 KiB blocks, starting at a word boundary.
+    /// `span` is page aligned, `first` its first block, `room` the copy's CPU
+    /// side.
+    fn published_run(blocks: usize) -> (usize, usize, Vec<u8>) {
+        const SPAN: usize = 0x0040_0000;
+        let room = vec![0u8; blocks * BLOCK];
+        let first = SPAN / BLOCK;
+        for block in first..first + blocks {
+            PUBLISHED.clear(block);
+            BESIDE.clear(block);
+        }
+        for block in first..first + blocks {
+            PUBLISHED.set(block);
+        }
+        assert!(
+            published(SPAN, SPAN + blocks * BLOCK),
+            "the fixture's {blocks} blocks are published and none is beside"
+        );
+        (SPAN, first, room)
+    }
+
+    /// T039's report of the refusal just made: what the loud line is to say
+    /// about it beside `page` and `written_at`.
+    fn epoch_report() -> EpochReport {
+        epoch_report_in_test().expect(
+            "the verifier made no provenance report for the refusal: epoch_compare neither captures the words its \
+             decision read nor classifies the lapse (T039)",
+        )
+    }
+
+    /// T039 (T1): run96's mechanism, through the real method. The answer is
+    /// clean at the take; one block stops being published in the verifier's
+    /// window; the walk refuses; and the journal has no note anywhere in the
+    /// span. The line this made before T039 said only `page=0x0 written_at=0`
+    /// — no class, no block, no site — which is why the event cost a run to
+    /// attribute, and why the dig enumerated three sites where there are
+    /// twenty.
+    #[test]
+    fn a_clear_in_the_window_is_reported_as_a_premise_lapse_at_its_block() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let before = [
+            EPOCH[2].load(Relaxed),
+            EPOCH[4].load(Relaxed),
+            EPOCH[6].load(Relaxed),
+            EPOCH[0].load(Relaxed),
+            EPOCH[1].load(Relaxed),
+        ];
+        let _clear = arm_window_clear(block, Why::FaultOpened);
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a block that stopped being published in the window is not answered clean");
+        assert_eq!(
+            journal().first_write_after(span, span + BLOCK, since),
+            None,
+            "run96's fields: the journal has no note in the span at any read"
+        );
+        assert_eq!(EPOCH[2].load(Relaxed) - before[0], 1, "the whole-span verifier compared the span once");
+        assert_eq!(EPOCH[4].load(Relaxed) - before[1], 1, "the refusal is counted where it always was");
+        assert_eq!(EPOCH[6].load(Relaxed) - before[2], 1, "and once on the loud line");
+        assert_eq!(EPOCH[0].load(Relaxed) - before[3], 0, "a withheld answer is not counted as answered");
+        assert_eq!(EPOCH[1].load(Relaxed) - before[4], 0, "and none of its bytes are answered clean");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Premise, "no note in the span: the lapse is the premise's, not a note's");
+        assert_eq!((report.first, report.last), (block, block + 1), "the span the report names");
+        assert_eq!(report.unpublished, vec![block], "the one block that stopped being published");
+        assert_eq!(report.block, Some(block), "the report names that block");
+        assert_eq!(report.clear, LastClear::By(Why::FaultOpened), "and the site that cleared it, from the marker");
+    }
+
+    /// T039 (T2): run96's own span shape — sixty-four blocks, one `Bits` word,
+    /// and the clear at a block that is neither the span's first nor its
+    /// lowest. The journal has no note in the span beyond the one that grew the
+    /// summaries to it, so the refusal is the premise's alone. A report that
+    /// looked at the span's first block, or at one block and called it the
+    /// span, cannot produce this.
+    #[test]
+    fn a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean over all sixty-four blocks");
+        assert!(journal().untouched(from, to, since), "and the journal is quiet, not only the bits");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _clear = arm_window_clear(target, Why::Unguard);
+        let answer = shadow.epoch_clean_at_in_test(from, to, since, 0);
+        assert!(!answer, "one unpublished block of sixty-four is enough to withhold the answer");
+        assert_eq!(journal().first_write_after(from, to, since), None, "run96's fields: no note in the span");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Premise, "no note in the span");
+        assert_eq!((report.first, report.last), (first, first + 64), "the whole span, not the block");
+        assert_eq!(
+            report.unpublished,
+            vec![target],
+            "exactly one block of the sixty-four, and not the first: a report of the span's first block cannot name this"
+        );
+        assert_eq!(
+            report.beside, None,
+            "the decision refused on PUBLISHED and its short-circuit never read BESIDE: the report must not claim it did"
+        );
+        assert!(report.beside_blocks.is_empty(), "and nothing is reported beside");
+        assert_eq!(report.block, Some(target), "the report names the block that failed");
+        assert_eq!(report.clear, LastClear::By(Why::Unguard), "and the site that cleared it");
+        let word = report.published.expect("the PUBLISHED word the walk refused on").bits;
+        assert_eq!(word & (1 << 37), 0, "in the captured word itself, block thirty-seven's bit was clear");
+        assert_eq!(
+            word,
+            u64::MAX ^ (1 << 37),
+            "and every other bit of the span's word was set: bit thirty-seven alone was clear"
+        );
+    }
+
+    /// T039 (T3): the other leg — `BESIDE` set at a block whose `PUBLISHED` bit
+    /// is still set, the state `put_beside` passes through between its two
+    /// loops and the only one in which `published()`'s short-circuit reaches
+    /// the `BESIDE` word. Its refusal has the same *shape* as a cleared bit
+    /// (clean, then not published, no note, `page=0x0`), which is exactly why
+    /// run96's line could not tell the two apart. The report must: every block
+    /// is still published here, and `BESIDE` is what the walk refused on.
+    #[test]
+    fn a_landing_beside_in_the_window_is_reported_as_beside_and_not_as_an_unpublished_block() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _landing = arm_window_beside(target);
+        let answer = shadow.epoch_clean_at_in_test(from, to, since, 0);
+        assert!(!answer, "a block that landed beside its guard is not answered clean");
+        assert_eq!(journal().first_write_after(from, to, since), None, "and no note was made for it");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Premise, "no note in the span");
+        assert!(report.unpublished.is_empty(), "every block was still published: nothing of PUBLISHED moved");
+        assert_eq!(report.beside_blocks, vec![target], "the landing beside the guard, at its block");
+        assert_eq!(
+            report.published, None,
+            "PUBLISHED held every block, so the walk refused on the BESIDE word and there is no failing PUBLISHED word to report"
+        );
+        assert_eq!(report.beside.map(|word| word.bits & (1 << 37)), Some(1 << 37), "the BESIDE word the decision read");
+        assert_eq!(report.block, Some(target), "the report names that block");
+        // (The marker at this block is not this refusal's cause — its bit is
+        // still set — so it is not asserted here: what separates this case from
+        // T2's is the leg the decision refused on, not the last clear of a block
+        // that did not clear.)
+    }
+
+    /// T039 (T4): the report must carry the words its decision read, not a read
+    /// made when the line is written. Here the block is published again between
+    /// the walk and the report — what `publish` does to a span on its next
+    /// asking — so a report that read the bits again would say nothing was
+    /// wrong about a block that had just refused the walk.
+    #[test]
+    fn a_republish_before_the_report_does_not_falsify_the_words_the_walk_read() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _clear = arm_window_clear(target, Why::Unguard);
+        let _republish = arm_window_republish(target);
+        let answer = shadow.epoch_clean_at_in_test(from, to, since, 0);
+        assert!(!answer, "the answer was withheld on what the walk saw");
+        assert!(
+            published(from, to),
+            "the block was published again after the walk: the bits now say nothing is wrong"
+        );
+        let report = epoch_report();
+        assert_eq!(
+            report.unpublished,
+            vec![target],
+            "the words the decision read, not the words now: a republish after the walk must not falsify the report"
+        );
+        assert_eq!(report.block, Some(target), "the block is still named");
+        assert_eq!(report.clear, LastClear::By(Why::Unguard), "and the marker stands, as no republish clears it");
+    }
+
+    /// T039 (T5): the marker's table, through the production write path. Every
+    /// site leaves its own reason, and a slot that has another block's mark
+    /// reports unknown rather than that block's reason — an attribution must
+    /// not alias the way a count may.
+    #[test]
+    fn the_last_clear_marker_names_its_site_or_unknown_but_never_another_blocks() {
+        // (A block no fixture of this file uses: 256 GiB, past every copy and
+        // every bit the other tests touch. The marker table is process-global
+        // though, and any earlier test that unguarded real memory may have
+        // written this block's slot — so the fixture forgets it before reading
+        // a block that no clear has marked. Every read afterwards follows a
+        // write this test made to the same slot, and needs no such thing.)
+        const SCRATCH: usize = 1 << 22;
+        forget_clear(SCRATCH);
+        assert_eq!(last_clear(SCRATCH), LastClear::None, "a block no clear has marked");
+        let mut names = std::collections::BTreeSet::new();
+        for why in Why::ALL {
+            unpublish(SCRATCH, why);
+            assert_eq!(last_clear(SCRATCH), LastClear::By(why), "the marker names the site that cleared the block: {why:?}");
+            assert!(names.insert(why.name()), "two sites report the same name: {}", why.name());
+        }
+        assert_eq!(names.len(), Why::ALL.len(), "every site has a name of its own");
+        // (One word a slot: a second block hashing to it overwrites the first's
+        // mark, and neither may be reported as the other.)
+        let other = SCRATCH + CLEARED_SLOTS;
+        unpublish(SCRATCH, Why::FaultTold);
+        unpublish(other, Why::EveryView);
+        assert_eq!(
+            last_clear(SCRATCH),
+            LastClear::Unknown,
+            "a slot overwritten by another block's clear reports unknown, never that block's reason"
+        );
+        assert_eq!(last_clear(other), LastClear::By(Why::EveryView), "and the block whose mark is there is named");
+    }
+
+    /// T039 (T7): the clear on the path that already holds the copy's notes
+    /// (`held: Some`, which `Shadow::nothing_new` reaches and the note seam
+    /// cannot be armed on). A clear takes no lock, so the seam is legal here; a
+    /// seam that copied the note's `held.is_none()` guard never fires, the walk
+    /// finds the span published, and the answer is shipped.
+    #[test]
+    fn a_clear_in_the_window_reaches_the_path_that_holds_the_copys_notes() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _clear = arm_window_clear(target, Why::ApplyRuns);
+        let answer = shadow.epoch_clean_at_held_in_test(from, to, since, 0);
+        assert!(!answer, "the withheld answer does not depend on who took the notes lock");
+        let report = epoch_report();
+        assert_eq!(report.unpublished, vec![target], "and the report names what the held path's walk saw");
+        assert_eq!(report.block, Some(target), "the block");
+        assert_eq!(report.clear, LastClear::By(Why::ApplyRuns), "and the site");
+    }
+
+    /// T039 (T8): the other class, in the same window and the same shape — a
+    /// note the journal made after the take, which is run92's event. Without a
+    /// class field a report could call every refusal a premise lapse, and every
+    /// test above would still pass.
+    #[test]
+    fn a_note_in_the_window_is_reported_as_a_note_and_not_a_premise_lapse() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let _write = arm_window_note(block, next_asking());
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a note in the window still withholds the answer");
+        assert!(
+            journal().first_write_after(span, span + BLOCK, since).is_some(),
+            "the journal has a note in the span after the take: this is run92's class, not run96's"
+        );
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Note, "a note in the span is the note class, never the premise's");
     }
 }
