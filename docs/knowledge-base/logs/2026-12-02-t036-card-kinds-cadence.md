@@ -70,6 +70,34 @@ KEEP/REVERT verdict; they are totals over an unknown number of meter lines.
 Run91's declaration block has to be rederived from `CARD_STATS` or left to
 T008's class census.
 
+## Implemented, parser only
+
+`scripts/frame_budget.py` now carries both bases and says which is which.
+
+- `CARD_COPIES_RE` reads the `CARD_STATS` line into `card.pieces_compared`, the
+  only series flagged `"per_frame": true`.
+- The declaration block's four series keep their raw values under
+  `drained.last30`, each record carrying `"per_frame": false` and
+  `"drain_frame_samples"`, the meter lines counted between declaration lines
+  (0 when two are adjacent, so a synthetic trace without meter lines still
+  reports).
+- Text mode appends `basis=drained over N line(s) 7,5,5,5, not per frame` to
+  those lines and states the definition among the trailing literals.
+- `comparison_report` compares only records `comparable()` accepts: a
+  `per_frame` false record is skipped in `deltas`, and the workload terms read
+  through `comparable_median()` so a drained term can never enter the verdict.
+  Draws, submissions, title-copy, checked-MB and the verdict bounds are
+  unchanged.
+- No rescaling anywhere, and no Rust change: the host still prints the same
+  bytes, and its `card_stats()`/`CARD_PASSES` behaviour is untouched.
+
+A manual probe — the regex against the host's literal line, and `parse_trace`
+plus `comparison_report` on a hand-written three-line trace — shows the
+drained total verbatim (`2100` pieces over `[3]` meter lines), `per_frame`
+false, `card.pieces_compared` 730 per frame, no `compare.` key in the delta
+table, and the workload gate unmoved. No test suite was run in this step; the
+GREEN and real-trace passes belong to the orchestrator.
+
 ## Red, then resume
 
     python -I tests/test_frame_budget.py                       # all ten tests
@@ -77,7 +105,10 @@ T008's class census.
     python -m compileall -q tests/test_frame_budget.py
     python -I tests/test_ci_registration.py                    # the file is still selected
 
-On the unfixed parser `9`, `10`, and the four tests whose scope moved with the
-contract (`03`, `06`, `07`, `08`) fail — six failures, every one of them the
-cadence, and `01`, `02`, `04`, `05` still pass, so the RED is attributable.
-`TODO.md` and `scripts/frame_budget.py` are untouched by this step.
+RED was confirmed at `f52f8c84` (`python -I tests/test_frame_budget.py`, exit 1,
+`run-dirs/review-gates/t036-red-f52f8c84.log`): failures in `03` (four
+subtests), `06` (two), `07`, `08`, `09` and `10`, with `01`, `02`, `04` and `05`
+passing — six failures, every one of them the cadence. `TODO.md` is still
+untouched; closing T036 needs the orchestrator's GREEN, a real trace whose
+declaration block is reported as drained, and T007's report moved onto the
+`card.pieces_compared` basis or left to T008's census.
