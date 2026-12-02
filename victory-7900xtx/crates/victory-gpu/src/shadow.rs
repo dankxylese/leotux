@@ -8365,6 +8365,152 @@ mod window_tests {
     }
 }
 
+/// T010 review B2: what [`exact_filled`] may read, and what the copy it makes
+/// may hold past the view. The fill reads `len.next_multiple_of(256)` bytes
+/// from the title, while the copy is of `len` — the range `make_twinned`
+/// justified (`min(constant_bytes(size), shadow.left(address)) & !3`). The
+/// padding the host's 256 round adds is in no view the title declared, so it
+/// must be zeros: those bytes are a neighbour's, and a neighbour's page need
+/// not be there at all.
+#[cfg(test)]
+mod exact_fill_tests {
+    use super::{Shadow, exact_filled};
+
+    /// The dword the fixture's title memory holds, distinct per dword and
+    /// never zero.
+    const PATTERN: u32 = 0xa5a5_0000;
+
+    /// The host GPU, without which no copy of title memory can be made.
+    fn fixture(what: &str) -> &'static crate::host::Host {
+        match crate::host::host() {
+            Some(host) => host,
+            None => panic!(
+                "{what}: no host D3D12 device was made, so no copy of title memory can be made or read. \
+                 This test needs the host GPU; it fails here rather than passing without looking"
+            ),
+        }
+    }
+
+    /// The copy's own bytes from `from`, `len` of them.
+    fn head(copy: &Shadow, from: usize, len: usize) -> Vec<u8> {
+        let width = copy.width() as usize;
+        assert!(from + len <= width, "the copy's buffer is {width} bytes, not {len} from {from}");
+        // SAFETY: the copy's own mapping, `width` bytes, mapped on both sides.
+        unsafe { std::slice::from_raw_parts(copy.data.add(from), len).to_vec() }
+    }
+
+    /// Title memory of `bytes`, page-aligned in it, a dword of distinct
+    /// non-zero patterns each, and a page of room past them.
+    struct Memory {
+        memory: Vec<u8>,
+        /// Offset of the page-aligned start in `memory`.
+        at: usize,
+    }
+
+    impl Memory {
+        fn new(bytes: usize) -> Memory {
+            let mut memory = vec![0u8; bytes + 8192];
+            let at = (memory.as_ptr() as u64).next_multiple_of(4096) as usize - memory.as_ptr() as usize;
+            for (i, dword) in memory[at..at + bytes + 4096].chunks_exact_mut(4).enumerate() {
+                dword.copy_from_slice(&(PATTERN + i as u32).to_le_bytes());
+            }
+            Memory { memory, at }
+        }
+
+        /// The address the page-aligned memory starts at.
+        fn page(&self) -> u64 {
+            self.memory.as_ptr() as u64 + self.at as u64
+        }
+
+        /// What the title has at `from`, `len` bytes.
+        fn bytes(&self, from: usize, len: usize) -> &[u8] {
+            &self.memory[self.at + from..self.at + from + len]
+        }
+    }
+
+    /// A reservation of the test's, released however the test ends: a test
+    /// that fails must not leave a guard page behind for the next one.
+    struct Reserved(*mut std::ffi::c_void);
+
+    impl Drop for Reserved {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the reservation this fixture made, nothing of it kept.
+            unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// T010 review B2(a): the 256-byte fill must not take the title's bytes
+    /// past the view's `len` into the padding the descriptor declares. The
+    /// fixture's memory there is mapped and holds non-zero patterns — a
+    /// neighbour's bytes, which the console's view never covered and which no
+    /// refresh will ever correct (`Shadow.len == len`).
+    #[test]
+    fn an_exact_copy_pads_the_256_rounding_with_zeros() {
+        let _host = fixture("the padding of an exact copy");
+        let title = Memory::new(0x2000);
+        let address = title.page() + 0x110;
+        let past = title.bytes(0x110 + 96, 4).to_vec();
+        assert!(
+            past.iter().any(|&b| b != 0),
+            "the fixture's bytes past the view are zero: the padding assertion below could pass by accident"
+        );
+        let copy = exact_filled(address, 96).expect("a copy of the view's bytes");
+        assert_eq!(copy.width(), 256, "the copy's buffer is not the 256 bytes the host's rounding wants");
+        assert_eq!(
+            head(&copy, 0, 96),
+            title.bytes(0x110, 96).to_vec(),
+            "the copy does not hold the view's own 96 bytes"
+        );
+        assert_eq!(
+            head(&copy, 96, 160),
+            vec![0u8; 160],
+            "the 256-byte fill took the title's bytes past the view into the padding [96, 256): the descriptor \
+             declares them part of the constant buffer, they are a neighbour's, and no refresh corrects them"
+        );
+    }
+
+    /// T010 review B2(b): the view's last bytes lie in the last committed page
+    /// and the page after them is not there. The fill must keep the prefix it
+    /// can read (and zero the rest): `read_into` fails the whole range on the
+    /// guard page, and today the copy's own legitimate bytes are left
+    /// uninitialised with it.
+    #[test]
+    fn a_fill_across_a_guard_page_keeps_the_prefix_it_can_read() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc};
+        let _host = fixture("a fill across a guard page");
+        // SAFETY: a reservation of ours, nothing of it committed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * 4096, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base.is_null(), "the fixture's reservation");
+        let _reserved = Reserved(base);
+        // SAFETY: the first two pages of the reservation.
+        assert_eq!(
+            unsafe { VirtualAlloc(base, 2 * 4096, MEM_COMMIT, PAGE_READWRITE) },
+            base,
+            "the fixture's committed pages"
+        );
+        // The view's 96 bytes end exactly where the page that stays away begins.
+        let address = base as u64 + 2 * 4096 - 96;
+        let pattern: Vec<u8> = (0..24u32).flat_map(|i| (PATTERN + i).to_le_bytes()).collect();
+        // SAFETY: the last 96 bytes of the committed pages.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), address as *mut u8, 96) };
+        let copy = exact_filled(address, 96).expect("a copy of the view's bytes");
+        assert_eq!(copy.width(), 256, "the copy's buffer is not the 256 bytes the host's rounding wants");
+        assert_eq!(
+            head(&copy, 0, 96),
+            pattern,
+            "the copy does not hold the view's own 96 bytes: the 256-byte fill ran into the page past the view \
+             and the legitimate prefix went with it"
+        );
+        assert_eq!(
+            head(&copy, 96, 160),
+            vec![0u8; 160],
+            "the padding [96, 256) is not zeros: nothing was written there, so it holds a fresh buffer's \
+             uninitialised bytes"
+        );
+    }
+}
+
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
