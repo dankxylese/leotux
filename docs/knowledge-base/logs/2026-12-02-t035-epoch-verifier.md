@@ -13,7 +13,7 @@ out` line exists in run92 or any preserved artifact, so T035's premise — "the
 generation collector omitted one dirty page" — is not what run92 recorded. What
 it recorded is a verifier window: `Shadow::epoch_clean_at` computes its answer
 with one journal read, then takes a second opinion with a second journal read,
-and then ships the first answer anyway (`shadow.rs:5215-5219`), even after its
+and then ships the first answer anyway (`shadow.rs:5229-5234`), even after its
 own second opinion has just called the span written. For the whole-span path
 there is no `written_since`-style fallback; the stale answer is taken.
 
@@ -189,3 +189,14 @@ A withheld span can be compared twice in one flush
 (`nothing_new`, then `update`), so `EPOCH[2]/[3]` count asks rather than unique
 spans; that is a bounded cost and counter-semantics observation, not a
 correctness change in this ticket.
+
+The final re-review at `9bbeee1e` **PASSED** with no blocking or security
+findings. It confirmed the WRITE/READ lock wording, all four clean/walk cases,
+all caller fallthroughs, the unanswered counters and the test-only `held: None`
+seam. This is the second successful memory-model review, after `cf24f441`; the
+merge `28a4d499` preceded it, and the intermediate `53e58ca6` and `5acf19ba`
+verdicts remain recorded as FAILs above. Exact-commit gates for `9bbeee1e`
+passed **3/3** and **545/0/42**; see `green-9bbeee1e-conditions.txt`,
+`green-9bbeee1e-focused.log` and `green-9bbeee1e-full-diag.log`. T035 is now
+runtime-awaiting, not closed: the separately approved world-scene run still
+requires both epoch switches and zero faults, disagreements and record losses.
