@@ -8,25 +8,25 @@ The pre-strategy and historical queue is preserved in
 `TODO-pre-strategy-2026-11-30.md`. An old item returns here only as an atomic,
 still-relevant ticket; its former position carries no priority.
 
-## Queue
+## Selected work
 
-Open tickets currently selected for implementation, one ID per entry:
+Runtime evidence follows correctness dependencies and candidate readiness; structural candidates precede T011/T010:
 
-- T034
 - T035
+- T034
 - T017
-- T008
-- T010
-- T020
-- T004
-- T011
-- T012
-- T013
-- T009
-- T015
+- T038 (diagnostics), then T011 (one already-built A/B; no new supporting work)
+- T010 (counter engagement only)
 
-Remove a ticket from this list when it closes. Tickets present only in the
-index are deferred or waiting on a dependency/runtime approval.
+Implementation, in priority order:
+
+- T004
+- T008
+- T009
+
+Remove a ticket when it closes. Index-only tickets are deferred or waiting.
+T012, T013, T015 and T020 return only for a structural dependency, a required
+correctness gate, or no structural lane proceeding; small wins never displace big ones.
 
 ## Index
 
@@ -37,44 +37,45 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 94 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 102 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 111 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 120 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 130 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 141 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 151 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 172 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 188 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 203 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 212 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 229 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 238 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 247 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 256 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 265 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 274 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 283 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 311 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 355 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 380 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 421 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 453 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 469 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 481 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 493 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 504 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 518 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 537 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 547 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 558 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 568 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 578 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 589 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 600 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 610 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 620 |
-| T032 | Implement DSP convolution | 6 | 5 | 631 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 95 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 103 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 112 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 121 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 131 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 142 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 152 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 173 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 189 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 204 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 213 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 230 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 242 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 251 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 260 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 269 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 278 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 289 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 317 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 361 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 386 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 427 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 459 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 475 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 487 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 499 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 510 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 524 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 543 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 553 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 564 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 574 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 584 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 595 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 606 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 616 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 626 |
+| T032 | Implement DSP convolution | 6 | 5 | 637 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 647 |
 
 ## Ticket rules
 
@@ -82,9 +83,9 @@ issue's physical starting line in this file, not its priority.
   current session's deliverable or leave it open and create a new atomic issue;
   do not keep extending the original scope.
 - `[ ]` is open and `[x]` is closed. Do not use a third state.
-- Queue membership selects work; physical issue position does not.
+- Selected-work membership selects work; physical issue position does not.
 - Update the index and its starting line whenever an issue is added, removed,
-  renamed, or moved. Verify IDs, queue membership, and line numbers before
+  renamed, or moved. Verify IDs, selected-work membership, and line numbers before
   committing.
 - A runtime A/B requires the user's separate green light immediately before
   launch. An implementation ticket being closed is not launch approval.
@@ -187,11 +188,11 @@ in this ticket. Documentation-only; no runtime or emitted-code change.
 
 ## [ ] T008 — Implement a GPU write journal for one covered store class
 
-Depends on: T007 returning GO, and is not queued before then.
+Depends on: T007's GO. Selected for mandatory censuses only; no journal production before they pass.
 
-Entry gate from T007: complete the per-key compare census and store-class
-census first. If untyped dword stores do not dominate the selected heap, stop
-before any emitted-code change and record the negative verdict.
+Entry gate from T007: complete per-key compare/store-class censuses, pendings
+per dispatch, broad-fallback rate and journal atomics. If untyped dword stores
+do not dominate or the journal resolves to broad, stop with a negative verdict.
 
 Session outcome: instrument one store class to mark dirty pieces and restrict
 comparison to journaled regions with conservative fallback for all others.
@@ -202,12 +203,12 @@ validation belongs to T018.
 
 ## [ ] T009 — Batch one dominant tiny-fill shape
 
-Session outcome: choose the most frequent compatible fill shape and batch its
-operations per submission without changing bytes or ordering.
-
-Done when: tests cover layout and ordering, command-count counters demonstrate
-engagement, and an upchecked runtime A/B can compare GPU time. Do not batch
-unrelated fill families in the same ticket.
+Session outcome: classify To::Slot, To::Buffer and already-CPU fills, then merge
+one dominant adjacent card-read range per submission without changing bytes/order.
+Host realization is excluded: our host fills are already batched.
+Done when: tests cover layout/ordering, destination and command counters engage,
+and an upchecked A/B measures both GPU time and submit-thread time. Do not batch
+unrelated fill families or use the reverted fill-shadow path.
 
 ## [ ] T010 — Rescue CBVs whose host address is not 256-byte aligned
 
@@ -234,6 +235,9 @@ Session outcome: retain range information with carded shadows and prefilter
 Done when: overlapping, disjoint, multi-shadow, pending-write, and teardown
 tests prove no missed update, with counters for visited versus copied shadows.
 Follow with an upchecked A/B; run84's related last-30 median was 4.5 ms.
+
+Depends on: T038. Both timing arms run with FETCH_CHECK off, because the check
+changes fetch volume and landing cost.
 
 ## [ ] T012 — Remove the diagnostics-only duplicate card plan
 
@@ -280,6 +284,8 @@ Done when: a report says whether the overlap is observed. Zero catches leaves
 fetchguard unported; nonzero catches earn a new implementation ticket with a
 fence/wait-cost design.
 
+Depends on: T038. Stays parked until the T038 diagnostics run passes.
+
 ## [x] T033 — Make descriptor API record stores safe on guarded heaps
 
 Blocks: T017.
@@ -310,7 +316,7 @@ evidence requirement: zero unhandled faults and descriptor `watch::lost` count.
 
 ## [ ] T034 — Close title descriptor-store all-view guard refusal
 
-Blocks: T017.
+Blocks: T017. Merged with T035 in the integ-t034-t035 worktree; no active production writer.
 
 Session outcome: reproduce run91's title-side descriptor store fault at the
 real watch handler, identify the exact refused view/region and its guard
@@ -379,7 +385,7 @@ pre-existing guard-ownership observations are recorded in its lane log.
 
 ## [ ] T035 — Make whole-span epoch verification fail closed on runtime disagreement
 
-Blocks: T017. Shares the orchestrator-owned watch.rs lane with T034.
+Blocks: T017. Merged with T034; no active production writer. Its runtime arm precedes T034's.
 
 Session outcome: diagnose run92's actual whole-span epoch disagreement, make
 its second opinion fail closed rather than returning the clean answer it just
@@ -454,7 +460,7 @@ per-frame compare basis is `card.pieces_compared`.
 
 Depends on: T004 or T006, T033, T034 and T035 (descriptor stores, title guard
 recovery and the generation collector sound), plus the user's runtime green
-light. Not queued before a reviewed candidate exists.
+light. Runtime evidence waits for a reviewed post-T034/T035 candidate.
 
 Session outcome: run matched control/candidate conditions with upcheck and
 preserve full logs, workload controls, median/p90, and mechanism counters.
@@ -637,3 +643,28 @@ validation, replacing the current silent return with deterministic processing.
 Done when: direct-convolution and title-layout tests pass on this tree, invalid
 layouts fail explicitly, and a phone-call/reverb smoke reports stream block
 counts and refusals. This is audio work, not a frame-time candidate.
+
+## [ ] T038 — Bound the relay fetch guard by the copy's hashed extent
+
+Blocks: T011 and T016. Merged at 421b2449 after two independent PASS reviews
+and merged serial 562/3/43; runtime-awaiting with preserved candidate/conditions.
+
+Session outcome: the relay guard bounds a hashed fetch by the copy's unrounded
+length, although the tail extent is raised to the 16-byte compare step. Extract
+the existing wrong predicate unchanged, prove the run93 RED through that production
+seam, then change only its bound to `card_hash_size()`.
+
+Evidence: run93-t011-control, candidate c5694f53, failed closed on a four-byte
+padding extent inside a 64 KiB-rounded card allocation. Independent root-cause
+verification confirmed no out-of-bounds read and no pad-byte merge. The guard,
+extent construction and merge are unchanged on current master.
+
+Done when: the behavior-preserving extraction is separate; tests alone fail on
+the old predicate and pass after its one-expression fix; run103, len+16,
+by_address and residue-sweep controls hold; a separate ignored upcheck fixture
+uses ODD=(4<<20)-4 with a write at ODD-256 and proves the padded bytes are never
+merged, while the existing aligned fixture remains the control; two independent
+reviews pass. A later separately approved diagnostics run uses FETCH_CHECK,
+RELAY_COPY and UPCOPY_CHECK with rate-1 epoch verification, reaches at least five
+world samples, and has a clean exit with zero disagreements or descriptor losses.
+No FPS verdict from that diagnostics run. T011 timing arms keep FETCH_CHECK off.

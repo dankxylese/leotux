@@ -178,7 +178,7 @@ const state = { statuses: new Set(), search: "" };
   const add = (k, v) => f.append(el("div", {}, el("dt", {}, k), el("dd", { class: "mono" }, v)));
   add("Snapshot", when(SNAP.generated_at));
   add("Commit", g.available ? `${(g.head || "").slice(0, 10)} (${g.branch})` : "no git");
-  if (g.behind !== undefined) add("vs origin/main", `${g.ahead} ahead · ${g.behind} behind`);
+  if (g.behind !== undefined) add(`vs ${g.upstream}`, `${g.ahead} ahead · ${g.behind} behind`);
   if (g.modified_files) add("Uncommitted", `${g.modified_files} modified file(s)`);
   const t = SNAP.metrics.find((m) => m.id === "tests.current");
   if (t) add("Unit tests on current code", `${fmt(t.numerator)}/${fmt(t.denominator)}`);
