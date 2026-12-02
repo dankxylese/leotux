@@ -1,8 +1,8 @@
 # GPU test results
 
-This page keeps a local record of GPU test runs. The project's public tracker is
-[#166](https://github.com/ItsNotRexed/Leonida/issues/166) (one comment per GPU and driver);
-post counts and pass/fail lines there, never game shaders, logs or private paths.
+This page is the project's local record of GPU test runs. Add one entry per GPU and driver,
+with counts and pass/fail lines only: never game shaders, logs or private paths. Raw logs stay
+outside Git.
 
 | GPU | Driver, OS | Commit | build.py | check.py | run_gpu_tests.py | Failed | Entry |
 |---|---|---|---|---|---|---|---|

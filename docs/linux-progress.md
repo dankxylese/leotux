@@ -3,7 +3,7 @@
 The README of this repository as it stood on 2026-11-26, kept as the record of what was tried on Linux and
 measured, tree by tree. The current state and how to run it are in [../README.md](../README.md).
 
-GTA6-btw is an experimental Linux/Wine boot-tracing workspace based on [Leonida](https://github.com/ItsNotRexed/Leonida), focused on getting the GTA6 Xbox build running further through its startup/runtime.
+GTA6-btw is an experimental Linux/Wine boot-tracing workspace based on [Leonida](https://github.com/dankxylese/leotux), focused on getting the GTA6 Xbox build running further through its startup/runtime.
 
 > **Status: experimental.** With `victory-dexnom/` under Proton (RX 7700 XT, Mesa 26.3.1 RADV) the game boots, plays the opening cutscene with a lit 3D world and hands control to the player in the first mission ("Hold LT to interact"), at about 0.2-4.5 fps (about 3 fps in most scenes once the pipeline cache is warm). Not playable yet: too slow, and one of four long runs ended in a GPU page fault after 27 minutes (see below).
 

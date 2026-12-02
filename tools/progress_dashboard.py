@@ -18,7 +18,7 @@ Sources, each optional and reported as missing rather than counted as zero when 
     imports         the measured import tables in docs/runtime_imports.md
     corpus          --work: counts per stage from <work>/shaders/dxbc/index.json and <work>/shaders/spirv/index.json
     github          --github, read-only through `gh`: every pull request into main (merged = implemented, open =
-                    partial), latest CI runs on main, the D3D- table of #313 checked against those merges, the
+                    partial), latest CI runs on main, the current D3D- coordination table when one exists, the
                     coordination issue's section sizes and, with --login, that account's claims and pull requests
 
 No game data leaves the inputs: the page and the JSON carry counts, pass/fail, error classes and the project's
@@ -49,7 +49,7 @@ LOGO = os.path.join(ROOT, "assets", "logo.png")
 SCHEMA = "leonida.progress/1"
 STATUSES = ("verified", "implemented", "partial", "failed", "missing", "blocked", "unknown")
 PYTEST_MARKERS = re.compile(r"^import pytest|^ *HAVE_NUMPY =", re.M)   # the CI selection rule (ci.yml)
-DEFAULT_REPO = "ItsNotRexed/Leonida"
+DEFAULT_REPO = "dankxylese/leotux"
 
 
 # ----------------------------------------------------------------------------------------------- helpers

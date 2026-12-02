@@ -1,6 +1,6 @@
 # Descriptor lookup cost on Apple M3 Max
 
-Divergent misses showed the largest change with table size. On the GPU-only memory type, one million logical lane lookups took 49 µs at 1,000 live descriptors, 156 µs at 10,000 and 479 µs at 100,000. Divergent texture hits took 65, 68 and 74 µs. These are synthetic compute results from one M3 Max on AC power, running macOS 27.3 and MoltenVK 1.4.0. The 40-core GPU ran the benchmark unchanged at `f165a13`. [D3D-56 benchmark PR #639](https://github.com/ItsNotRexed/Leonida/pull/639) · [Measured revision](https://github.com/ItsNotRexed/Leonida/commit/f165a13ff8bc12d2516e399bb87f923553fa107e)
+Divergent misses showed the largest change with table size. On the GPU-only memory type, one million logical lane lookups took 49 µs at 1,000 live descriptors, 156 µs at 10,000 and 479 µs at 100,000. Divergent texture hits took 65, 68 and 74 µs. These are synthetic compute results from one M3 Max on AC power, running macOS 27.3 and MoltenVK 1.4.0. The 40-core GPU ran the benchmark unchanged at `f165a13`. D3D-56 benchmark PR #639 (archived upstream) · Measured revision (archived upstream commit f165a13ff8bc12d2516e399bb87f923553fa107e)
 
 ## Measurements
 
@@ -27,22 +27,23 @@ Each dispatch used 4,096 groups of 64 lanes and 64 iterations. The M3 Max report
 
 Each cell is the median of 12 process medians, each from 25 timed dispatches after five warmups. The 11 scenarios ran in the benchmark's fixed order. Across both memory types and three sizes there were 19,800 timed dispatches. A separate pre-timing dispatch checked 5,042 of 262,144 lane accumulators against the CPU oracle for each case. The run used the default macOS loader with validation layers off.
 
-From a Leonida checkout with Vulkan headers, CMake, Ninja and MoltenVK installed:
+The historical measurement used archived upstream commit `f165a13ff8bc12d2516e399bb87f923553fa107e`,
+which is not present in `dankxylese/leotux`. From a current checkout with Vulkan headers, CMake, Ninja
+and MoltenVK installed, the equivalent benchmark is:
 
 ```sh
-git fetch https://github.com/ItsNotRexed/Leonida.git f165a13ff8bc12d2516e399bb87f923553fa107e
-git worktree add --detach ../leonida-639 FETCH_HEAD
-cd ../leonida-639
 cmake -S runtime -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build --target vk_descriptor_bench
 build/vk_descriptor_bench --self-test
 build/vk_descriptor_bench --list-devices
 for memory in device host; do
   build/vk_descriptor_bench --device 0 --memory "$memory" --sizes 1000,10000,100000 \
-    --groups 4096 --iters 64 --warmup 5 --reps 25 --max-dispatch-ms 0
+    --groups 4096 --iters 64 --warmup 5 --reps 25 --warmup-ms 0 --max-dispatch-ms 0
 done
 ```
 
-These commands predate `--warmup-ms` (TEST-277, default 300 ms of extra warm-up). With a current build add `--warmup-ms 0` to reproduce them as run.
+The historical run predates `--warmup-ms` (TEST-277, default 300 ms of extra warm-up), so the equivalent
+command disables that later addition. This reruns the method; it does not claim the current tree is the
+archived measurement revision.
 
 Device 0 was the M3 Max. For the full 12-round series, let A, B and C denote 1k, 10k and 100k. The first six size orders were ABC, CBA, BAC, CAB, ACB and BCA, starting with device, host, device, device, host and host respectively. The next six reversed the sequence of rounds and swapped the starting memory type in each.

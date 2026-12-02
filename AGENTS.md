@@ -36,26 +36,29 @@ loader that maps the game's executable and resolves its imports to shims. Nothin
 
 ## Claim before you start
 
-- Work is claimed in the coordination issue before a pull request is opened: the open issue titled "Coordinating
-  who works on what". It moves to a new issue when the thread gets long, so look it up instead of using an old
+- When the current repository has an open issue titled "Coordinating who works on what", claim work there before
+  opening a pull request. It moves to a new issue when the thread gets long, so look it up instead of using an old
   number:
 
   ```sh
-  gh issue list -R ItsNotRexed/Leonida --state open --search "Coordinating who works on what in:title"
+  gh issue list -R dankxylese/leotux --state open --search "Coordinating who works on what in:title"
   ```
 
-  With no `gh` auth, the search link in [CONTRIBUTING.md](CONTRIBUTING.md) works in a browser; say so when you cannot
-  read the claims at all rather than guessing that a thing is unclaimed.
+  If no such issue exists, coordinate directly with the owner. With no `gh` auth, the search link in
+  [CONTRIBUTING.md](CONTRIBUTING.md) works in a browser; say so when you cannot read the claims at all rather than
+  guessing that a thing is unclaimed.
 
-  Check its tables and the open pull requests first. If someone has claimed the item or has a pull request for it,
-  stop and tell the user instead of writing it a second time.
-- Put the item ID from that issue in the pull request, and `Depends on: #N` for every pull request yours builds on.
+  Check the coordination tables, when present, and the open pull requests first. If someone has claimed the item or
+  has a pull request for it, stop and tell the user instead of writing it a second time.
+- Put the current item ID in the pull request, and `Depends on: #N` for every pull request yours builds on.
 - Found work you won't do yourself (a bug, a missing method, a stale doc, a follow-up of your own pull request)?
-  Post it in the coordination issue as `finding: <one line>`, followed by where it is (file and line), why it matters,
-  and whether it needs game files or particular hardware. The coordinator checks it and lists it for others.
+  Post it in the current coordination issue as `finding: <one line>`, followed by where it is (file and line), why
+  it matters, and whether it needs game files or particular hardware. With no coordination issue, tell the owner
+  and record it in the local engineering queue instead.
 - For the D3D12 → Vulkan layer (`runtime/shims/d3d12_*`, `runtime/src/vulkan_*`), also read
-  [#313](https://github.com/ItsNotRexed/Leonida/issues/313): most of that work builds on a few open pull requests,
-  and it lists which D3D12 methods are still open.
+  [docs/d3d12_vulkan.md](docs/d3d12_vulkan.md) and the current engineering queue in
+  [docs/knowledge-base/TODO.md](docs/knowledge-base/TODO.md). Archived upstream issue and pull-request
+  numbers in older notes are evidence citations, not current claims or work assignments.
 
 ## Before you guess, look
 
@@ -108,6 +111,10 @@ Shard runs write `index.part*.json`; merge them into `index.json` with `--merge`
 
 ## Session Commands
 
+### Checkpoint summaries
+
+- Every checkpoint summary (`/save`, pause/resume, run reports and handoffs) must repeat **every pending game-run test**, not merely link to the runtime queue. Name the ticket/run, exact commit or preserved candidate, its next required gate and any blocker, and state that it still needs the owner's explicit green light. This keeps the runs visible so the owner can approve them without reconstructing the queue.
+
 ### /resume
 1. Read the 3 most recent session logs in `docs/knowledge-base/logs/`
 2. Read `strategy.md` (the native 30 FPS objective, structural programs, milestones, and decision gates)
@@ -144,9 +151,11 @@ For all multi-agent work, follow [docs/knowledge-base/parallel-development.md](d
 - Each ticket has one worktree, branch, owning agent and unique session log. Agents do not edit the shared TODO index.
 - Agents stop at the test boundary. The orchestrator measures intentional RED and controls before production, then runs focused GREEN, mutations and the full serial gate.
 - Subagents never launch the game or run Windows-target tests, and never invoke cargo while a `gta6*` unit is active.
-- Fresh-context verification is mandatory; high-risk memory-model work requires two verifiers. A FAIL returns to the owning lane and is never merged.
+- Fresh-context verification is mandatory; memory-model, descriptor-lifecycle and other high-risk work requires two independent verifiers, run sequentially. A FAIL returns to the owning lane and is never merged.
 - Interacting guard, descriptor, lifecycle or emitted-code changes are reviewed as one combined change, not stacked into one binary as independent experiments.
-- The orchestrator leads the highest-risk ticket and takes over repeatedly failing or stalled lanes.
+- The orchestrator coordinates the lanes; it does not personally lead implementation. A high-risk ticket is still delegated to an owning agent and reviewed by the two independent verifiers above, not moved into the orchestrator's hands.
+- A lane that fails repeatedly, hits conflicting edits or makes no useful progress is re-briefed and re-dispatched to a replacement owning agent, with its worktree, branch and commits intact. The orchestrator does not absorb the lane into its own hands.
+- The orchestrator writes code only for unusually sensitive work that needs the stronger model, or for a small one-file fix with an existing failing test (or one added assertion) and no new public behavior. The session log names the reason for either exception. Both keep the test-first handoff, verifier review and sequential merge: the exception changes who writes, not which gate runs.
 - Runtime requests wait in the external queue with exact commit, candidate hash and complete conditions. A queue entry is not launch approval; each launch needs its own explicit owner green light.
 - After every run, record it with `scripts/track_run.py` and relay its commit, FPS and correctness report.
 - Merges are sequential and require the merged-master gate. Review PASS and runtime KEEP/REVERT are separate verdicts.

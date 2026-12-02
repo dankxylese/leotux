@@ -349,11 +349,40 @@ Exit evidence:
 
 Independent TODO tickets proceed in separate worktrees with test-first
 orchestrator gates, dedicated verification and queued runtime evidence. The
-orchestrator leads the highest-risk work and owns every Wine test, game launch
-and sequential merge. See `docs/knowledge-base/parallel-development.md` for the
-lane states, handoff protocol and external runtime queue. This parallelizes
-preparation and review, not interacting runtime experiments or correctness
-proofs.
+orchestrator coordinates rather than leading implementation: subagents own the
+implementation, investigation and lane-local documentation, fresh-context
+verifiers review every change, memory-model, descriptor-lifecycle and other
+high-risk work receives two sequential independent reviews, and the orchestrator
+owns every Wine test, game
+launch, shared-tracker update and sequential merge. It writes code itself only for
+unusually sensitive work that needs the stronger model, or for a small one-file
+fix with an existing failing test (or one added assertion) and no new public
+behavior. The session log names the reason for either exception, and the same
+test-first handoff and review apply. See
+`docs/knowledge-base/parallel-development.md` for the lane states, handoff
+protocol and external runtime queue. This parallelizes preparation and review,
+not interacting runtime experiments or correctness proofs.
+
+## Backlog priority: structural work before optional small wins
+
+Owner decision, 2026-12-02: prioritize the dependency-weighted path to the next
+frame-time milestone, not the cheapest available ticket. Runtime evidence starts
+with the T035 and T034 correctness gates, then T017's matched structural CPU A/B.
+T011 and T010 retain their existing requests but yield to any reviewed structural
+runtime candidate; neither gets expanded into another supporting-work campaign.
+
+While those runs await approval, implementation effort goes to T004 (fine-grained
+readiness), T008 (the GPU write journal, beginning with its mandatory censuses),
+and T009 (one dominant tiny-fill shape). Their preparation may proceed in
+parallel, but interacting changes still receive a combined review and separate
+runtime experiments.
+
+T012, T013, T015 and T020 move out of the selected queue. They return when new
+evidence shows that one blocks a structural ticket, when a correctness gate
+requires it, or when no structural lane can proceed. A small ticket being easy,
+already understood, or likely to pass review is not by itself a reason to choose
+it over available structural work. T011 is the exception for one already-built
+A/B because its implementation is finished; it still does not precede T017.
 
 ## Operating rule
 

@@ -4,6 +4,9 @@ These notes record what has been measured in the local Xbox Series package and w
 The headline counts are the measured numbers at the time of the note; the linked page has the
 method, scope and caveats. No game data is included.
 
+Issue, pull-request and commit numbers marked as archived upstream evidence are historical citations,
+not links to current `dankxylese/leotux` tickets or claims.
+
 ## Start here
 
 | Document | What it covers |
