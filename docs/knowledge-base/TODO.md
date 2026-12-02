@@ -19,6 +19,7 @@ Runtime evidence follows correctness dependencies and candidate readiness; struc
 
 Implementation, in priority order:
 
+- T041
 - T040
 - T039
 - T004
@@ -38,47 +39,48 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 98 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 106 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 115 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 124 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 134 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 145 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 155 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 176 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 192 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 207 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 216 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 233 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 245 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 254 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 263 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 272 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 281 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 292 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 320 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 401 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 426 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 472 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 504 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 520 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 532 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 544 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 555 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 569 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 588 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 598 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 609 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 619 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 629 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 640 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 651 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 661 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 671 |
-| T032 | Implement DSP convolution | 6 | 5 | 682 |
-| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 692 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 717 |
-| T040 | Measure the whole-span note window | 10 | 3 | 753 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 100 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 108 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 117 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 126 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 136 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 147 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 157 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 178 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 194 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 209 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 218 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 235 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 247 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 256 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 265 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 274 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 283 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 294 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 322 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 403 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 428 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 474 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 506 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 522 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 534 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 546 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 557 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 571 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 590 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 600 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 611 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 621 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 631 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 642 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 653 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 663 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 673 |
+| T032 | Implement DSP convolution | 6 | 5 | 684 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 694 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 719 |
+| T040 | Measure the whole-span note window | 10 | 3 | 755 |
+| T041 | Record terminal write-fault decline provenance | 10 | 5 | 787 |
 
 ## Ticket rules
 
@@ -781,3 +783,30 @@ full prefixed serial 572/3/43 with exactly the established baseline. Fresh
 review at `86de421b` passed with cosmetic documentation notes only. Run99 had
 zero note-class disagreements but crashed before five world samples, so the
 runtime reporting gate remains unexercised and T040 stays open.
+
+## [ ] T041 — Record terminal write-fault decline provenance
+
+Blocks: T034 and T017. Diagnostics only; no resume-decision or protection change.
+
+Depends on: run99's evidence in `leonida-reviews/run99-guard-crash-dig.md`.
+The guards made the page read-only and successfully recovered the same block 15
+times, but the fatal post-capture gate is unattributed: unbookmarked fault,
+refused give-back, or a give-back that did not cover the fault address. Successful
+fault-book records cannot distinguish them.
+
+Session outcome: record one unconditional terminal diagnostic at each
+`EXCEPTION_CONTINUE_SEARCH` in `watch::on_write`, independent of the fault book's
+40-frame window. Name the gate and preserve the fault block/page, PROTECTED bit,
+guard-set memberships, IN_FLIGHT, writable answer, region-walk all/any result,
+alias/elsewhere count, opened/refused and mapping-change state. Take no new guard
+or journal lock and change no resume, counter, protection or refresh decision.
+No title-store skip and no two-view or guard-then-split fixture with an invalid
+protection precondition.
+
+Done when: an inert diagnostic contract is separate from tests; existing
+DecliningProbe and give-back seams drive two constructible decline states and
+prove exactly one record with the correct gate id; intentional RED is measured
+before implementation; focused and full serial gates pass with only the
+established failures; a fresh verifier finds no substantive issue (substantive
+findings require correction and another independent verifier); and the next T034
+run preserves the terminal record on any recurrence. No FPS verdict.
