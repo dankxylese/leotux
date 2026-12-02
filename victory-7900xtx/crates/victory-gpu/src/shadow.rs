@@ -5185,10 +5185,10 @@ impl Shadow {
     ///
     /// `held`, the copy's notes when the caller holds them, is what the
     /// verifier's walk reads (`VICTORY_EPOCH_VERIFY=1`): they are not taken
-    /// twice, and where the caller holds none they are taken here and
-    /// released before the journal's read, which is the order every refresh
-    /// keeps — the notes' lock is never held while the journal's is waited
-    /// for, and the journal's is never held while the notes' is taken.
+    /// twice. Where the caller holds none, the guard taken here can live
+    /// across the journal's read and `epoch_compare`; no journal path takes a
+    /// copy's notes. The required order is the other direction: the notes'
+    /// lock is never taken while the journal's is held.
     fn epoch_clean_at(&self, from: usize, to: usize, since: u64, took: u64, held: Option<&CopyNotes>) -> bool {
         if since == 0 {
             dirty_remember(self.id, took, from, to);

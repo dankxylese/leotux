@@ -13281,6 +13281,9 @@ mod epoch_tests {
 mod whole_span_verifier_tests {
     use super::*;
 
+    // Every test in this module requires `--test-threads=1`: EPOCH and the
+    // fixture block's PUBLISHED bit are process-global, and the three tests
+    // deliberately use one shared address to order their state transitions.
     /// T035: the whole-span verifier's window. `Shadow::epoch_clean_at` computes
     /// its answer (`untouched_since`), then takes a second opinion
     /// (`nothing_new`) on a sampled span, then ships the first answer anyway. A

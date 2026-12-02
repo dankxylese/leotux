@@ -150,10 +150,15 @@ added. A runtime candidate must enable both `VICTORY_REFRESH_EPOCH=1` and
 without the latter there is no second opinion. Queueing it is not launch
 approval.
 
-The follow-up focused gate passed **3/3**. The first follow-up full diag run had
-one timing-sensitive failure in
-`watch::many_askers_tests::no_write_to_resting_views_is_lost_between_askers` at
-`watch.rs:12766`; that test passed three isolated runs and the complete rerun
-passed **545, ignored 42, failed 0** (587 total). Both the initial failure and
-the successful rerun are preserved, not hidden. The second fresh memory-model
-review is the remaining deterministic gate.
+The follow-up focused gate passed **3/3**. The first follow-up full diag run
+also recorded an unrelated T034 lost-write observation in
+`watch::many_askers_tests::no_write_to_resting_views_is_lost_between_askers`:
+`635339 is not after 635348` at `watch.rs:12766`, a write through view `6e4d`
+answered from a resting block's bits with no journal note. It is not T035 and
+is not dismissed as a flake: it belongs to T034's lost-write register. The
+test passed three isolated runs and the complete rerun passed **545, ignored
+42, failed 0** (587 total); both outcomes are preserved. The second fresh
+memory-model review passed at `cbd5f931`. It also notes that a withheld span
+can be compared twice in one flush (`nothing_new`, then `update`), so
+`EPOCH[2]/[3]` count asks rather than unique spans. That is a bounded cost and
+counter-semantics observation, not a correctness change in this close.
