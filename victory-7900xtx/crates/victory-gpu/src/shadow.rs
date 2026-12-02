@@ -567,12 +567,14 @@ impl CardedNear {
         }
     }
 
-    /// The live copies whose ranges overlap `[from, to)`, in carding order.
+    /// The live copies whose ranges overlap `[from, to)`, in carding order,
+    /// and the number of bucket candidates seen before the exact filter.
     /// The buckets are coarse, so an entry is kept only after the exact
     /// overlap test; a dead entry is skipped and counted for pruning.
-    fn reaching(&self, from: usize, to: usize) -> Vec<Arc<Shadow>> {
+    /// `scanned` includes the entries the filter removes and dead entries.
+    fn reaching(&self, from: usize, to: usize) -> (Vec<Arc<Shadow>>, usize) {
         if from >= to {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let mut hits: Vec<u32> = Vec::new();
         for (_, at) in self.by_reach.range(from / NEAR..=(to - 1) / NEAR) {
@@ -580,6 +582,7 @@ impl CardedNear {
         }
         hits.sort_unstable();
         hits.dedup();
+        let scanned = hits.len();
         let mut out = Vec::new();
         for at in hits {
             let entry = &self.entries[at as usize];
@@ -593,7 +596,7 @@ impl CardedNear {
                 }
             }
         }
-        out
+        (out, scanned)
     }
 
     /// Drops the entries whose copies are gone, rebuilding the buckets around
@@ -685,14 +688,16 @@ fn carded(shadow: &Arc<Shadow>) {
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// Since the last frame line: carded copies the range index reached, and those
+/// Since the last frame line: carded copies the exact filter reached, those
 /// among them that had at least one range to copy (their pending ranges taken
-/// out). The two apart are what says the prefilter engaged.
-pub(crate) static CARD_NEAR_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// out), and the bucket candidates seen before the exact filter. `scanned`
+/// apart from `visited` is what says the prefilter engaged; `visited` alone
+/// cannot tell the index from a full walk that exact-filters.
+pub(crate) static CARD_NEAR_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// [`CARD_NEAR_STATS`], taken.
-pub(crate) fn card_near_stats() -> [u64; 2] {
-    [0, 1].map(|i| CARD_NEAR_STATS[i].swap(0, Ordering::Relaxed))
+pub(crate) fn card_near_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| CARD_NEAR_STATS[i].swap(0, Ordering::Relaxed))
 }
 
 /// Since the last frame-rate line, what the compare of copies in the card's
@@ -1201,18 +1206,19 @@ fn sends(selected: Vec<Arc<Shadow>>, from: usize, to: usize) -> Vec<(Arc<Shadow>
 /// that had bytes to send.
 pub(crate) fn carded_near(dst: usize, len: usize) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let to = dst + len;
-    let selected = {
+    let (selected, scanned) = {
         let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        let selected = carded.near.reaching(dst, to);
+        let (selected, scanned) = carded.near.reaching(dst, to);
         if carded.near.wants_prune() {
             carded.near.prune_dead();
         }
-        selected
+        (selected, scanned)
     };
     let visited = selected.len() as u64;
     let sent = sends(selected, dst, to);
     CARD_NEAR_STATS[0].fetch_add(visited, Ordering::Relaxed);
     CARD_NEAR_STATS[1].fetch_add(sent.len() as u64, Ordering::Relaxed);
+    CARD_NEAR_STATS[2].fetch_add(scanned as u64, Ordering::Relaxed);
     sent
 }
 
@@ -1608,6 +1614,13 @@ mod carded_near_tests {
         sent.iter().map(|(_, ranges)| ranges.clone()).collect()
     }
 
+    /// [`CardedNear::reaching`]'s selected copies; the scanned count is
+    /// checked through the counters, so the local fixtures keep reading the
+    /// copies.
+    fn reached(near: &CardedNear, from: usize, to: usize) -> Vec<Arc<Shadow>> {
+        near.reaching(from, to).0
+    }
+
     /// The two counters that existed before `scanned`; the reader's third
     /// element is checked by the tests that need it, so a two-element reader
     /// still compiles other tests before the production change.
@@ -1641,12 +1654,12 @@ mod carded_near_tests {
         let mut near = CardedNear::default();
         near.insert(&a);
         near.insert(&b);
-        assert!(near.reaching(0x3_0000, 0x3_1000).is_empty(), "a request in the gap reaches nothing");
-        assert!(near.reaching(0x0_8000, 0x1_0000).is_empty(), "a request ending where a copy starts does not overlap it");
-        assert!(near.reaching(0x1_2000, 0x1_4000).is_empty(), "a request starting where a copy ends does not overlap it");
-        assert!(near.reaching(0x6_0000, 0x6_1000).is_empty(), "a request past the last copy reaches nothing");
-        assert!(near.reaching(0x2_0000, 0x2_0000).is_empty(), "an empty request reaches nothing");
-        assert_eq!(ids(&near.reaching(0x1_1000, 0x1_1800)), vec![a.id], "a request inside one copy reaches exactly it");
+        assert!(reached(&near, 0x3_0000, 0x3_1000).is_empty(), "a request in the gap reaches nothing");
+        assert!(reached(&near, 0x0_8000, 0x1_0000).is_empty(), "a request ending where a copy starts does not overlap it");
+        assert!(reached(&near, 0x1_2000, 0x1_4000).is_empty(), "a request starting where a copy ends does not overlap it");
+        assert!(reached(&near, 0x6_0000, 0x6_1000).is_empty(), "a request past the last copy reaches nothing");
+        assert!(reached(&near, 0x2_0000, 0x2_0000).is_empty(), "an empty request reaches nothing");
+        assert_eq!(ids(&reached(&near, 0x1_1000, 0x1_1800)), vec![a.id], "a request inside one copy reaches exactly it");
     }
 
     /// Every overlapping copy is sent to, each once, even when one copy
@@ -1663,7 +1676,7 @@ mod carded_near_tests {
             near.insert(shadow);
         }
         let (from, to) = (0x0fff_0000, 0x1001_0000);
-        let sent = sends(near.reaching(from, to), from, to);
+        let sent = sends(reached(&near, from, to), from, to);
         assert_eq!(sent_ids(&sent), vec![a.id, b.id, c.id], "a, b and c, once each, in carding order; d never");
         assert_eq!(
             spans(&sent),
@@ -1688,7 +1701,7 @@ mod carded_near_tests {
             near.insert(shadow);
         }
         assert_eq!(
-            ids(&near.reaching(0x6fff_0000, 0x9000_1000)),
+            ids(&reached(&near, 0x6fff_0000, 0x9000_1000)),
             vec![first.id, second.id, third.id],
             "descending starts, ascending carding order"
         );
@@ -1734,13 +1747,13 @@ mod carded_near_tests {
         let mut near = CardedNear::default();
         near.insert(&b);
         near.insert_expired(0x1000_0000, 0x1000_1000);
-        assert_eq!(ids(&near.reaching(0x0fff_0000, 0x3000_0000)), vec![b.id], "the dead copy is not reached");
+        assert_eq!(ids(&reached(&near, 0x0fff_0000, 0x3000_0000)), vec![b.id], "the dead copy is not reached");
         assert_eq!(near.prune_dead(), 1, "one entry was dead");
         assert_eq!(near.len(), 1, "the live entry stays");
-        assert_eq!(ids(&near.reaching(0x0fff_0000, 0x3000_0000)), vec![b.id], "and is still reached");
+        assert_eq!(ids(&reached(&near, 0x0fff_0000, 0x3000_0000)), vec![b.id], "and is still reached");
         let (c, _c) = copy_at(0x3000_0000, 0x1000);
         near.insert(&c);
-        assert_eq!(ids(&near.reaching(0x0fff_0000, 0x4000_0000)), vec![b.id, c.id], "the order survives the prune");
+        assert_eq!(ids(&reached(&near, 0x0fff_0000, 0x4000_0000)), vec![b.id, c.id], "the order survives the prune");
         assert_eq!(near.prune_dead(), 0, "nothing left to prune");
     }
 
