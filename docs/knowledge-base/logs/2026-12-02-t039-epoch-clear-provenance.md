@@ -1,6 +1,8 @@
 # T039: the epoch premise lapse, and the provenance that names it
 
-Lane state: **tests-ready** (design → seams → tests; no production provenance behaviour).
+Lane state: **production-ready** (design → seams → tests → implementation; the
+orchestrator runs focused GREEN and the full serial gate next — this is not a
+GREEN claim).
 
 Branch `leotux-t039-epoch-clear-provenance`, worktree
 `worktrees/t039-epoch-clear-provenance`, base `2aca0f88` (T034+T035+T010+T037, no
@@ -261,10 +263,12 @@ the added fields on the existing line — measured against these tests.
 | `e55b6637` | T3 arms the `BESIDE` leg, not an ordinary landing | none (tests) |
 | `57b9b5d8` | T3's doc names the state it arms | none (tests) |
 | `cb405f32`, `8322dfb9` | lane-record wording only | none (docs) |
-| `56e774de` | `Why::FaultOpened`, the variant that exists — **the last commit that changes code** | none (tests) |
-| this commit | §6, the measured compile blocker | none (docs) |
+| `56e774de` | `Why::FaultOpened`, the variant that exists | none (tests) |
+| `cd196ea7` | §6, the measured compile blocker | none (docs) |
+| `b5eb4482` | **the implementation**: marker, capture, report, line, declaration | production provenance, no decision changed |
+| this commit | §10, state `production-ready` | none (docs) |
 
-Measure the branch head: only this log's wording follows `56e774de`.
+Measure the branch head; only this log's wording follows `b5eb4482`.
 
 Files touched, and nothing else: `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
 `victory-7900xtx/crates/victory-gpu/src/shadow.rs`, this log. `git diff --check`
@@ -275,10 +279,109 @@ its neighbours have), and no line of the file was reformatted. None of the
 rustfmt output is a parse error, which is the syntax check this lane can make
 without cargo.
 
-State: **tests-ready**. Orchestrator runs RED, then this lane resumes for the
-implementation.
+State: **production-ready**. Orchestrator runs focused GREEN and the full serial
+gate next; this lane does not call it GREEN.
 
-## 9. The tests, by exact name
+## 10. Production (`b5eb4482`)
+
+One commit, `victory-7900xtx/crates/victory-gpu/src/watch.rs` only (224 added,
+39 removed). `shadow.rs` is unchanged since the seams; no test line changed.
+
+**The marker.** `unpublish(block, why)` — which every one of the twenty clear
+sites already called — now also stores `(block << 8) | why` in one relaxed word
+at `CLEARED[block % CLEARED_SLOTS]`, beside the `PUBLISHED.clear` it already
+made. `last_clear` reads it back: `None` for a zero slot, `Unknown` when the
+block in the word is not the block asked about (or the low byte names no site),
+`By(why)` otherwise. One store, no lock, no ordering derived from it and none
+needed — the block is in the word, so a stale or overwritten mark can only read
+as another block's or as none. `Why::from_u8` searches `Why::ALL` rather than
+repeating the discriminants, so a site added to the table is a site the marker
+can read.
+
+**The capture.** `published()` keeps what it read: `light()`, then
+`PUBLISHED.all_word`, then — only if that answered yes — `BESIDE.any_word`. Same
+loads, same order, same short-circuits, same answer. `Bits::all`/`any` now
+delegate to the `*_word` siblings, which return the word they refused on, so
+there is one load path per predicate and the orderings (`Acquire` for `all`,
+`SeqCst` for `any`) are unchanged. The words go to a thread-local
+(`READ_WORDS`), which the report takes once.
+
+**The report and the line.** `epoch_report` builds an `EpochReport` from those
+words and the `first_write_after` already computed — one journal acquisition,
+the one the line always made. `class` is `Note` when that read found a note and
+`Premise` when it did not; the failing blocks are decoded from the refused
+word; `block` is the single failing block across both legs; `clear` is the
+marker at it. The existing line gains `class`, `block`, `blocks`, `unpublished`,
+`beside`, `published_at_walk`, `beside_at_walk`, `clear`, and its text now names
+both classes instead of claiming the walk "found a write":
+
+    id=1720 span=0xc19802000..0xc19bf6ae0 since=912263 page=0x0 written_at=0
+    class=premise block=0xc1980a000 blocks=64 unpublished=1 beside=0
+    published_at_walk=0xfffffdffffffffff@0x3066 beside_at_walk=not-read clear=fault_opened
+
+`published_at_walk`/`beside_at_walk` are the captured words (hex, then the word
+index); `beside_at_walk=not-read` is the short-circuit said out loud rather than
+guessed. The declared meaning is widened where it lives: the `EPOCH` doc and the
+epoch line now say *an answer withheld — the journal had a note, or a block
+stopped being published*, instead of *an answer omitted a write the journal
+had*.
+
+**Unchanged, deliberately.** `EPOCH[4]`/`[6]` (still the same two increments, no
+second counter, no reclassification); `Shadow::epoch_clean_at`'s fail-closed
+return; `shadow.rs` in every line; T006's collector; every refresh decision; the
+two-read window itself (no third decision read). No `Guards` shard lock and no
+journal *write* lock is taken anywhere new — the report takes the journal read
+it already took and nothing else.
+
+**Compile evidence.** From `victory-7900xtx/`, no unit active, `nice -n 19
+CARGO_BUILD_JOBS=2`:
+
+    cargo check -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc --profile diag --features diagnostics
+    cargo check -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc --profile diag
+    cargo check -p victory-gpu --lib --tests --locked --target x86_64-pc-windows-msvc --profile diag --features diagnostics
+
+All three `Finished` with no error. The third is a `check` of the library's test
+target — metadata only: nothing is linked and no test ran (the `.exe` in
+`target/…/deps/` is 18:32:55, the gate's own RED binary; my three runs are
+18:37–18:41 and wrote only `.rmeta`/`.d`). It is what type-checks the
+`#[cfg(test)]` line `epoch_compare` gained and the tests against the real
+`last_clear`/`EpochReport`. What is printed is the tree's own warnings
+(`descriptor.rs:2310`'s `slot`, `draw.rs`'s unused methods, `victory-shader`'s
+`mut`, and the diagnostics-off `totals`/`alone_line`) — none from this lane.
+
+## 11. Caveats the next stage should know
+
+1. **T5's `None` case can go stale in a full serial run.** T5 asserts
+   `last_clear(1 << 22) == LastClear::None` before it marks anything. At RED
+   `last_clear` answered `None` unconditionally; now the marker is real, and
+   every earlier test that unguards real memory writes marks. Block indices are
+   `address / 64 KiB` and slots are `block % 8192`, so a block index ≡ 0 (mod
+   8192) anywhere earlier in the process lands in the same slot as the fixture
+   (slot 0) and the assertion reads `Unknown` instead of `None`. Each marked
+   block has a 1/8192 chance; the exact count in the suite is unknown, so the
+   order is a few per cent per full serial run. A focused run (`--exact`, one
+   test, fresh process) is deterministic and unaffected. **Not fixed here**:
+   the mandate is not to edit a measured test. The fix I would propose is a
+   `#[cfg(test)] fn forget_clear(block)` that stores 0 in the slot, called once
+   at the top of T5 — same assertion, deterministic, no production effect.
+2. **The named clear is the last recorded, not necessarily the window's.** One
+   slot per block: a later clear of the *same* block (after the walk, before the
+   line) overwrites it. The window is two journal reads wide, and the line says
+   `clear=` rather than asserting causation — which is why `class`/`blocks`/
+   `unpublished` are reported beside it.
+3. **Cost of the capture.** `published()` writes a ~72-byte thread-local on
+   every call (~9,681 a frame at verify rate 1, the run96 setting): an estimate
+   of ~0.7 MB of stores a frame, not a measurement. `Bits::any`/`all` keep their
+   loads and orderings; the delegating caller's extra `Word` local is dead on
+   that path.
+4. **The loud gate widens in tests only** (`cfg!(test)`), so a test's report does
+   not depend on how many the suite has counted; production still prints the
+   first 64 and then powers of two.
+5. The marker is **ungated by `diagnostics`**: one store a clear (a few hundred
+   a frame), so a non-diagnostics run also carries the provenance rather than
+   losing it exactly when it is needed.
+
+## 12. The tests, by exact name
 
     watch::whole_span_verifier_tests::a_clear_in_the_window_is_reported_as_a_premise_lapse_at_its_block
     watch::whole_span_verifier_tests::a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block
