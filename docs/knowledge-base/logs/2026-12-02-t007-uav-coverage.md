@@ -13,36 +13,49 @@ Evidence: `run-dirs/leotux-t017/run91-verify-{trace,audit,budget}.{log,json}`
 in world) and `run-dirs/leotux-run89/` (run89, closed normally, 26 windows). Line
 numbers of master `0981039d` in `victory-7900xtx/`.
 
-Revised after the independent review of `79eccf4d`, which found the headline
-magnitude unreproducible: the first version multiplied the blame line's
-declaration rate by the heap's piece count and divided by the
-`card compare by declaration` total, which is not a per-frame figure. §1.1 of the
-report now says why, and nothing in it divides the two.
+Revised twice. The first revision answered the independent review of `79eccf4d`,
+which found the headline magnitude unreproducible: the first version multiplied
+the blame line's declaration rate by the heap's piece count and divided by the
+`card compare by declaration` total, which is not a per-frame figure. The second
+answers a fresh review of that revision, which found three claims it had left
+standing that the evidence does not support — "each declaration is the whole
+copy", a 2,784-piece floor on a joined span, and a per-frame reading of §4's
+drained census — plus a five-second cadence attributed to the declaration rate.
 
 ## Findings
 
 - **The heap** is `0x88af0000 + 0xae00000` (run91) / `0x89ac0000 + 0xae00000`
   (run89/84/88) — 174.0 MiB, 2,784 pieces of 64 KiB, the same allocation T005 and
   T021 selected, and the title's descriptor/GPU heap (`vVIE`).
-- **It is the only declaration of a megabyte or more** any blame line names in
-  either run — *a view in a table*, **29.0 declarations/frame** in run91 and
-  **17.6** in run89. Each declaration is the whole copy.
+- **It is the only range of a megabyte or more** any blame line names in either
+  run, and the only declarations of a megabyte or more overlapping it — *a view in
+  a table*, **29.0 declarations/frame** in run91 and **17.6** in run89. Each is a
+  window of ≥1 MiB at an offset the trace does not record: never more than the
+  copy's 2,784 pieces, and no trace holds any one declaration's length.
 - **The magnitude is bracketed, not measured.** 29.0 × 2,784 = 80,736 pieces
-  (5,291 MB) is a *pre-join upper bound* on the key's declared span; the floor is
-  one span (2,784 pieces, 174 MB). The frame's every-line count of compared
-  pieces never exceeds 45,101 (run91) / 48,578 (run89), and the product exceeds
+  (5,291 MB) is a *pre-join upper bound* on the key's declared span. At the other
+  end the only floor the evidence gives is the 1 MiB that admits a declaration to
+  the counter (16 pieces); a joined span can cost anything up to the copy's full
+  2,784, since `whole` is `to >= end` on the joined span and a span may start
+  mid-copy. The frame's every-line count of compared pieces is 45,101 at its
+  largest in any sampled line of run91 (48,578 in run89), and the product exceeds
   that — which is itself the proof that the bound cannot be read as a measurement.
 - **No share of the frame is quotable.** CARD_KINDS (drained inside the
   five-second gate) and CARD_STATS[2] (drained every line) have the same
   increments but different drain cadences and a frame count reset per line; their
   ratio in one window runs 1.00–19.16 (run91, median 4.58 over twelve windows) and
   1.15–13.21 (run89, median 5.09 over nineteen). Neither is a per-frame total to
-  divide by; the pin at 41,843–41,924 is within 0.4 % of 15 × 2,784 = 41,760, a
-  cadence shape of the same kind and not a capacity ceiling.
-- **What shaders actually write there**: 1.56 MB/frame (median) in ~24 pieces in
-  run91; 3.42 MB/frame in ~52 pieces in run89; distinct fetched pieces per ~5 s
-  window 81.5 (run91) and 121 (run89). A store that leaves the bytes unchanged is
-  never fetched, so these are floors.
+  divide by; CARD_KINDS is wrong as one by construction, since its counter spans
+  five seconds and its divisor one line. The pin at 41,918–41,922 in run91 and
+  41,843–41,924 in run89 is within 0.4 % of 15 × 2,784 = 41,760, a cadence shape
+  of the same kind and not a capacity ceiling.
+- **What shaders write there is known only as a floor.** `traffic` counts bytes
+  *fetched back* (differed), and a store that leaves the bytes unchanged is never
+  fetched: median 1.56 MB a frame in run91 (3.42 MB in run89) over all sampled
+  lines, 3.58 MB over run91's twelve in-world windows. The ≈24 / ≈52 "pieces" are
+  those bytes ÷ 64 KiB, not counts of measured pieces. Distinct fetched pieces per
+  ~5 s window: 124.5 (median over run91's twelve windows with data, max 165) and
+  126 (over run89's nineteen, max 158).
 - **Verdict: conditional GO for one class** — untyped `buffer_store_dword`,
   `_dwordx2`, `_dwordx3`, `_dwordx4` through a descriptor the code names. It is a
   GO on mechanism and access, **not on a measured win**: the per-key compare census
@@ -54,8 +67,8 @@ report now says why, and nothing in it divides the two.
 ## Store-class coverage, briefly
 
 Twelve classes are enumerated in the report. The load-bearing ones: untyped
-MUBUF stores and atomics (declared per view via `stored_views`, whole-buffer
-within a view — the residual this ticket prices); typed MUBUF
+MUBUF stores and atomics (declared per view via `stored_views`, the whole of the
+view's own span — the residual this ticket prices); typed MUBUF
 `buffer_store_format_*` (lowered); MTBUF `tbuffer_store_format_*` (**refused** by
 the lowering, so such a shader is dropped, not mis-written); image stores (a
 separate texture path, invisible to the buffer declaration today either);
@@ -72,14 +85,17 @@ not read it as MTBUF coverage.
 
 - The `card compare by declaration` line is **not** pieces per frame: its counter
   accumulates for five seconds while the divisor is the frames since the last
-  printed line. Only ratios inside one line are quoted from it.
+  printed line, so CARD_KINDS is wrong as a per-frame figure by construction. The
+  report quotes no per-frame rate from it — §4 gives its drains as drain sizes,
+  and only ratios inside one line are used anywhere.
 - The every-line `CARD_STATS[2]` figure is the only per-frame total candidate, and
-  it pins at 41,843–41,924 (within 0.4 % of 15 × 2,784) — the same cadence shape,
-  not a capacity limit.
-- The declaration rate is a five-second `wide_write` sample of a drifting
-  quantity: 29.0 in run91 against 17.6 in run89, and run89 is the *heavier*
-  workload (7,040 title copies a frame against 4,743), so it is a per-frame rate,
-  not a session average.
+  it pins at 41,918–41,922 in run91 and 41,843–41,924 in run89 (within 0.4 % of
+  15 × 2,784 = 41,760) — the same cadence shape, not a capacity limit.
+- The declaration rate is a `wide_write` count taken on **one ~1 s line**: `log_blame`
+  runs in the per-second closure before the five-second gate and divides by that
+  line's frames. 29.0 in run91 against 17.6 in run89, and run89 is the *heavier*
+  workload (7,040 title copies a frame against 4,743), so it is a per-frame rate
+  under its own denominator, not a session average.
 - run91 crashed (T034's guard bug) after 2 m 03 s; all compare windows are before
   the crash and its verifier had zero disagreements.
 
