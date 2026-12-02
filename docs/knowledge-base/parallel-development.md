@@ -1,16 +1,27 @@
 # Parallel development and verification pipeline
 
 Owner-approved 2026-12-02. This is the execution strategy for independent TODO
-tickets. STANDARDS.md and AGENTS.md still govern correctness, test-first work,
-publication and runtime approval.
+tickets. AGENTS.md governs correctness, test-first work, publication and runtime approval.
 
 ## Lanes
 
-- The orchestrator leads the highest-risk active ticket and takes over a lane
-  after repeated agent failure, conflicting edits or no useful progress.
-  Provider failure alone does not change the ticket's design.
+- The orchestrator coordinates rather than leading implementation. A high-risk
+  ticket is delegated to an owning agent and reviewed by the two verifiers in
+  step 4; it is not kept in the orchestrator's hands by default.
+- The orchestrator writes code only for unusually sensitive work that needs the
+  stronger model, or for a small one-file fix with an existing failing test (or
+  one added assertion) and no new public behavior. The session log names the
+  reason for either exception. Either way the change runs the same test-first
+  handoff, verifier review and sequential merge: the exception changes who
+  writes it, not which gate it passes.
+- A lane that fails repeatedly, has conflicting edits or makes no useful
+  progress is re-briefed and re-dispatched to a replacement owning agent, with
+  its worktree, branch and commits intact. The orchestrator does not absorb the
+  lane into its own hands. Provider failure alone does not change the ticket's
+  design.
 - Each delegated ticket has one worktree, one branch, one owner agent and a
-  unique session log. Agents do not edit the shared TODO index; the
+  unique session log. The owner is an agent, not the orchestrator, except under
+  the two exceptions above. Agents do not edit the shared TODO index; the
   orchestrator updates it during integration.
 - Tickets must have disjoint production file sets. Interacting guard,
   descriptor, lifecycle or emitted-code work is integrated and reviewed as one
@@ -40,9 +51,11 @@ publication and runtime approval.
    the result. After every run it records the commit, workload, mean/median FPS
    and correctness verdict with `scripts/track_run.py` and relays that report
    to the user; see `run-performance-tracker.md`.
-6. The orchestrator merges lanes sequentially, updates TODO and session logs,
-  reruns the merged-master gate, and pushes. A runtime performance KEEP/REVERT
-  decision remains separate from a correctness review PASS.
+6. The orchestrator merges lanes sequentially, updates the shared TODO, adds the
+  integration entry to the lane's session log, reruns the merged-master gate,
+  and pushes. The owning agent keeps the lane's own state log current; for an
+  orchestrator-authored exception, the orchestrator keeps that log. A runtime
+  performance KEEP/REVERT decision remains separate from a correctness review PASS.
 
 Subagents never launch the game or run Windows-target test binaries. They do
 not invoke cargo while any `gta6*` unit is active; otherwise build checks use

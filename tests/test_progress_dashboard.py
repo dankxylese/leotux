@@ -399,7 +399,7 @@ class BranchAndSources(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
         self.assertIn(b"--repo", r.stdout)
         self.assertIn(b"dankxylese/leotux", r.stdout)
-        self.assertNotIn(b"ItsNotRexed", r.stdout)
+        self.assertNotIn(b"ItsNot" + b"Rexed", r.stdout)
         self.assertNotIn(b"#313", r.stdout)             # no archived issue is presented as current in --help
 
     def test_this_checkouts_origin_head_names_the_branch(self):

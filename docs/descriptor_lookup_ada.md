@@ -1,6 +1,6 @@
 # Descriptor lookup cost on NVIDIA RTX 4070 SUPER (Ada)
 
-Divergent misses showed the largest change with table size. On the GPU-only memory type, one million logical lane lookups took 150 µs at 1,000 live descriptors, 657 µs at 10,000 and 998 µs at 100,000. Divergent texture hits took 39.7, 75.0 and 119.0 µs. The ReBAR type (device-local and host-visible) stayed within 0.5% of GPU-only in every cell. Host-visible memory outside VRAM was within 8% of them at 1,000 entries, and at 100,000 it was 2.5× slower for divergent misses and 6.0× slower for uniform texture hits. These are synthetic compute results from one GeForce RTX 4070 SUPER on Windows 11 with NVIDIA driver 621.01. The benchmark ran unchanged at `dcd8ecf`. [D3D-56 benchmark PR #639](https://github.com/ItsNotRexed/Leonida/pull/639) · [Measured revision](https://github.com/ItsNotRexed/Leonida/commit/dcd8ecf10b138566d567020562b7afd853a89024)
+Divergent misses showed the largest change with table size. On the GPU-only memory type, one million logical lane lookups took 150 µs at 1,000 live descriptors, 657 µs at 10,000 and 998 µs at 100,000. Divergent texture hits took 39.7, 75.0 and 119.0 µs. The ReBAR type (device-local and host-visible) stayed within 0.5% of GPU-only in every cell. Host-visible memory outside VRAM was within 8% of them at 1,000 entries, and at 100,000 it was 2.5× slower for divergent misses and 6.0× slower for uniform texture hits. These are synthetic compute results from one GeForce RTX 4070 SUPER on Windows 11 with NVIDIA driver 621.01. The benchmark ran unchanged at `dcd8ecf`. D3D-56 benchmark PR #639 (archived upstream) · Measured revision (archived upstream commit dcd8ecf10b138566d567020562b7afd853a89024)
 
 ## Measurements
 
@@ -36,22 +36,23 @@ Each cell is the median of 12 process medians, each from 25 timed dispatches aft
 
 Unlike the [M3 Max run](descriptor_lookup_apple.md), this run kept the benchmark's default `--max-dispatch-ms 120`, so that a slow dispatch cannot reach the Windows 2 s GPU timeout (TDR). Before each scenario, a 64-group, four-iteration probe estimates the full dispatch time. If the estimate exceeds 120 ms, the benchmark lowers the iteration count to aim at 60 ms and uses nine timed dispatches after two warmups. The figure stays per million lookups. Only host-visible cells were shortened. The 10,000-entry divergent miss ran with 17–20 iterations in 11 rounds. At 100,000 entries, divergent misses ran with 13–15 iterations in all 12 rounds, and T#+S# pairs with 25–31 in 11 rounds. The table marks these cells. Shortened dispatches had medians of 0.49–9.84 ms, far below the 120 ms limit.
 
-From a Leonida checkout on Windows, with Visual Studio 2022 (C++ desktop workload, C++ CMake tools) and the Vulkan SDK installed:
+The historical measurement used archived upstream commit `dcd8ecf10b138566d567020562b7afd853a89024`,
+which is not present in `dankxylese/leotux`. From a current checkout on Windows, with Visual Studio
+2022 (C++ desktop workload, C++ CMake tools) and the Vulkan SDK installed, the equivalent benchmark is:
 
 ```powershell
-git fetch https://github.com/ItsNotRexed/Leonida.git dcd8ecf10b138566d567020562b7afd853a89024
-git worktree add --detach ..\leonida-ada FETCH_HEAD
-cd ..\leonida-ada
 powershell -ExecutionPolicy Bypass -File scripts\build_runtime.ps1
 runtime\build\vk_descriptor_bench.exe --list-devices
 runtime\build\vk_descriptor_bench.exe --self-test
 foreach ($memory in 'device', 'host', 'rebar') {
   runtime\build\vk_descriptor_bench.exe --device 0 --memory $memory --sizes 1000,10000,100000 `
-    --groups 4096 --iters 64 --warmup 5 --reps 25 --csv
+    --groups 4096 --iters 64 --warmup 5 --reps 25 --warmup-ms 0 --csv
 }
 ```
 
-These commands predate `--warmup-ms` (TEST-277, default 300 ms of extra warm-up). With a current build add `--warmup-ms 0` to reproduce them as run.
+The historical run predates `--warmup-ms` (TEST-277, default 300 ms of extra warm-up), so the equivalent
+command disables that later addition. This reruns the method; it does not claim the current tree is the
+archived measurement revision.
 
 Device 0 was the RTX 4070 SUPER, the only Vulkan device. For the full 12-round series, let A, B and C denote 1k, 10k and 100k. The rounds used the same size orders and starting memory types as the M3 Max run. The first six size orders were ABC, CBA, BAC, CAB, ACB and BCA, starting with device, host, device, device, host and host respectively. The next six reversed the sequence of rounds and swapped the starting memory type in each. Each round ran the other of device and host second, and ReBAR third.
 

@@ -12,17 +12,20 @@ Thanks for helping. A few rules keep the project safe to host:
 
 ## Before you start
 
-Claim the work in [the coordination issue][claims] first: the open issue titled "Coordinating who works on what" (it
-moves to a new issue when the thread gets long, so the link searches for it). Check its tables and the open pull
-requests, post `claiming: <ID>` there (or a one-line description for something not listed yet), and put the ID in
-your pull request. Found something that needs doing but won't do it yourself? Post `finding: <one line>` there, with
-where it is and why it matters, and it goes on the list for others. When two pull requests overlap anyway, the one
+If the current repository has an open issue titled "Coordinating who works on what", claim work in [that
+issue][claims] first (it moves to a new issue when the thread gets long, so the link searches for it). Check its
+tables and the open pull requests, post `claiming: <ID>` there (or a one-line description for something not listed
+yet), and put the ID in your pull request. If no coordination issue exists, coordinate directly with the owner.
+Found something that needs doing but won't do it yourself? Post `finding: <one line>` in the current coordination
+issue, or tell the owner and record it in the local engineering queue, with where it is and why it matters. When
+two pull requests overlap anyway, the one
 that lands first is merged and the other is asked to rebase or close. GPU test results go in
-[#166](https://github.com/ItsNotRexed/Leonida/issues/166). Work on the D3D12 → Vulkan layer has its own page,
-[#313](https://github.com/ItsNotRexed/Leonida/issues/313): the critical path, who builds what, and which D3D12
-methods are still open.
+[docs/gpu_test_results.md](docs/gpu_test_results.md). Work on the D3D12 → Vulkan layer starts with
+[docs/d3d12_vulkan.md](docs/d3d12_vulkan.md) and the current engineering queue in
+[docs/knowledge-base/TODO.md](docs/knowledge-base/TODO.md). Archived upstream issue and pull-request
+numbers in older notes are evidence citations, not current claims or work assignments.
 
-[claims]: https://github.com/ItsNotRexed/Leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[claims]: https://github.com/dankxylese/leotux/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
 
 ## Working on the code
 
