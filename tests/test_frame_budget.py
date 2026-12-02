@@ -769,6 +769,10 @@ class FrameBudgetTests(unittest.TestCase):
         }
         start = 0
         for i, frames in enumerate(meter_frames):
+            # The host's every-second meter tick is the card-clock line. Keep
+            # the older synthetic FPS-per-tick layout here too; test_11 pins
+            # the real layout, where FPS text prints only on drain lines.
+            lines.append(clock_line("35.0", 50, "20.0", index=i))
             lines.append(frame_line("%.1f" % frames, "%.1f" % (1000.0 / frames),
                                     3000, index=i))
             if i not in drains:
@@ -901,6 +905,32 @@ class FrameBudgetTests(unittest.TestCase):
         body = text.stdout.split("\ndeltas:\n", 1)[1].split("\nworkload:\n", 1)[0]
         self.assertNotIn("compare.", body,
                          "the delta table must not compare drained totals")
+
+    def test_11_real_meter_layout_counts_clock_ticks_not_fps_text(self):
+        """FPS text is printed only at drains; card clock marks every tick."""
+        meter_frames = [10] * 7 + [20] * 5 + [5] * 5
+        drains = {6, 11, 16}
+        lines = []
+        for i, frames in enumerate(meter_frames):
+            # This line precedes the declaration and FPS text in a real trace.
+            lines.append(clock_line("35.0", 50, "20.0", index=i))
+            if i not in drains:
+                continue
+            lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=i))
+            lines.append(compare_line(129052, "8457.6", 132, "8.6", index=i))
+            lines.append(frame_line("%.1f" % frames, "%.1f" % (1000.0 / frames),
+                                    3000, index=i))
+        path = self.trace("cadence-real-layout.log", lines)
+        report = self.report(path, "--json")
+
+        self.assertEqual(report["trace"]["clock_samples"], len(meter_frames))
+        self.assertEqual(report["trace"]["fps_samples"], len(drains))
+        drained = metric(report, "compare.whole_pieces", DRAINED_SCOPE)
+        self.assertEqual(drained["drain_frame_samples"], [7, 5, 5],
+                         "FPS text is not the every-second meter tick")
+        every = metric(report, "card.pieces_compared", PER_FRAME_SCOPE)
+        self.assertIs(every.get("per_frame"), True)
+        self.assertEqual(every["median"], CARD_STATS_PER_FRAME)
 
 
 if __name__ == "__main__":
