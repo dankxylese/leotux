@@ -13,7 +13,7 @@ out` line exists in run92 or any preserved artifact, so T035's premise — "the
 generation collector omitted one dirty page" — is not what run92 recorded. What
 it recorded is a verifier window: `Shadow::epoch_clean_at` computes its answer
 with one journal read, then takes a second opinion with a second journal read,
-and then ships the first answer anyway (`shadow.rs:5215-5219`), even after its
+and then ships the first answer anyway (`shadow.rs:5229-5234`), even after its
 own second opinion has just called the span written. For the whole-span path
 there is no `written_since`-style fallback; the stale answer is taken.
 
@@ -67,11 +67,13 @@ held-notes fixture cannot take the journal in the forbidden order.
 
 The first arranges clean = true (journal quiet at `since`, block published),
 makes one note in the window, and asserts the refresh's answer is **not** clean.
-It also asserts the whole-span verifier compared the span once (`EPOCH[2]`) and
-that the collection verifier did not (`EPOCH[8]`/`EPOCH[9]` unchanged) — the
-separation run92's single counter cannot show. It does not pin whether the
-disagreement is counted or classified as a window: that is the fix's decision,
-and the mandate is the withheld answer.
+It also asserts the whole-span verifier compared the span once (`EPOCH[2]`),
+that the collection verifier did not (`EPOCH[8]`/`EPOCH[9]` unchanged), and
+that the withheld answer is not counted as answered (`EPOCH[0]`/`EPOCH[1]`
+unchanged) — the separation run92's single counter cannot show. It does not pin
+whether the disagreement is counted or classified as a window: that is the
+fix's decision, and the mandate is the withheld answer. The unanswered-counter
+assertions are review-coverage guards, not additional RED evidence.
 
 The control clears the block's `PUBLISHED` bit before the clean read — what a
 fault, a guard take or `publish`'s conservative clear does — with the journal
@@ -157,8 +159,44 @@ also recorded an unrelated T034 lost-write observation in
 answered from a resting block's bits with no journal note. It is not T035 and
 is not dismissed as a flake: it belongs to T034's lost-write register. The
 test passed three isolated runs and the complete rerun passed **545, ignored
-42, failed 0** (587 total); both outcomes are preserved. The second fresh
-memory-model review passed at `cbd5f931`. It also notes that a withheld span
-can be compared twice in one flush (`nothing_new`, then `update`), so
-`EPOCH[2]/[3]` count asks rather than unique spans. That is a bounded cost and
-counter-semantics observation, not a correctness change in this close.
+42, failed 0** (587 total); both outcomes are preserved.
+
+The integration merge `28a4d499` and the close text landed before the required
+second review. That review examined `53e58ca6`, not `cbd5f931`; its verdict was
+**FAIL**, not PASS. It found no defect in the production fail-closed mechanism,
+but rejected the false two-PASS record, the merge ahead of its verdict, and the
+`held: None` comment that named the acquisition order backwards. The earlier
+statement here that a second review passed at `cbd5f931` was therefore wrong.
+
+The merge is preserved under the no-rewrite rule and corrected forward. The
+comment now distinguishes the fixture's journal WRITE, which must finish before
+the notes guard, from the later journal READ under that guard; it does not
+claim a blanket journal-before-notes rule. The diagnostic says that the
+ordinary copy is taken rather than claiming the collector's raw-list fallback,
+and the disagreement fixture also pins `EPOCH[0]/[1]` unchanged for a withheld
+answer. The corrected focused gate passed **3/3** and the normal diag
+serial gate passed **545, ignored 42, failed 0**; their logs are
+`green-review2-correction-focused.log` and
+`green-review2-correction-full-diag.log`. An earlier accidental host-target
+command failed at Windows-only imports before running a test and is not counted
+as a result. The follow-up review at `5acf19ba` again cleared the mechanism,
+tests and evidence, but failed the one remaining documentation finding: that
+correction still called journal-before-notes the required rule. This second
+wording correction names the WRITE/READ distinction above and changes no
+production behavior. A fresh re-review is required; T035 does not yet have two
+passing memory-model reviews and remains open for that and its runtime gate.
+A withheld span can be compared twice in one flush
+(`nothing_new`, then `update`), so `EPOCH[2]/[3]` count asks rather than unique
+spans; that is a bounded cost and counter-semantics observation, not a
+correctness change in this ticket.
+
+The final re-review at `9bbeee1e` **PASSED** with no blocking or security
+findings. It confirmed the WRITE/READ lock wording, all four clean/walk cases,
+all caller fallthroughs, the unanswered counters and the test-only `held: None`
+seam. This is the second successful memory-model review, after `cf24f441`; the
+merge `28a4d499` preceded it, and the intermediate `53e58ca6` and `5acf19ba`
+verdicts remain recorded as FAILs above. Exact-commit gates for `9bbeee1e`
+passed **3/3** and **545/0/42**; see `green-9bbeee1e-conditions.txt`,
+`green-9bbeee1e-focused.log` and `green-9bbeee1e-full-diag.log`. T035 is now
+runtime-awaiting, not closed: the separately approved world-scene run still
+requires both epoch switches and zero faults, disagreements and record losses.
