@@ -152,3 +152,27 @@ runtime request.
   clean deterministic gate or this save is never launch approval. Each future
   launch needs its own explicit owner green light immediately beforehand and a
   `track_run.py` report afterward.
+
+## Final merged-lane housekeeping
+
+After the initial records commit, the owner asked to continue the close. The
+following worktrees were re-checked with all untracked files shown, found clean,
+and removed without force:
+
+- `worktrees/integ-t010`
+- `worktrees/integ-t034-t035`
+- `worktrees/t010-cbv-alignment`
+- `worktrees/t010-tests-only-637`
+- `worktrees/t034-guard-refusal`
+
+Their local merged branch references `integ/t010`, `integ/t034-t035`,
+`leotux-t010-cbv-alignment` and `leotux-t034-guard-refusal` were deleted with
+`git branch -d`. The remote branches and all commits remain; the candidate
+binaries and conditions live outside Git and were not touched.
+
+Only two non-master worktrees remain: T011's clean, unmerged
+`worktrees/t011-carded-range-index` at `dde5b8d9`, and the intentionally retained
+clean historical `/home/manse/A.Projects/GTA6-Emulation/worktrees/coalesce-reland`
+at `ffec7644`. No game or build process was started. This addendum is
+documentation-only, so the measured master gate above remains the relevant code
+gate.
