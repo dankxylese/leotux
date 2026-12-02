@@ -1,10 +1,10 @@
 # T011 — retaining a range index with the carded copies
 
-Status: design, 2026-12-02, at master `0981039d`; the tests were committed
-first (`612975d8`) and the production change follows in this branch. No
-`TODO.md` edit, no runtime measurement. Line numbers are of `0981039d` in
-`victory-7900xtx/` (the new index is inserted before the test block, so cited
-lines above `outside` are unchanged).
+Status: implemented at `f541e9d1`, 2026-12-02. Production is `7a1d34cc` and
+its `scanned` follow-up `f0c589c4`; `f541e9d1` is tests-only over unchanged
+production. No `TODO.md` edit and no runtime measurement yet. Historical line
+numbers are of `0981039d` in `victory-7900xtx/`; later sections cite symbols so
+they do not drift with the inserted index.
 
 The task: keep each carded copy's `[start, start + len)` with the copy, so
 `send_copied` reaches only the copies whose ranges overlap the bytes the CPU
@@ -205,8 +205,11 @@ pub(crate) fn card_near_stats() -> [u64; 3] { /* swap all three to 0 */ }
 `scanned` is the number of deduped bucket candidates, taken before the exact
 overlap test and before `Weak::upgrade`; it includes entries whose copy is
 dead. `visited` is the live exact overlaps; `copied` is the subset of
-`visited` with at least one non-pending span. For a disjoint request all three
-are zero, which is the whole claim.
+`visited` with at least one non-pending span. For an empty request, or one that
+touches no occupied bucket, all three are zero. A disjoint request inside an
+occupied bucket can instead report `scanned > 0` with `visited = copied = 0`,
+which is exactly why the counters distinguish bucket candidates from exact
+overlap.
 
 **`visited` cannot see a bucket-only full scan.** A fallback that iterates all
 `CARDED` entries and exact-filters them (or a mutation that does so) reports
@@ -217,8 +220,8 @@ query, not just `visited < all.len()`. (`scanned` may also exceed `visited` on
 a normal query: entries in the touched buckets that the exact filter removes,
 and dead entries.)
 
-They join the existing `card_stats` line (`shadow.rs:584`, logged at
-`host.rs:10984`), visited/copied/scanned in that order.
+They join the existing card-stats log through `card_near_stats`,
+visited/copied/scanned in that order.
 
 Counters are always compiled: three relaxed additions per `send_copied` call,
 on the thread that already takes the lock. They are not a diagnostics-only
@@ -317,9 +320,9 @@ ordering, pending handling or the sends.
 
 `shadow::carded_near_tests` pins the contract at the seam, not at a model of
 it. The original RED was the compiler's, as with T021's counter tests
-(`9f2a58a2`); the production commit turned the seven original tests green.
-The review follow-ups then added three tests and made `visited`'s blind spot
-explicit:
+(`9f2a58a2`); the production commit turned the seven original tests green, and
+the follow-ups brought the total to ten. The review follow-ups also made
+`visited`'s blind spot explicit:
 
 - `a_query_with_more_than_sixteen_dead_hits_prunes_them` and
   `card_dirty_prunes_the_index_with_its_list` exercise the existing prune
@@ -330,10 +333,11 @@ explicit:
   `card_near_stats` still returns two elements, so it fails at
   `stats.get(2).copied() == Some(2)`.
 - The no-missed-update test's final `scan_narrowed` assertion is the
-  deterministic guard that the bucket-only/full-scan mutation must fail. On
-  the current two-element reader the missing scanned is read as a sentinel
-  (`u64::MAX`), so every query looks like a full scan and that final assertion
-  fails; after the production change it must pass.
+  deterministic guard that the bucket-only/full-scan mutation must fail. Before
+  `f0c589c4`, the two-element reader made the test use a `u64::MAX` sentinel for
+  the missing scanned value, so that assertion failed at RED. The production
+  change supplied the third element; `f541e9d1` then retired the sentinel and
+  pinned the actual count directly.
 
 | Test | Gate |
 | --- | --- |
@@ -371,22 +375,28 @@ the full list. The second is the one a linear full scan cannot satisfy:
 
 ## 7. Gates after the production change
 
-1. `cargo test -p victory-gpu carded_near_tests -- --test-threads=1` on the
-   Windows host; all ten tests pass. Two mutations must fail:
-   - return every entry from `reaching` (bucket-only/full-scan): the final
-     `scan_narrowed` assertion must fail, even though `visited` still matches;
-   - drop the `scanned` third element: `scanned_counts...` and `scan_narrowed`
-     must fail.
-2. `cargo test -p victory-gpu` (the crate's existing tests, including the
-   sparse-walk fixtures that require `--test-threads=1`).
-3. Upchecked A/B on the 7900 XTX with `VICTORY_FETCH_CHECK=1` and the usual
-   relay settings: `scanned` and `visited` must both be far below the carded
+1. At `f541e9d1`, focused `carded_near_tests` passed 10/10 and the full serial
+   Windows gate passed **552, failed 0, ignored 42**. The production bytes are
+   identical to `f0c589c4`; the last commit is tests-only.
+2. The two executed mutations discriminate both mechanisms:
+   - replacing only the bucket lookup with an all-entry scan, exact filter kept,
+     fails three tests: cross-bucket dedup (`scanned` 4 vs 3), zero-scan
+     disjointness (`[0,0,2]` vs `[0,0,0]`), and the full-walk narrowing oracle;
+   - returning every entry without exact filtering fails five, including exact
+     disjointness and candidate counts (`[2,1,2]` vs `[1,1,2]`).
+   Both applied patches and logs are preserved under
+   `run-dirs/review-gates/t011/`; the restored tree passed focused 10/10 and
+   its hashes match `f541e9d1`.
+3. Independent reviews passed production at `f0c589c4` and the strengthened
+   tests at `f541e9d1`. That is correctness evidence, not a performance result.
+4. Upchecked A/B on the 7900 XTX with `VICTORY_FETCH_CHECK=1` and the usual
+   relay settings remains: `scanned` and `visited` must be below the carded
    count for disjoint title copies, `copied` must match the old path's sends,
-   and the upcheck must report no new mismatches. Keep the query-prune rebuild
-   cost and the `dead` hit rate in the same window.
-4. Only then does the last-30 submit-lane median get compared with run84's
-   4.5 ms. The counters decide whether the walk was the cost; the A/B decides
-   what it saved.
+   and the upcheck must report no new mismatches. Keep query-prune rebuild cost
+   and the `dead` hit rate in the same window. Only then compare the last-30
+   submit-lane median with the matched control; run84's 4.5 ms is context, not
+   a matched baseline by itself. The counters decide whether the walk was the
+   cost; the A/B decides what it saved.
 
 ## 8. Risks
 
