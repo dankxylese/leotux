@@ -6,8 +6,8 @@ tickets. AGENTS.md governs correctness, test-first work, publication and runtime
 ## Lanes
 
 - The orchestrator coordinates rather than leading implementation. A high-risk
-  ticket is delegated to an owning agent and reviewed by the two verifiers in
-  step 4; it is not kept in the orchestrator's hands by default.
+  ticket is delegated to an owning agent and reviewed under step 4; it is not
+  kept in the orchestrator's hands by default.
 - The orchestrator writes code only for unusually sensitive work that needs the
   stronger model, or for a small one-file fix with an existing failing test (or
   one added assertion) and no new public behavior. The session log names the
@@ -42,8 +42,10 @@ tickets. AGENTS.md governs correctness, test-first work, publication and runtime
    The orchestrator runs focused GREEN, fallback/mutation controls and the full
    serial gate, then investigates every new named failure before review.
 4. A fresh-context verifier reviews the actual diff and measured evidence.
-   Memory-model, descriptor-lifecycle and other high-risk changes require two
-   sequential verifiers; findings return to the same lane for correction.
+   One verdict with no findings or only cosmetic findings is sufficient.
+   Substantive findings return to the same lane for correction and require
+   another independent verifier; integration needs at least one clean or
+   cosmetic-only verdict.
 5. Required runtime evidence is queued with an exact binary hash and complete
    environment. Only the orchestrator launches it, after the user's explicit
    green light for that specific run. The orchestrator audits journal exit

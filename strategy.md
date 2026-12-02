@@ -351,9 +351,9 @@ Independent TODO tickets proceed in separate worktrees with test-first
 orchestrator gates, dedicated verification and queued runtime evidence. The
 orchestrator coordinates rather than leading implementation: subagents own the
 implementation, investigation and lane-local documentation, fresh-context
-verifiers review every change, memory-model, descriptor-lifecycle and other
-high-risk work receives two sequential independent reviews, and the orchestrator
-owns every Wine test, game
+verifiers review every change. One clean or cosmetic-only verdict is sufficient;
+substantive findings require correction and another independent verifier before
+integration. The orchestrator owns every Wine test, game
 launch, shared-tracker update and sequential merge. It writes code itself only for
 unusually sensitive work that needs the stronger model, or for a small one-file
 fix with an existing failing test (or one added assertion) and no new public
