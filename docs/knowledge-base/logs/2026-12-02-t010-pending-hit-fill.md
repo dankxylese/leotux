@@ -137,3 +137,33 @@ prefixed environment are in `green-37f64714-conditions.txt`. The disposable
 worktree was removed; the branch itself was not mutated. No game was launched
 and no runtime performance claim is made. A fresh descriptor-lifecycle review
 is next.
+
+## Reviews and current-master integration
+
+Two fresh descriptor-lifecycle reviews **PASSED** at
+`1378e9289a7559603051b518dd9dc2daa56de214`
+(`/home/manse/.hermes/cache/scratch/t010-final-review1-37f64714.md` and
+`t010-final-review2-1378e928.md`). The first reviewed the identical production
+and test tree at `37f64714` and reported the docs-only HEAD advance; the second
+independently pinned its verdict to `1378e928` and the true merge-base
+`0981039d`. Neither found a blocking logic or security issue. Their residual
+notes stay scoped: F2, per-make fill cost under `EXACT`, test-cache hardening,
+and the defensive card-owned case are not presented as new runtime wins.
+
+T010 merged cleanly with current master at
+`462386c919f82bb7e7f2737ea9340c9e79de9731`. On that exact merge the real-D3D12
+focused gates passed **9/9** CBV tests and **2/2** exact-fill tests
+(`integ-462386c9-cbv.log`, `integ-462386c9-exact-fill.log`). The full prefixed
+serial gate reported **555 passed, 3 failed, 42 ignored**
+(`integ-462386c9-full-prefixed.log`), with exactly the established three
+runner-exposure failures and no new named failure. The unprefixed full run
+reported **547 passed, 11 failed, 42 ignored**; all eleven failures are the
+new host-backed tests deliberately refusing to run without a D3D12 device
+(`integ-462386c9-full-serial.log`). It is environment evidence, not a clean
+unprefixed gate and not a production regression.
+
+The original design log's first-make cost and copied-byte wording was corrected
+to the release behavior: every non-busy make can fill, a busy hit skips, and
+the counter reports justified view bytes rather than actual copy operations.
+A final integrated review is next. Counter engagement remains a separate
+runtime requirement; no game has been launched and no timing claim is made.

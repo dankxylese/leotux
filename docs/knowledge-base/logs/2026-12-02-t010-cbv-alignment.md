@@ -115,12 +115,13 @@ starts **at the view's own address** in a host buffer of its own, which is
    else changes.
 
 Cost: one `BTreeMap` lookup per unaligned CBV make (the `exact` cache), one
-copy of at most 64 KiB on the first make of a given `(address, bytes)`, and
-nothing at all on the aligned path. `shadow::exact` already caps its cache
-(`MANY = 256`, idle entries dropped) and rejects asks over 64 MiB, and the
-count is `min(constant_bytes(size), shadow.left(address))`, so a rescued view
-can never copy more than the 64 KiB a shader can index nor more than the
-shadow holds.
+fill of at most 64 KiB on each non-busy make, whether the entry was already
+cached or not, and nothing at all on the aligned path. A hit with pending or
+card-owned shader writes is returned untouched. `shadow::exact` already caps
+its cache (`MANY = 256`, idle entries dropped) and rejects asks over 64 MiB,
+and the count is `min(constant_bytes(size), shadow.left(address))`, so a
+rescued view can never fill more than the 64 KiB a shader can index nor more
+than the shadow holds.
 
 ## Tests (this commit)
 
@@ -293,12 +294,14 @@ shows an exact 256-aligned copy of its own bytes instead of a null slot.
 1. **`crate::shadow::exact_filled`** (`shadow.rs`, next to `exact`): `exact`
    is now the shared body with a `fill` flag. `exact_filled(address, len)`
    reads the title memory `[address, address + len)` into the copy's own
-   mapping as the copy is made (`crate::host::read_into`, which zero-fills
-   what is not mapped), so the descriptor is readable by the next draw before
-   any list has run. A copy already kept is returned as it is: the lists
-   refresh it, as they do any other. The cache, the 256-entry cap, the
-   (start, bytes) key and the COM reference that keeps a copy a descriptor
-   shows (`references(&buffer) > 1`) are `exact`'s, unchanged.
+   mapping as the copy is made (`crate::host::read_into`, whose success/failure
+   result is the separately registered F2 issue), so the descriptor is readable
+   by the next draw before any list has run. A copy already kept is filled
+   unless its range has pending or card-owned shader writes; such a busy copy
+   is returned untouched so its flight's copy-back can publish the shader
+   bytes. The cache, the 256-entry cap, the (start, bytes) key and the COM
+   reference that keeps a copy a descriptor shows (`references(&buffer) > 1`)
+   are `exact`'s, unchanged.
 
 2. **`make_twinned`, `View::Constant`, unaligned** (`descriptor/host.rs`):
    where the arm returned `None` and warned, it now asks for
@@ -323,16 +326,18 @@ shows an exact 256-aligned copy of its own bytes instead of a null slot.
 
    ```
    constant buffer views off the host's 256 bytes per frame: N rescued with
-   an exact aligned copy (M KB copied), K left null
+   an exact aligned copy (M KB of view bytes), K left null
    ```
 
    before its port-5 clause and whether the port is on or off, because this is
-   the default path's number.
+   the default path's number. The byte count is the views' justified ranges,
+   not actual copy operations or the 256-rounded allocation.
 
-Cost: one `exact` cache lookup per unaligned make, and a copy of at most
-64 KiB the first time an `(address, bytes)` is asked for. Nothing on the
-aligned path; renderer port 5 untouched (`constant_twinned`,
-`constant_raw_at`, and the `on()` branch are as they were).
+Cost: one `exact` cache lookup per unaligned make, and a fill of at most
+64 KiB on each non-busy make, including a cache hit. A hit with pending or
+card-owned shader writes skips the fill. Nothing on the aligned path;
+renderer port 5 untouched (`constant_twinned`, `constant_raw_at`, and the
+`on()` branch are as they were).
 
 Expected GREEN with the same four tests and the environment above: **4
 passed, 0 failed** — the three unaligned cases now report
