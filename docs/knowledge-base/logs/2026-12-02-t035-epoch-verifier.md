@@ -67,11 +67,13 @@ held-notes fixture cannot take the journal in the forbidden order.
 
 The first arranges clean = true (journal quiet at `since`, block published),
 makes one note in the window, and asserts the refresh's answer is **not** clean.
-It also asserts the whole-span verifier compared the span once (`EPOCH[2]`) and
-that the collection verifier did not (`EPOCH[8]`/`EPOCH[9]` unchanged) — the
-separation run92's single counter cannot show. It does not pin whether the
-disagreement is counted or classified as a window: that is the fix's decision,
-and the mandate is the withheld answer.
+It also asserts the whole-span verifier compared the span once (`EPOCH[2]`),
+that the collection verifier did not (`EPOCH[8]`/`EPOCH[9]` unchanged), and
+that the withheld answer is not counted as answered (`EPOCH[0]`/`EPOCH[1]`
+unchanged) — the separation run92's single counter cannot show. It does not pin
+whether the disagreement is counted or classified as a window: that is the
+fix's decision, and the mandate is the withheld answer. The unanswered-counter
+assertions are review-coverage guards, not additional RED evidence.
 
 The control clears the block's `PUBLISHED` bit before the clean read — what a
 fault, a guard take or `publish`'s conservative clear does — with the journal
@@ -157,8 +159,27 @@ also recorded an unrelated T034 lost-write observation in
 answered from a resting block's bits with no journal note. It is not T035 and
 is not dismissed as a flake: it belongs to T034's lost-write register. The
 test passed three isolated runs and the complete rerun passed **545, ignored
-42, failed 0** (587 total); both outcomes are preserved. The second fresh
-memory-model review passed at `cbd5f931`. It also notes that a withheld span
-can be compared twice in one flush (`nothing_new`, then `update`), so
-`EPOCH[2]/[3]` count asks rather than unique spans. That is a bounded cost and
-counter-semantics observation, not a correctness change in this close.
+42, failed 0** (587 total); both outcomes are preserved.
+
+The integration merge `28a4d499` and the close text landed before the required
+second review. That review examined `53e58ca6`, not `cbd5f931`; its verdict was
+**FAIL**, not PASS. It found no defect in the production fail-closed mechanism,
+but rejected the false two-PASS record, the merge ahead of its verdict, and the
+`held: None` comment that named the acquisition order backwards. The earlier
+statement here that a second review passed at `cbd5f931` was therefore wrong.
+
+The merge is preserved under the no-rewrite rule and corrected forward. The
+comment now states the actual journal-before-notes order, the diagnostic says
+that the ordinary copy is taken rather than claiming the collector's raw-list
+fallback, and the disagreement fixture also pins `EPOCH[0]/[1]` unchanged for a
+withheld answer. The corrected focused gate passed **3/3** and the normal diag
+serial gate passed **545, ignored 42, failed 0**; their logs are
+`green-review2-correction-focused.log` and
+`green-review2-correction-full-diag.log`. An earlier accidental host-target
+command failed at Windows-only imports before running a test and is not counted
+as a result. A further fresh review of this corrected HEAD is required; T035
+does not yet have two passing memory-model reviews and remains open for that
+and its runtime gate. A withheld span can be compared twice in one flush
+(`nothing_new`, then `update`), so `EPOCH[2]/[3]` count asks rather than unique
+spans; that is a bounded cost and counter-semantics observation, not a
+correctness change in this ticket.

@@ -2872,9 +2872,10 @@ pub(crate) fn summarised() -> bool {
 /// rate: its list against the journal's own notes ([`collected_verified`]).
 ///
 /// A disagreement where the summary said "clean" and the walk did not proves
-/// the first answer was stale. Since T035, that answer is withheld and the raw
-/// walk is taken instead of leaving a copy stale on the card. The disagreement
-/// remains loud and counted: it must be 0 before the summary is defaulted on.
+/// the first answer was stale. Since T035, that answer is withheld and the
+/// ordinary copy is taken instead of leaving the span stale on the card. The
+/// disagreement remains loud and counted: it must be 0 before the summary is
+/// defaulted on.
 pub(crate) fn verifying() -> bool {
     // (Tests only: the verifier as a test asks for it, without the environment
     // or its cached read — [`armed_verify`].)
@@ -3070,7 +3071,7 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
                 since,
                 page = format_args!("{:#x}", page * PAGE),
                 written_at = at,
-                "a refresh's whole-span answer said nothing was written since the copy took it, and walking its pages found a write: the clean answer is withheld and the raw walk is taken (VICTORY_EPOCH_VERIFY=1)"
+                "a refresh's whole-span answer said nothing was written since the copy took it, and walking its pages found a write: the clean answer is withheld and the ordinary copy is taken (VICTORY_EPOCH_VERIFY=1)"
             );
         }
     } else if walk && !clean {
@@ -13327,7 +13328,13 @@ mod whole_span_verifier_tests {
         let since = next_asking();
         assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
         let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
-        let before = [EPOCH[2].load(Relaxed), EPOCH[8].load(Relaxed), EPOCH[9].load(Relaxed)];
+        let before = [
+            EPOCH[2].load(Relaxed),
+            EPOCH[8].load(Relaxed),
+            EPOCH[9].load(Relaxed),
+            EPOCH[0].load(Relaxed),
+            EPOCH[1].load(Relaxed),
+        ];
         let _write = arm_window_note(block, next_asking());
         let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
         assert!(
@@ -13342,6 +13349,8 @@ mod whole_span_verifier_tests {
             "no collection verification: the span never reached the collector"
         );
         assert_eq!(EPOCH[9].load(Relaxed) - before[2], 0, "and none of its bytes");
+        assert_eq!(EPOCH[0].load(Relaxed) - before[3], 0, "a withheld answer is not counted as answered");
+        assert_eq!(EPOCH[1].load(Relaxed) - before[4], 0, "and none of its bytes are answered clean");
     }
 
     /// T035's control: the same block, its `PUBLISHED` bit cleared *before* the

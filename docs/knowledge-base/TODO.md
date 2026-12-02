@@ -388,12 +388,12 @@ disagreements of either class, zero unhandled faults and zero descriptor-record
 losses. The collection verifier's raw-list fallback remains present for every
 T017 arm.
 
-Deterministic evidence: merged `28a4d499`. Real-method RED, focused 3/3 and
-merged-master serial gate 545 passed / 0 failed / 42 ignored. Two independent
-memory-model reviews passed at `cf24f441` and `cbd5f931`; the late test-only
-`held: None` guard and documentation close are included. Runtime remains:
-`VICTORY_REFRESH_EPOCH=1` and `VICTORY_EPOCH_VERIFY=1`, world-scene engagement,
-zero unhandled faults, zero disagreements and zero descriptor losses.
+Deterministic evidence: integration `28a4d499` landed before the second
+review and is preserved; real-method RED, focused 3/3 and gate 545/0/42.
+First review passed `cf24f441`; second at `53e58ca6` FAILED the close record
+and premature merge while clearing production. Correction fixes record/comment
+and pins counters; final review pending. Runtime requires `VICTORY_REFRESH_EPOCH=1`
+and `VICTORY_EPOCH_VERIFY=1`, world engagement, zero faults/disagreements/losses.
 
 ## [x] T036 — Stop reporting 5-second CARD_KINDS totals as per-frame
 
