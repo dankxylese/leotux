@@ -10384,6 +10384,127 @@ mod tests {
         assert!(!recorded, "a refusal record left for a block that is writable again");
     }
 
+    /// The un-guard's give-back, refused, must not leave the block with nothing
+    /// of the guards' either: [`unguard_blocks`] strips `protected`, `clean` and
+    /// `PUBLISHED`, asks Windows for the write access of the group and throws
+    /// its answer away, so a refusal leaves a block that is read-only,
+    /// entry-less, bit-less and record-less — nothing for `on_write`'s fallback
+    /// to know it by, and every store after it declined the same silent way.
+    ///
+    /// The un-guard is reached the way the runtime reaches it: the block is
+    /// guarded by the plan, and the section's bytes are shown at a view the
+    /// guards hold, so [`views_mapped`] — what
+    /// [`crate::inplace::title_memory_view`] calls for a view of those bytes —
+    /// gives every guarded block of them back. Nothing of the state is put
+    /// there by hand; only the give-back is made to fail
+    /// ([`seams::arm_failed_give_back_always`], whose refusal performs the
+    /// state change a failing `VirtualProtect` performs — `writable_one`'s
+    /// clearing of the bit, 5540-5541).
+    #[test]
+    fn a_refused_give_back_in_the_unguard_records_the_block() {
+        if !view_guard() {
+            eprintln!("VICTORY_VIEW_GUARD is 0: the un-guard this test is about is not reached");
+            return;
+        }
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: guarded and read-only");
+        assert!(
+            !guarded(block, |g| g.desynced.contains(&block)),
+            "the premise: a record before the un-guard"
+        );
+        // (The un-guard, as a mapped view of these bytes makes it: every guarded
+        // block of them given back, and Windows refusing.)
+        seams::arm_failed_give_back_always(block);
+        views_mapped(section, 0, BLOCK);
+        // (What the refusal left, before the store: the un-guard's three strips
+        // are done and the write access did not come back, so the block is
+        // read-only and entry-less. The record is the assertion's, not this
+        // premise's: a fix makes it, the defect does not.)
+        let (entry, clean) = (
+            guarded(block, |g| g.protected.contains(block)),
+            guarded(block, |g| g.clean.contains(block)),
+        );
+        assert!(
+            !entry && !clean,
+            "the premise: the un-guard did not strip what it gives back for"
+        );
+        assert_eq!(
+            protection_of(at),
+            PAGE_READONLY,
+            "the premise: the refused give-back left the block writable, so the store does not fault"
+        );
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view; with no entry, no bit and no record the handler has
+        // nothing to open it by, and the probe opens the page once it declines.
+        unsafe { (at as *mut u32).write(0x3704_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        // (Not `writable(at)` as the whole of the restored arm: the probe opens
+        // the page itself once the guards decline, which is what lets the test
+        // report instead of dying on the store. A store that was not declined is
+        // one the handler gave the write access back for. The record is asked of
+        // the fallback's own predicate — exact per-block provenance, nothing of
+        // the page left clean or owned — not of the set alone.)
+        assert!(
+            declined == 0 || guarded(block, |g| desynced_block(g, block)),
+            "the un-guard's give-back at {at:#x} was refused and the block was left read-only with no `desynced` \
+             provenance the fallback takes a block by: the store was declined, and so is every store after it, \
+             with nothing to know it by"
+        );
+        if declined == 0 {
+            assert!(writable(at), "the handler resumed the store onto a page it did not give back");
+        }
+    }
+
+    /// The same un-guard with nothing refusing its give-back: the block is
+    /// writable again when it returns, the store goes on, and no refusal record
+    /// is left — the record is for a block a give-back could not open, and a
+    /// block that is writable has nothing for the fallback to take.
+    #[test]
+    fn the_unguard_giving_a_block_back_leaves_no_record_behind() {
+        if !view_guard() {
+            eprintln!("VICTORY_VIEW_GUARD is 0: the un-guard this test is about is not reached");
+            return;
+        }
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: guarded and read-only");
+        // (The same un-guard, with Windows answering yes.)
+        views_mapped(section, 0, BLOCK);
+        assert!(writable(at), "the premise: the un-guard's give-back did not come back");
+        let (bit, entry, clean, recorded) = (
+            PROTECTED.all(block, block + 1),
+            guarded(block, |g| g.protected.contains(block)),
+            guarded(block, |g| g.clean.contains(block)),
+            guarded(block, |g| g.desynced.contains(&block)),
+        );
+        assert!(!bit && !entry && !clean, "a bit, an entry or a clean mark left by the un-guard");
+        assert!(!recorded, "a refusal record left for a block the give-back opened");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, writable since the un-guard.
+        unsafe { (at as *mut u32).write(0x3704_0002) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(declined, 0, "the un-guard's success left a page the store faulted on");
+        // SAFETY: the store the un-guard let through.
+        assert_eq!(unsafe { (at as *const u32).read() }, 0x3704_0002);
+        assert!(
+            !guarded(block, |g| g.desynced.contains(&block)),
+            "a refusal record left after a give-back that came back"
+        );
+    }
+
     /// A refusal while a mapping change is under way is not a permanent
     /// protection failure: after the handler's open and its all-view repair
     /// both refuse, the mapping-change path gets another try and the store is
