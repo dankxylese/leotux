@@ -112,3 +112,34 @@ passing — six failures, every one of them the cadence. `TODO.md` is still
 untouched; closing T036 needs the orchestrator's GREEN, a real trace whose
 declaration block is reported as drained, and T007's report moved onto the
 `card.pieces_compared` basis or left to T008's census.
+
+## Real validation overturned the first tick measurement
+
+The first ten-test GREEN used FPS text as the meter-tick source. That worked on
+the synthetic layout but not on the real traces: `Meter::frame` prints FPS text
+only inside the five-second block, while `card_clock_line` prints on every
+meter tick. Run91 therefore reported `[0,1,1,...]` instead of its real drain
+windows.
+
+Test `11` added the real layout: clock text every tick, declaration and FPS text
+only at drains. At `c7cab908` it produced the intended RED `[0,1,1]` against
+`[7,5,5]`, with the other ten tests still green. Production `08006bb7` counts
+card-clock ticks instead. An independent census of raw clock lines between
+declaration lines reproduced every output window.
+
+The final integrated gate at `5c4519e4` is **12 frame-budget, 24 tracker and 14
+CI-registration tests passing**, with compileall and diff checks clean. Run91
+has 20 drains over 96 ticks, median five and two three-tick drains; run92 has 23
+completed drains over 112 ticks, median five, with two trailing ticks correctly
+left out. Their comparison contains no `compare.*` delta or workload term and
+retains the genuine per-frame `card.pieces_compared` delta.
+
+Independent review passed at `58c4c9d4`. Its decidable follow-ups are folded in:
+CARD_STATS is described as drained every tick but printed only at five seconds;
+three-tick drains are allowed; all four trailing literals are pinned; drain
+wording distinguishes drains from meter lines; test 06 has a real, non-null
+CARD_STATS delta; and test 12 pins truncated capture/trailing-tick behavior.
+The synthetic cadence fixtures remain as arithmetic controls alongside test 11.
+Per-record `drain_frame_samples` arrays remain unchanged for output compatibility;
+deduplicating that JSON is outside this ticket. A final review of the cleanup is
+required before merge.
