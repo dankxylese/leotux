@@ -268,10 +268,12 @@ the added fields on the existing line — measured against these tests.
 | `cd196ea7` | §6, the measured compile blocker | none (docs) |
 | `b5eb4482` | **the implementation**: marker, capture, report, line, declaration | production provenance, no decision changed |
 | `0adade46` | §10–§11, state `production-ready` | none (docs) |
-| `f16fc711` | T5 forgets its slot before the `None` read — **the last commit that changes code** | none: `cfg(test)`, one zeroing store |
-| this commit | §11's audit of T5, §13, the state line | none (docs) |
+| `f16fc711` | T5 forgets its slot before the `None` read | none: `cfg(test)`, one zeroing store |
+| `2809fe9b` | §11's audit of T5, §13, the state line | none (docs) |
+| `5eb2c898` | T2's word assertion, corrected — **the last commit that changes code** | none: tests only |
+| this commit | §14, the focused-GREEN evidence | none (docs) |
 
-Measure the branch head; only this log follows `f16fc711`.
+Measure the branch head; only this log follows `5eb2c898`.
 
 Files touched, and nothing else: `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
 `victory-7900xtx/crates/victory-gpu/src/shadow.rs`, this log. `git diff --check`
@@ -425,7 +427,35 @@ T039's capture, or a run with `VICTORY_EPOCH_VERIFY` off, and must say which it
 is. Anything else reads this cost as a regression or as noise, and it is neither
 — it is the instrument.
 
-State: **production-ready + fixture fix** (HEAD `f16fc711` is the last code
-commit; this log is the only change after it). Awaiting the orchestrator's
-focused GREEN and full serial gate.
+State: **production-ready + fixture fix** (focused GREEN 9/10 at `2809fe9b`; the
+tenth a test assertion, corrected in `5eb2c898` — see §14).
+
+## 14. The T2 word assertion, corrected (measured)
+
+Focused GREEN at `2809fe9b`: **9 of 10 pass**; the only failure is T2 at
+`watch.rs:14386`, and it is the assertion, not the code:
+
+    left:  18446743936270598143 = 0xffffffdfffffffff
+    right: 18446744073709551615 = 0xffffffffffffffff
+
+`0xffffffdfffffffff` is `u64::MAX` with exactly bit 37 clear — precisely the word
+the production capture is supposed to produce, and the same word the assertion's
+own first line pins (`word & (1 << 37) == 0`). The second line was
+`word & !(1 << 37) == u64::MAX`, which is arithmetically impossible once bit 37
+is clear: masking bit 37 out of a word that already has it clear leaves that
+word, which is not `u64::MAX`. The assertion contradicted the line above it. It
+never failed at RED because the test panicked earlier, at `epoch_report()` (there
+was no report yet), so the arithmetic was never reached.
+
+Corrected in `5eb2c898` to `word == u64::MAX ^ (1 << 37)` — "exactly one bit
+clear" stated as equality, which is what the message meant. Production is
+untouched, and no other assertion in any test changed. The capture half of the
+report is now *evidenced* rather than assumed: the run produced the exact word
+run96's span shape should.
+
+State: **production-ready; focused GREEN 9/10 at `2809fe9b`, the tenth a test
+assertion, corrected in `5eb2c898`** — the last commit that changes code. Not
+GREEN: the focused gate must be re-run on the corrected tree, then the full
+serial gate. §13 stands: the next rate-1 run is correctness-only, never a timing
+baseline.
 
