@@ -115,3 +115,25 @@ PATH=$HOME/.cargo/bin:$PATH CARGO_BUILD_JOBS=2 nice -n 19 cargo check \
   and not shader bytes. Recorded rather than closed; closing it means taking
   `merging` in `copy`/`take_fine`, which is a refresh change and out of scope
   here.
+
+## Measured correction gates
+
+At `37f64714`, the focused serial gate passed **9/9**: the former pending-write
+RED and the short-buffer padding control both pass with the other seven CBV
+cases (`green-37f64714-cbv-alignment.log`). The full prefixed serial gate
+reported **550 passed, 3 failed, 42 ignored** (595 total). Its three failures
+are exactly the established runner-exposure baseline —
+`views_are_made_beside_the_heap_and_copied_in`,
+`a_fresh_table_holds_the_half_views_past_its_range_starts`, and
+`sites_are_not_written_into_the_source_tree` — with no new failure
+(`full-37f64714-prefixed.log`). This is a baseline comparison, not a claim that
+the prefixed full suite is green.
+
+A detached mutation restored only the unconditional hit `fill_copy`, leaving
+all tests untouched. It reproduced the same title-over-shader assertion at
+`host.rs:8166`; the other **8** CBV tests stayed green
+(`mutation-37f64714-without-busy-exclusion.log`). Exact commands and the
+prefixed environment are in `green-37f64714-conditions.txt`. The disposable
+worktree was removed; the branch itself was not mutated. No game was launched
+and no runtime performance claim is made. A fresh descriptor-lifecycle review
+is next.
