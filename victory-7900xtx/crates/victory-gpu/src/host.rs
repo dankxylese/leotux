@@ -5585,9 +5585,9 @@ impl Host {
                         // the card's buffer reads memory that is not there (a
                         // page fault in the queue, not a wrong wall).
                         if !shadow.fetch_fits(at as u64, len as u64) {
-                            let size = shadow.span().1;
+                            let size = shadow.card_hash_size();
                             fail(format_args!(
-                                "a fetch of {len} bytes at {at} reads past the copy's {size} (VICTORY_RELAY=1)"
+                                "a fetch of {len} bytes at {at} reads past the copy's hashed {size} (VICTORY_RELAY=1)"
                             ));
                         }
                         list.CopyBufferRegion(&buffer, down, &shadow.buffer, at as u64, len as u64);

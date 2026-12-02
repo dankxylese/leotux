@@ -7124,15 +7124,17 @@ impl Shadow {
     /// `CopyBufferRegion` a relay fetch records (`host.rs:5587`), which fails
     /// rather than queue a read that is not there.
     ///
-    /// Bounded by the copy's own length here. What may be read of the card
-    /// side is `card_hash_size()` — the copy's length raised to the card
-    /// compare's 16-byte step, and never past the buffer — and with
+    /// Bounded by `card_hash_size()`: the copy's length raised to the card
+    /// compare's 16-byte step, and never past the buffer. With
     /// `VICTORY_FETCH_CHECK` the extents fetched are the hashes' own
-    /// (`card_hashed`), which reach that step on the last piece of a copy
-    /// whose length is not a multiple of 16: 1..15 bytes past this bound
-    /// (T038; run93, 4 bytes on a copy of 0xB585AC).
+    /// (`card_hashed`), which reach that step on the last piece of a copy whose
+    /// length is not a multiple of 16 — 1..15 bytes past the copy's own length
+    /// (run93: 4 bytes on a copy of 0xB585AC; T038). What the bound still
+    /// refuses is an offset that is not the copy's at all (run 103's title
+    /// addresses); it is no longer a memory bound of its own, since the extent
+    /// and the bound come from one function.
     pub(crate) fn fetch_fits(&self, at: u64, len: u64) -> bool {
-        at + len <= self.len
+        at + len <= self.card_hash_size()
     }
 
     /// The walls trace (`crate::host::walls_trace`): a piece of `fetched`
