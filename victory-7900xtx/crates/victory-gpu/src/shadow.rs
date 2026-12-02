@@ -5204,7 +5204,12 @@ impl Shadow {
             // run92's whole-span disagreement is in. Made by the journal's own
             // `note`, never by a mocked answer: `crate::watch::arm_window_note`.)
             #[cfg(test)]
-            crate::watch::window_note_in_test();
+            if held.is_none() {
+                // Only the unheld fixture may take the journal here. With
+                // `held: Some`, the caller already holds the notes lock, and
+                // notes-before-journal is the forbidden acquisition order.
+                crate::watch::window_note_in_test();
+            }
             let mine;
             let notes = match held {
                 Some(notes) => notes,

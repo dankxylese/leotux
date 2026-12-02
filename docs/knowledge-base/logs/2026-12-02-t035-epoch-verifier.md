@@ -53,8 +53,11 @@ only the test that states that, and the test-only seams it needs.
   `epoch_clean_at` with `held: None` (the caller's notes not held), so the test
   drives the exact method the refresh uses.
 
-No collector behaviour, counter, guard, journal or lock order changed. The three
-additions on the production side are all `#[cfg(test)]`.
+At the tests-only stage, no collector behaviour, counter, guard, journal or
+lock order changed: the two production-side additions were both `#[cfg(test)]`.
+The later measured-GREEN follow-up adds the non-test withheld-answer return
+described below. The armed note is restricted to `held: None`, so a future
+held-notes fixture cannot take the journal in the forbidden order.
 
 ## Tests
 
