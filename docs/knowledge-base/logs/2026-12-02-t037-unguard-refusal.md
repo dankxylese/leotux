@@ -23,12 +23,14 @@ The tests-only `watch.rs` SHA-256 was
 
 ## Commit
 
-The tests and this log are `41ca69b0c2d6aa2f3822eb1e67985068daea6132` (`tests:
-pin refused unguard give-back (T037)`), pushed to
-`origin/leotux-t037-unguard-refusal`: 121 added lines in `watch.rs` (blob
+The tests and the first version of this log are
+`41ca69b0c2d6aa2f3822eb1e67985068daea6132` (`tests: pin refused unguard
+give-back (T037)`), pushed to `origin/leotux-t037-unguard-refusal`: 121 added
+lines in `watch.rs` (blob
 `f1bd34c3142e89cde4fc99ed85d130e8a622a44fe32460e204b82aa6d7682f9e`, the
 preserved tests-only file) and this log, no production line. The lane then
-merged the T034+T035 integration at `d040d222`.
+merged the T034+T035 integration at `d040d222`; the command block, this record
+and the build check are `2ebb6435`.
 
 ## Orchestrator measurement
 
