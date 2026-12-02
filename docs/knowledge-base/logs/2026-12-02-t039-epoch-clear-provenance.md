@@ -216,7 +216,29 @@ the provenance. If any of `!answer`, the `EPOCH` deltas or `first_write_after`
 fails instead, the seam or the fixture is wrong and that is not this ticket's
 RED.
 
-## 6. Not in this lane
+## 6. The first RED attempt did not compile (measured)
+
+The orchestrator ran the seven RED cases and the three controls at `8322dfb9`
+(logs under `run-dirs/review-gates/t039/`): **all ten exit 101 at compile time
+and no test ran**. `watch.rs:14118` and `14136` — T1's `arm_window_clear` and its
+`clear=` assertion — named `Why::FaultOpen`, and the enum's variant is
+`Why::FaultOpened` (rustc's own suggestion). A tests-only naming mismatch, so
+**a setup failure, not RED evidence**: none of the mechanism assertions above
+were exercised.
+
+Fixed in `56e774de`, which changes those two test references and nothing else.
+The variant is *not* renamed: `FaultOpened` is the site (`open_fault`'s open of
+the block for the title's store), and the twenty site names are what the marker
+table — and T5 — are built on. No production line and no assertion changed.
+
+What guards against a repeat: a check of every `Why::`, `Class::` and
+`LastClear::` token in `watch.rs` against the three enum bodies, and of every
+`report.<field>` against `EpochReport`, reports zero unknown names; `rustfmt
+--check` parses both files with no error. Neither is a type check — this lane
+cannot run one — but both are stronger than reading, and the class of mistake
+that got through was exactly a mistyped path.
+
+## 7. Not in this lane
 
 No game launch, no Windows-target test run, no cargo invocation here. No
 production provenance: no marker store, no capture, no report, no new field on
@@ -226,7 +248,7 @@ collector, or to any refresh decision. The next phase is the one store in
 `unpublish`, the capture in `published()`, the report in `epoch_compare`, and
 the added fields on the existing line — measured against these tests.
 
-## 7. Commits
+## 8. Commits
 
 | commit | what | behaviour |
 |---|---|---|
@@ -237,10 +259,12 @@ the added fields on the existing line — measured against these tests.
 | `534a909e` | this section, state `tests-ready` | none (docs) |
 | `8881ad27` | the ordering import dropped where no counter is read | none (tests) |
 | `e55b6637` | T3 arms the `BESIDE` leg, not an ordinary landing | none (tests) |
-| `57b9b5d8` | T3's doc names the state it arms — **the last commit that changes code** | none (tests) |
-| `cb405f32` and after | lane-record wording only | none (docs) |
+| `57b9b5d8` | T3's doc names the state it arms | none (tests) |
+| `cb405f32`, `8322dfb9` | lane-record wording only | none (docs) |
+| `56e774de` | `Why::FaultOpened`, the variant that exists — **the last commit that changes code** | none (tests) |
+| this commit | §6, the measured compile blocker | none (docs) |
 
-Measure the branch head: everything after `57b9b5d8` is this log.
+Measure the branch head: only this log's wording follows `56e774de`.
 
 Files touched, and nothing else: `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
 `victory-7900xtx/crates/victory-gpu/src/shadow.rs`, this log. `git diff --check`
@@ -254,7 +278,7 @@ without cargo.
 State: **tests-ready**. Orchestrator runs RED, then this lane resumes for the
 implementation.
 
-## 8. The tests, by exact name
+## 9. The tests, by exact name
 
     watch::whole_span_verifier_tests::a_clear_in_the_window_is_reported_as_a_premise_lapse_at_its_block
     watch::whole_span_verifier_tests::a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block
