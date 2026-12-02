@@ -56,27 +56,27 @@ issue's physical starting line in this file, not its priority.
 | T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 279 |
 | T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 290 |
 | T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 318 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 376 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 401 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 447 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 479 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 495 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 507 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 519 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 530 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 544 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 563 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 573 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 584 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 594 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 604 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 615 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 626 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 636 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 646 |
-| T032 | Implement DSP convolution | 6 | 5 | 657 |
-| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 667 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 692 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 388 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 413 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 459 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 491 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 507 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 519 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 531 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 542 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 556 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 575 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 585 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 596 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 606 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 616 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 627 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 638 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 648 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 658 |
+| T032 | Implement DSP convolution | 6 | 5 | 669 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 679 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 704 |
 
 ## Ticket rules
 
@@ -372,6 +372,18 @@ change is justified yet. The next approved T034 candidate needs the existing
 fault book at 545/550/555 seconds to identify the protection author and path;
 do not relaunch `98b821b1`. T034's implementation is merged on master but the
 ticket remains open for runtime evidence; T039 remains open and unmerged.
+
+Run98-t034-t039-faultbook used the new, independently reviewed candidate
+`31641b2f` (master `80e4674d` plus T039; rejected binaries were not reused).
+It reached 14 world samples with a clean title shutdown, zero unhandled faults
+and zero descriptor losses, but one whole-span disagreement rejects the gate.
+The exact event is span `0x8b5eae00..0x8b5eb0e8`, since 31784, page
+`0x8b5e0000`, written_at 31807, class=note. T039 therefore identified a journal
+note in the two-read window, not a premise lapse. The 545/550/555-second fault
+book never armed in the 156-second run, leaving that diagnostic gap open.
+Recorded as rejected-correctness in the external performance store; all timing
+is non-comparative. Root-cause the note before another candidate. Do not start
+T017/T038/T011/T010 until a corrected candidate has a clean T034 gate.
 
 ## [x] T037 — Record refused unguard_blocks give-backs per block
 
@@ -716,3 +728,11 @@ whole-span or collection disagreements and zero descriptor losses, then exited 5
 at title-image `+0x35a4a82`. There was no premise-lapse to classify and no
 evidence of T039 involvement in the crash. T039 remains unmerged; its next
 runtime use is subordinate to T034's fault-book investigation, not a timing arm.
+
+Run98-t034-t039-faultbook, composed at `31641b2f`, reached 14 world samples and
+closed cleanly with no unhandled fault or descriptor loss. Its one whole-span
+disagreement was class=note (`page=0x8b5e0000`, `written_at=31807`), not a
+premise lapse: the journal had a note in the two-read window, with no failing
+PUBLISHED/BESIDE block to attribute. This rejects T034 and gives no timing
+verdict. The next investigation is the note's producer and timing, not a change
+to T039's fail-closed or capture behavior.
