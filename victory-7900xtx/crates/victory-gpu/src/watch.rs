@@ -14136,7 +14136,6 @@ mod whole_span_verifier_tests {
     /// span, cannot produce this.
     #[test]
     fn a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block() {
-        use std::sync::atomic::Ordering::Relaxed;
         let _summaries = armed_asks_in(Vec::new(), true, true);
         let _epoch = armed_epoch();
         let _verify = armed_verify(1, None);
@@ -14180,7 +14179,6 @@ mod whole_span_verifier_tests {
     /// is still published here, and `BESIDE` is what the walk refused on.
     #[test]
     fn a_landing_beside_in_the_window_is_reported_as_beside_and_not_as_an_unpublished_block() {
-        use std::sync::atomic::Ordering::Relaxed;
         let _summaries = armed_asks_in(Vec::new(), true, true);
         let _epoch = armed_epoch();
         let _verify = armed_verify(1, None);
@@ -14216,7 +14214,6 @@ mod whole_span_verifier_tests {
     /// wrong about a block that had just refused the walk.
     #[test]
     fn a_republish_before_the_report_does_not_falsify_the_words_the_walk_read() {
-        use std::sync::atomic::Ordering::Relaxed;
         let _summaries = armed_asks_in(Vec::new(), true, true);
         let _epoch = armed_epoch();
         let _verify = armed_verify(1, None);
@@ -14283,7 +14280,6 @@ mod whole_span_verifier_tests {
     /// finds the span published, and the answer is shipped.
     #[test]
     fn a_clear_in_the_window_reaches_the_path_that_holds_the_copys_notes() {
-        use std::sync::atomic::Ordering::Relaxed;
         let _summaries = armed_asks_in(Vec::new(), true, true);
         let _epoch = armed_epoch();
         let _verify = armed_verify(1, None);
@@ -14310,7 +14306,6 @@ mod whole_span_verifier_tests {
     /// test above would still pass.
     #[test]
     fn a_note_in_the_window_is_reported_as_a_note_and_not_a_premise_lapse() {
-        use std::sync::atomic::Ordering::Relaxed;
         let _summaries = armed_asks_in(Vec::new(), true, true);
         let _epoch = armed_epoch();
         let _verify = armed_verify(1, None);
