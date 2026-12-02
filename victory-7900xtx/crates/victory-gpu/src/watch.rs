@@ -14600,4 +14600,163 @@ mod whole_span_verifier_tests {
         let report = epoch_report();
         assert_eq!(report.class, Class::Note, "a note in the span is the note class, never the premise's");
     }
+
+    /// T040's control: forget what an earlier test in this process left in the
+    /// report slot, so "this comparison made no report" is a statement about
+    /// *this* call. `epoch_compare` writes the slot only on a `clean && !walk`
+    /// refusal, so a call whose reads agree leaves whatever was there before it.
+    fn forget_report() {
+        super::LAST_REPORT.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    /// T040 (1), the unchanged GREEN control: a note the clean read already saw
+    /// is not a disagreement. The note is made at asking `N` before the call and
+    /// the answer is asked at `since = N - 1`, so the summary itself answers
+    /// written: the two reads agree, nothing is counted and no report is made,
+    /// and the ordinary copy is taken for the ordinary reason — a summary that
+    /// says written, no verifier catching a stale answer.
+    ///
+    /// Run98 §3 is what this pins: in one journal snapshot `written[p] <=
+    /// block_last[p]` for every page, because every note raises both at one
+    /// asking, so `untouched` answering true at `since` bounds `written[p] <=
+    /// since` and the walk cannot refuse in that same snapshot. The only way a
+    /// `class=note` line could ever mean a stale summary is a note inserted into
+    /// `written` outside `summarise`'s critical section, and this test fails
+    /// then. It must stay green: it is not T040's RED.
+    #[test]
+    fn a_note_the_read_saw_is_not_a_disagreement() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        // (The summaries grown to the span, as every fixture here does: an
+        // answer over a span they do not reach is refused before it is compared.)
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        // The note the read will see, after the take: the answer is asked at the
+        // asking just before it.
+        let n = next_asking();
+        journal_mut().note(block, WHOLE, n);
+        let since = n - 1;
+        assert_ne!(since, 0, "the fixture's take is a real asking, not the `never` that answers nothing");
+        assert!(
+            !untouched_since(span, span + BLOCK, since),
+            "the summary saw the note: the answer at the take is written, so the copy is taken anyway"
+        );
+        assert!(
+            published(span, span + BLOCK),
+            "every bit is set: the journal leg answers written here, not a lapse of the premise"
+        );
+        assert_eq!(
+            journal().first_write_after(span, span + BLOCK, since),
+            Some((block, n)),
+            "the note is the one the answer is asked just before"
+        );
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let before = [
+            EPOCH[2].load(Relaxed),
+            EPOCH[4].load(Relaxed),
+            EPOCH[6].load(Relaxed),
+            EPOCH[0].load(Relaxed),
+            EPOCH[1].load(Relaxed),
+        ];
+        forget_report();
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a summary that says written is not answered clean, and the note is not why it is withheld");
+        assert_eq!(
+            EPOCH[2].load(Relaxed) - before[0],
+            1,
+            "the span was still compared: the answer was not short-circuited before the second opinion"
+        );
+        assert_eq!(
+            EPOCH[4].load(Relaxed) - before[1],
+            0,
+            "two reads that agree count nothing: a note the read already saw is never a disagreement"
+        );
+        assert_eq!(EPOCH[6].load(Relaxed) - before[2], 0, "and nothing since the start moved either");
+        assert_eq!(EPOCH[0].load(Relaxed) - before[3], 0, "no span was answered clean");
+        assert_eq!(EPOCH[1].load(Relaxed) - before[4], 0, "and none of its bytes");
+        assert_eq!(
+            epoch_report_in_test(),
+            None,
+            "a pair of agreeing reads makes no provenance report: `class=note` is only for a refusal"
+        );
+    }
+
+    /// T040 (2): run98's shape exactly — one 64 KiB block, one `Bits` word with
+    /// every bit set, the answer clean at the take, and one note made in the
+    /// window at the very next asking. What the run's line printed is frozen
+    /// here — `class="note" block="none" blocks=1 unpublished=0 beside=0
+    /// published_at_walk="none" beside_at_walk="not-read" clear="none"` — plus
+    /// the window's measure the line is to gain: the asking the clean answer was
+    /// computed at, and how many askings the note was after it.
+    ///
+    /// Run98's window was the narrowest there is: the note was the very next
+    /// asking, so the reader lost the journal's hand-off once (§6.2). Nothing
+    /// between the take and the call mints an asking, so the counter the
+    /// implementation loads after the clean answer stands at `since` and the
+    /// note is at `since + 1` — `window == 1`. The class, the refusal and the
+    /// attribution half are T039's and pass already; `read_at`/`window` are the
+    /// inert contract's `None` and are what this test is meant to fail on.
+    #[test]
+    fn a_note_in_the_window_of_one_block_is_class_note_and_names_no_block() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let before = [EPOCH[0].load(Relaxed), EPOCH[1].load(Relaxed)];
+        let written_at = since + 1;
+        let _write = arm_window_note(block, written_at);
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a note in the window withholds the clean answer: the ordinary copy is taken (T035)");
+        assert_eq!(
+            journal().first_write_after(span, span + BLOCK, since),
+            Some((block, written_at)),
+            "run98's fields: the journal has the note in the span, at the asking right after the take"
+        );
+        assert_eq!(EPOCH[0].load(Relaxed) - before[0], 0, "a withheld answer is not counted as answered");
+        assert_eq!(EPOCH[1].load(Relaxed) - before[1], 0, "and none of its bytes are answered clean");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Note, "one note in the span: the note class, never the premise's");
+        assert!(report.light, "the bits were read: `published_at_walk=none` below means all set, not unread");
+        assert_eq!(
+            report.published, None,
+            "every bit of the span's one word was set, so the walk did not refuse on PUBLISHED (`published_at_walk=\"none\"`)"
+        );
+        assert!(
+            report.unpublished.is_empty(),
+            "no block attribution: `unpublished=0` in run98, because no block failed the bits"
+        );
+        assert!(report.beside_blocks.is_empty(), "and none beside (`beside=0`)");
+        assert_eq!(
+            report.block, None,
+            "a journal-leg refusal names no block (`block=\"none\"`), and with one block in the span a report that named one would be guessing"
+        );
+        assert_eq!(report.clear, LastClear::None, "and no clear to name (`clear=\"none\"`)");
+        // (The arithmetic, independently of the capture: the note's asking less
+        // the counter's, one asking. This half is green at the inert contract
+        // and must stay so — the RED below is the missing load, nothing else.)
+        assert_eq!(
+            window_of(Some((block, written_at)), Some(since)),
+            Some(1),
+            "the window is the note's asking less the asking the answer was computed at: one asking"
+        );
+        assert_eq!(
+            report.read_at,
+            Some(since),
+            "the report must carry the asking counter as it stood when the clean answer was computed — one relaxed load right after it (T040): without it a note-class line cannot say how wide the window was"
+        );
+        assert_eq!(
+            report.window,
+            Some(1),
+            "and the width it implies: run98's narrowest window, the note the very next asking"
+        );
+    }
 }
