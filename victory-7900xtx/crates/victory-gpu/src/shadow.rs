@@ -4177,9 +4177,9 @@ impl Shadow {
 
     /// The generation of the copy's declared set. A plan records it, and a
     /// point of use refuses the plan's claim of the copy when it has moved since
-    /// (`t003-refresh-readiness.md` §10, R2). Nothing in production reads it
-    /// until T004's production stage does.
-    #[allow(dead_code)]
+    /// — and re-checks it at every later use, because a `copy_back_done` after
+    /// the first use leaves bytes in the copy that no run of the plan took
+    /// (`t003-refresh-readiness.md` §10, R2).
     pub(crate) fn pending_epoch(&self) -> u32 {
         self.pending_epoch.load(Ordering::Acquire)
     }
@@ -8868,6 +8868,59 @@ mod dirty_at_tests {
         // (This thread is the test's own: leave nothing behind for the next.)
         dirty_remember(0, 0, 0, 0);
         assert!(!dirty_known(9, 4, 0x1000, 0x2000));
+    }
+}
+
+/// T004: the copy's declared-set generation, in both directions. A plan records
+/// it when its runs are made and every point of use compares it (`host/plan.rs`,
+/// `Batch::resolve`), so which one of the copy's operations move it is the
+/// whole of R2's soundness.
+#[cfg(test)]
+mod epoch_tests {
+    use super::Shadow;
+
+    const BLOCK: usize = 64 << 10;
+
+    /// The generation moves when a range the set does **not** hold is declared,
+    /// and not when one it holds is declared again — the title declares the same
+    /// ranges thousands of times a frame, and an epoch that moved with each
+    /// would refuse nearly every claim there is (`t003-refresh-readiness.md`
+    /// §10, R2) — and it moves when a range that left the set is done with,
+    /// not for one the copy never held.
+    ///
+    /// (The other direction has no other witness: bumping the epoch for every
+    /// `writing` is the unsound change, it refuses claims that should stand, and
+    /// every test in `host::refresh_tests` still passes it.)
+    #[test]
+    fn the_epoch_moves_for_a_new_range_and_not_for_a_held_one() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 4 * BLOCK;
+        const FROM: usize = BLOCK + 512;
+        const N: usize = 1024;
+        // SAFETY: plain allocations, never given back (the copy names them).
+        let (title, data) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize,
+                VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u8,
+            )
+        };
+        assert_ne!(title, 0, "the title's memory");
+        assert!(!data.is_null(), "the copy's memory");
+        let copy = Shadow::unbacked(title as u64, data, LEN as u64, false);
+        let fresh = copy.pending_epoch();
+        copy.writing(title + FROM, N);
+        let declared = copy.pending_epoch();
+        assert_eq!(declared, fresh + 1, "declaring a range did not move the epoch");
+        // (A dispatch declares the same range thousands of times a frame.)
+        copy.writing(title + FROM, N);
+        copy.writing(title + FROM, N);
+        assert_eq!(copy.pending_epoch(), declared, "re-declaring a range the set holds moved the epoch");
+        // A done-with range the copy never held leaves the set as it was ...
+        copy.copy_back_done(&[(title + 2 * BLOCK, title + 2 * BLOCK + N)]);
+        assert_eq!(copy.pending_epoch(), declared, "a range the copy never held moved the epoch");
+        // ... and the one it held leaves it.
+        copy.copy_back_done(&[(title + FROM, title + FROM + N)]);
+        assert_eq!(copy.pending_epoch(), declared + 1, "a range leaving the declared set did not move the epoch");
     }
 }
 
