@@ -120,6 +120,13 @@ run briefs require to be zero. Other loss classes (`descriptor copy`, shader
 writes, host copies) are not counted, which is why the field is named for
 warnings of those three.
 
+`VICTORY_UPCOPY_CHECK` mismatches are **not** included in the tracker's result
+gate. When a run's conditions require zero older-value overwrites, at-rest
+CPU/GPU differences or stale copies, audit those lines separately before
+accepting the run. A `valid-world-run` label can therefore coexist with a
+custom upcheck rejection, as Run102 demonstrated; never use the tracker label
+alone to clear such an arm.
+
 ## Comparisons: reasons first, numbers last
 
 Every gate is evaluated independently and recorded in `comparison.reasons`:

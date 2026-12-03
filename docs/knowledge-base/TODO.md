@@ -12,19 +12,16 @@ still-relevant ticket; its former position carries no priority.
 
 Runtime evidence follows correctness dependencies and candidate readiness; structural candidates precede T011/T010:
 
-- T034
 - T017
 - T038 (diagnostics), then T011 (one already-built A/B; no new supporting work)
 - T010 (counter engagement only)
 
 Implementation, in priority order:
 
-- T042
 - T040
 - T039
 - T004
 - T008
-- T009
 
 Remove a ticket when it closes. Index-only tickets are deferred or waiting.
 T012, T013, T015 and T020 return only for a structural dependency, a required
@@ -39,49 +36,49 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 101 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 109 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 118 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 127 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 137 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 148 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 158 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 179 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 195 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 210 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 219 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 236 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 248 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 257 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 266 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 275 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 284 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 295 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 323 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 417 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 442 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 488 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 520 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 536 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 548 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 560 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 571 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 585 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 604 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 614 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 625 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 635 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 645 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 656 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 667 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 677 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 687 |
-| T032 | Implement DSP convolution | 6 | 5 | 698 |
-| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 708 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 733 |
-| T040 | Measure the whole-span note window | 10 | 3 | 769 |
-| T041 | Record terminal write-fault decline provenance | 10 | 5 | 808 |
-| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 847 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 99 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 107 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 116 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 125 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 135 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 157 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 167 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 188 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 204 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 235 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 252 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 269 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 281 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 290 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 299 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 308 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 317 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 328 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 356 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 462 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 487 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 533 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 565 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 616 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 628 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 640 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 651 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 665 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 684 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 694 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 705 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 715 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 725 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 736 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 747 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 757 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 767 |
+| T032 | Implement DSP convolution | 6 | 5 | 778 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 788 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 813 |
+| T040 | Measure the whole-span note window | 10 | 3 | 849 |
+| T041 | Record terminal write-fault decline provenance | 10 | 5 | 888 |
+| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 927 |
 
 ## Ticket rules
 
@@ -145,6 +142,30 @@ Done when: tests cover independent ranges, true read-after-write dependencies,
 failure/refusal paths, mapping changes, and resource destruction; no missed or
 stale write is possible. Runtime keep/revert evidence belongs to T017.
 
+Lane: `worktrees/t004-fine-readiness`, branch `leotux-t004-fine-readiness`.
+State: GREEN, review pending at `2ea9f51d`; inert seam `833aeb99`, tests
+`1fa401fa`, production `f27093ed`, orchestrator Arc/lifetime build fixes
+`2ea9f51d`, all pushed. All six discriminating tests and all nine controls pass;
+full serial 568/3/43 has exactly the established runner-exposure failures.
+Epoch, prefix-join and flush-resolution mutations were killed, with the restored
+flush control green (`run-dirs/review-gates/t004/`). Still needed: catch-unwind
+and resolve_all mutations, switch control, and an independent verdict. No
+runtime candidate or benefit is claimed. Design and commands:
+`run-dirs/fleet/t004-findings.md`.
+
+Update 2026-12-03 (evening): HEAD `94f1edfd`. Two review rounds closed: the
+plan's claim now re-checks `pending_epoch` at every later use (`2a273cb9`), and
+the second-use fixture's runs are in the copy's own span with its byte assertion
+restored (`f9e6f2f9`). Measured: four focused tests GREEN, both mutation orders
+kill the corrected test (the queue assertion, then the byte assertion), full
+serial 573/2/43 with only the descriptor exposure pair. The bed-realism audit
+that put the other plan-bed tests into their copies' spans (`f843cbb9`) was
+reverted (`cc8e9edd`): with real spans the bed's journal notes collide with the
+sparse walk's armed-asks check (a test-isolation defect; three remediations
+measured, none cleared it). **Follow-up (not yet a ticket):** redo the bed
+realism together with the journal-note isolation fix, then the ordering test
+becomes meaningful. A third verdict on the reverted state is in flight.
+
 ## [x] T005 — Census one hot allocation's CPU write/guard cycle
 
 Session outcome: choose one allocation from measured protection heat and count
@@ -207,14 +228,45 @@ Done when: scalar/result equivalence and fallback tests pass, translator/cache
 versioning is handled, and instrumentation cost is measurable. Runtime net-GPU
 validation belongs to T018.
 
-## [ ] T009 — Batch one dominant tiny-fill shape
+Census design: `run-dirs/fleet/t008-findings.md`. Split into T008a translator/
+cache class metadata (no host.rs), T008b pure cardcensus, T008c declaration/plan
+plumbing after T004, and T008d report parsing. **T008a is merged at `95f6f660`**:
+its first review FAILed the evidence package, the corrections added an arm-derived
+coverage test and a measured index-3 class control, and the second independent
+verdict passed with cosmetic notes. Merged-master gate: full prefixed serial
+**589 passed, 2 failed, 43 ignored**, only the two established descriptor
+exposure failures. Native store suite 14/14; added-arm RED measured with
+`buffer_store_dwordx8`; the Windows index-3 mutation killed its target
+(`run-dirs/review-gates/t008a/`). **T008b** is in `worktrees/t008b-cardcensus`,
+branch `leotux-t008b-cardcensus` (base `845933b`): the pure `cardcensus.rs`
+module, cfg-gated to `all(windows, diagnostics)`, no host.rs call sites. Its
+first verdict FAILed only the guard contract (it pinned the drain inside the
+switch-gated `late_line` and allowed zero calls); the correction requires
+exactly one literal `cardcensus::line(frames);` at the meter call site, outside
+`fn late_line` and every five-second block, plus a per-stage covered split so
+the M term is computable. Focused tests 8/8 with `--features diagnostics`; the
+non-feature full serial is 565/2/43. **T008c** (host.rs/draw.rs/shadow.rs) waits
+for T004 and carries the verdict's F2-F5 items. No journal production or
+emitted-SPIR-V change is authorized. The D/U/P/T/F/M gate must pass in a later
+separately approved diagnostics run before any journal code; arbitrary compare
+savings are not assumed.
 
-Session outcome: classify To::Slot, To::Buffer and already-CPU fills, then merge
-one dominant adjacent card-read range per submission without changing bytes/order.
-Host realization is excluded: our host fills are already batched.
-Done when: tests cover layout/ordering, destination and command counters engage,
-and an upchecked A/B measures both GPU time and submit-thread time. Do not batch
-unrelated fill families or use the reverted fill-shadow path.
+## [x] T009 — Batch one dominant tiny-fill shape
+
+Closed as a measured NO-GO on 2026-12-03; no production change or runtime run.
+The read-only census/design is `run-dirs/fleet/t009-findings.md`. Run84's 74
+in-world blocks have a median 3,162 card fills/frame: 480 B 53.3%, 656 B 21.3%
+and 32 B 11.4%. To::Slot CBV destinations require 256-byte alignment, so only
+non-final members whose lengths are multiples of 256 can share one adjacent
+read. Those lengths are just 18 fills/frame (0.7%) before requiring source
+adjacency, capping the proposed merge at <=18 commands/frame and an estimated
+<=0.05-0.12 ms, below run-to-run spread. To::Buffer is ~2 fills/frame; already-CPU
+fills are separately batched and excluded. To::Copy remains T028's distinct
+population. The old 2,622-commands and 0.8-2 ms figures are estimates, not
+per-command attribution. Do not implement the merge or revive fill-shadow; the
+closed-path entry records the alignment ceiling. T009's classification work is
+complete and its merge arm needs no census run because the measured histogram
+already supplies a hard upper bound below the strategic stop threshold.
 
 ## [ ] T010 — Rescue CBVs whose host address is not 256-byte aligned
 
@@ -320,9 +372,9 @@ both safe-copy modes; all three raw-store RED cases were measured separately.
 Two independent verification passes. T017 carries the tracked half-open runtime
 evidence requirement: zero unhandled faults and descriptor `watch::lost` count.
 
-## [ ] T034 — Close title descriptor-store all-view guard refusal
+## [x] T034 — Close title descriptor-store all-view guard refusal
 
-Blocks: T017. Merged with T035 in the integ-t034-t035 worktree; no active production writer.
+Closed by Run101's clean world-scene evidence; merged with T035 in the integ-t034-t035 worktree; no active production writer.
 
 Session outcome: reproduce run91's title-side descriptor store fault at the
 real watch handler, identify the exact refused view/region and its guard
@@ -413,6 +465,18 @@ with all guard marks false. Six fault books are preserved. The tracker records
 rejected-crash; all timing is non-comparative. Root-cause the tail transition
 and note producer before another candidate; do not relaunch `803450d9` or start
 the dependent queue.
+
+Run101-t034-t042-attempts used the explicitly greenlit, reviewed `2a9d99c0`
+candidate (Run100's composition plus T042). It closed normally with 15 world
+samples, zero unhandled faults, zero whole-span or collection disagreements and
+zero descriptor-record losses. Off-lock telemetry engaged and seven fault books
+were preserved. No tail decline occurred, so T042's attempt capture was not
+exercised. The tracker records valid-world-run; systemctl reports status 0 and
+Result=success. The collected journal has no Main-process-exited line, so the
+tracker stores status null and no wall time rather than inventing either. Rate-1
+verification and the owner's ~4-FPS-below-best observation are not timing
+verdicts. This satisfies T034's clean correctness gate and unblocks preparation
+of the post-T034 T017 three-arm candidate; T038/T011/T010 remain behind T017.
 
 ## [x] T037 — Record refused unguard_blocks give-backs per block
 
@@ -532,6 +596,59 @@ zero unhandled faults and must count any `watch::lost` warnings for
 `descriptor record`, `descriptor render target record` and `descriptor depth
 record`: dropped records are a correctness failure to triage before timing,
 not a clean generation-walk result.
+
+Run101 cleared T034 on 2026-12-03. Post-T034 candidate `6d79d010` was built and
+preserved as `run-dirs/leotux-t017/candidate-victory-6d79d010.exe`, SHA-256
+`c4ea54156d45eba86b12784f59a7f51422b4650e9ecbb83c26d5c13700a4a249`.
+Conditions: `run-dirs/leotux-t017/conditions-6d79d010.txt`. The same binary is
+queued for run102-t017-verify (generation on, rate-1 correctness plus upcheck
+and fault books), then run103-t017-candidate (generation on, verification off),
+then run104-t017-control (generation off, verification off). This binary omits
+T039-T042, so run102 re-earns T034/T033 and any disagreement is unattributed.
+The owner pre-greenlit these three arms on 2026-12-03; evaluate each before the
+next. The first fresh review PASSed the code composition but FAILed the launch
+conditions (arm parsing, explicit REFRESH_EPOCH, upcheck/fault-book gates).
+Those conditions are corrected and full-token tracker parsing now resolves
+1/0/0. The second independent review PASSed with no substantive findings
+(`run-dirs/fleet/t017-candidate-review2.md`). Run102 exited cleanly with seven
+world samples, zero unhandled faults, zero whole-span/collection disagreements
+and zero descriptor losses, but its required upcheck gate rejects correctness:
+31 nonzero lines begin at frame 6743 with older values over card-written words
+and at-rest CPU/GPU divergence. The generic tracker records valid-world-run
+because it does not count upcheck mismatches; that label is not the T017 gate
+verdict. The owner's 0-4 FPS/hanging observation and the rate-1/upcheck median
+0.300 FPS are not a T006 timing result. Run103/104 are held pending the two
+read-only root-cause digs (`leonida-reviews/run102-upcheck-semantics.md` and
+`run102-generation-dig.md`). The existing caught-between fixture then failed
+with FETCH_CHECK=0 (12/12 wrong in title memory; [0,0,0]) and passed with
+FETCH_CHECK=1 (0/12 wrong; [24,12,12]), convicting a mid-flight fetch/landing
+class, but not run102's path (`run-dirs/review-gates/run102/`). Run102 used
+stage 2 with RELAY_COPY unset, so the torn check was never constructed. The
+run105 review FAILed the proposed diagnostic: RELAY=1 and RELAY_COPY=1 would
+change the configuration and create then repair a different mechanism, while a
+flat zero-upcheck gate would be invalid and the fault books missed the onset.
+Its conditions file is marked DO NOT LAUNCH. The producer remains unidentified;
+T006 is acquitted only in the observed population. Next: written instrument/
+population design with stratified acceptance, then a new reviewed arm and a
+separate owner green light. No other runtime arm starts.
+
+Run106-t017-fetch1 (2026-12-03) settled the leading hypothesis. The same
+candidate and settings as run102 ran with the one behavioural change
+`VICTORY_FETCH_CHECK=1`; the check was active (77-88 fetched pieces checked per
+frame, 8-13 suspects per frame) and the at-rest divergence persisted and grew
+over eight population-qualified looks (3.14M -> 28.39M words, the same five
+spans in all eight), with 613 older-word send lines and 168 reads under a
+flight (run102: 132). Reading: the mid-flight fetch/landing class is real but is
+**not** run102's mass — H1 is not the explanation, T006 is not convicted, and
+the relay/up-copy hypotheses (H2/H3) remain. No T017 verdict; the 0.5 FPS is the
+checker's ~12 s at-rest look holding the submission lock. Record:
+performance.jsonl `run106-t017-fetch1-run2` and the queue's COMPLETE section.
+The launcher's defaults (`RELAY=2`, `RELAY_COPY=1`) were in force for run102, so
+run105-review's "RELAY_COPY unset" is corrected in the record. The next
+one-factor discriminator is `VICTORY_RELAY=0` on the same binary, with its own
+conditions and green light. The instrument/population design is
+`run-dirs/fleet/run102-instrument-design.md`; its arm is run107, not yet built
+or queued.
 
 ## [ ] T018 — A/B the first GPU write-journal candidate
 
@@ -732,7 +849,7 @@ No FPS verdict from that diagnostics run. T011 timing arms keep FETCH_CHECK off.
 
 ## [ ] T039 — Attribute whole-span premise lapses with lock-free provenance
 
-Blocks: T034 and T017. Runtime diagnostics only; no refresh-decision change.
+T034 diagnostic; no refresh-decision change. Run101 cleared T034 and this no longer blocks T017.
 
 Session outcome: run96 proved a clean summary can be followed by a refusing walk
 with no journal note (`page=0x0`, `written_at=0`). Capture the PUBLISHED/BESIDE
@@ -755,8 +872,9 @@ no FPS verdict and no T006 collector change without collection-specific evidence
 Runtime evidence: run97-t034-t039-guard reached ten world samples with zero
 whole-span or collection disagreements and zero descriptor losses, then exited 5
 at title-image `+0x35a4a82`. There was no premise-lapse to classify and no
-evidence of T039 involvement in the crash. T039 remains unmerged; its next
-runtime use is subordinate to T034's fault-book investigation, not a timing arm.
+evidence of T039 involvement in the crash. T039 merged with the T042 stack at
+`6353cd00`; its next runtime use is subordinate to T034's fault-book
+investigation, not a timing arm.
 
 Run98-t034-t039-faultbook, composed at `31641b2f`, reached 14 world samples and
 closed cleanly with no unhandled fault or descriptor loss. Its one whole-span
@@ -768,7 +886,7 @@ to T039's fail-closed or capture behavior.
 
 ## [ ] T040 — Measure the whole-span note window
 
-Blocks: T034 and T017. Diagnostics only; no refresh-decision or gate change.
+T034 diagnostic; no refresh-decision or gate change. Run101 cleared T034 and this no longer blocks T017.
 
 Depends on: T039 and run98's class=note evidence. The read-only root-cause report
 is `leonida-reviews/run98-epoch-note-dig.md`: the note was minted by another
@@ -804,6 +922,9 @@ read_at 96017, window=1. The reader lost the journal hand-off on the very next
 asking. This is diagnostic evidence only; the run separately crashed and the
 note producer remains under investigation. Do not treat the measurement as a
 T034 pass or weaken the verifier.
+
+T040 merged with the T039-T042 stack at `6353cd00`; it remains open only for its
+runtime reporting gate on a future note-class recurrence.
 
 ## [x] T041 — Record terminal write-fault decline provenance
 
@@ -844,10 +965,10 @@ The root-cause report and bounded capture design are
 `leonida-reviews/run100-guard-decline-dig.md`; its final fresh verdict is PASS
 with cosmetic-only notes. T041 is closed; T042 owns that next diagnostic.
 
-## [ ] T042 — Capture terminal write-fault give-back attempts
+## [x] T042 — Capture terminal write-fault give-back attempts
 
-Blocks: T034 and T017. Diagnostics only; no guard, protection, refresh, counter
-or resume-decision change. Depends on T041 and run100's evidence.
+T034 diagnostic; no guard, protection, refresh, counter or resume-decision change.
+Run101 cleared T034 and this no longer blocks T017. Depends on T041 and run100's evidence.
 
 Session outcome: record all one-to-five `came_back` open attempts with ordinal,
 pre-open entry/desynced and opened/refused outcomes, the last attempt's Marks,
@@ -867,10 +988,27 @@ The next T034 candidate needs this evidence, composed review and a separate
 explicit owner green light. No FPS verdict.
 
 Lane: `worktrees/t042-decline-attempts`, branch
-`leotux-t042-decline-attempts`, base `803450d9`. State: review-complete and
-unmerged at `2a9d99c`; build/preserve a T034 diagnostic candidate next, then
-request separate runtime approval. Independent memory-model PASS and final
-incremental PASS. Focused 10/10, four discriminating mutations killed, full
-prefixed serial 586/3/43 with exactly the established baseline
-(`run-dirs/review-gates/t042/`). Reviewed design:
-`leonida-reviews/run100-guard-decline-dig.md` §10.
+`leotux-t042-decline-attempts`, base `803450d9`. State: merged at `6353cd00`
+(merge of the reviewed T039-T042 stack into master; T039, T040 and T041 merged
+with it). Independent memory-model PASS and final incremental PASS. Focused
+10/10, four discriminating mutations killed, full prefixed serial 586/3/43 with
+exactly the established baseline (`run-dirs/review-gates/t042/`). Reviewed
+design: `leonida-reviews/run100-guard-decline-dig.md` §10. No further runtime
+request; the ticket's own runtime evidence is run101.
+
+Merged-master gate at `6353cd00`: full prefixed serial **587 passed, 2 failed,
+43 ignored** — the two descriptor exposure failures recur
+(`descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in`,
+`descriptor::tests::a_fresh_table_holds_the_half_views_past_its_range_starts`),
+the titlewrite source-tree exposure did not recur in the reproduced prefixed
+environment, and no new name appears. The unprefixed environment gives
+**578/11/43**, exactly the recorded T010 no-device set. Logs:
+`run-dirs/review-gates/t042/merge-6353cd00-full-serial-prefixed.log` and
+`...-wineprefix.log` (the latter is the no-device run).
+
+Runtime evidence: run101-t034-t042-attempts, explicitly greenlit at `2a9d99c0`,
+was a valid-world-run with 15 world samples, clean shutdown, zero unhandled
+faults, zero whole-span/collection disagreements and zero descriptor losses.
+Seven fault books were preserved. No tail decline occurred, so the new attempt
+capture was not exercised; the run is not evidence for a root-cause attribution.
+T034's correctness gate passed. Rate-1 telemetry gives no FPS verdict.

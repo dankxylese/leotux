@@ -4,6 +4,17 @@ What has been tried, measured, and closed — so it is not re-litigated. Each en
 
 ## Probes that closed a door with evidence
 
+- **T009 adjacent tiny-fill merge**: CLOSED as a strategic NO-GO before implementation.
+  Run84's 74 in-world blocks have a median 3,162 card fills/frame, dominated by
+  480 B (53.3%), 656 B (21.3%) and 32 B (11.4%). A `To::Slot` destination is a
+  CBV and must stay 256-byte aligned, so every non-final member of an adjacent
+  one-read run must have a 256-multiple length. Only 18 fills/frame (0.7%) meet
+  that necessary condition before source adjacency is considered, bounding the
+  saving at <=18 commands/frame and an estimated <=0.05-0.12 ms, below run spread.
+  `To::Buffer` is ~2/frame and already-CPU fills are separately batched. The old
+  2,622-commands and 0.8-2 ms figures are not per-command attribution. No merge
+  and no census run is justified; `To::Copy` remains T028's separate population.
+  Evidence: `run-dirs/fleet/t009-findings.md` and run84's measured histogram.
 - **In-place title memory through sections (the F-probe)**: CLOSED. `OpenExistingHeapFromFileMapping` on a SEC_COMMIT section opens a heap under Wine but the GPU reads zeros and its writes never reach the view — vkd3d-proton's `vkd3d_import_host_memory` fails (RADV refuses memfd/tmpfs/page-cache pages; only anonymous private memory imports). Only `OpenExistingHeapFromAddress1` on private VirtualAlloc works (coherent both ways, the submission fence the only boundary). Evidence: `victory-7900xtx/docs/f-probe.md` (apps/seccommit-probe).
 - **Kernel dirty-bit write detection (#2, PAGEMAP_SCAN for all title memory)**: CLOSED. `PAGE_IS_WRITTEN` is uffd-wp state, not a hardware dirty bit — ordinary memory never enters it. `PAGE_IS_SOFT_DIRTY` is exact to 4 KiB but its only reset (clear_refs(4)) is process-wide and costs ~50-100 ms/frame for the title's 10+ GB, and no ordering is lossless. The guards' fault+protect model stays. Evidence: `victory-7900xtx/docs/kernel-watch-probe.md` (apps/pagemap-probe).
 - **PAGE_ASK (El1xr's per-page fault answer)**: CLOSED — ALREADY OURS, and a pessimisation under Wine. Their 12.8 ms/frame of `VirtualQuery` in the write-fault handler is a question my open path stopped asking when VirtualQuery-per-block was rejected (`victory-7900xtx/crates/victory-gpu/src/watch.rs:4424-4440`): a guarded fault is one `VirtualProtect` and no query. The residual queries (page not ours: opened by another thread, the `PROTECT_OFFLOCK` window, `came_back`, read faults) run at a length of one page, because `BLOCK = PAGE` (`watch.rs:1443`) — and there `QueryWorkingSetEx` measures 2734 ns against `VirtualQuery`'s 1178 ns under Wine 11.21 (crossover ~8-64 MiB of uniform run; 1 GiB 32.7 µs → 2.0 µs). No switch added. Evidence: `logs/2026-11-28-page-ask.md`, `victory-7900xtx/docs/page-ask-probe.md` (`apps/pageask-probe`).
@@ -47,7 +58,8 @@ What has been tried, measured, and closed — so it is not re-litigated. Each en
 ## Open levers (as of 2026-11-28)
 
 - **VICTORY_CARD_TOUCHED=1** (A/B next run): compare only changed copies — cuts the 5-10 ms GPU hash.
-- Joining the card fills per submission (~1-2 ms GPU).
+- Joining `To::Slot` card fills is closed by T009's 0.7% alignment ceiling above;
+  `To::Copy` joining remains T028's separate, unmeasured population.
 - Protection-call coalescing is merged (21b2742b) with the handler fallback and full unit/review gates; prologue A/B and its keep/revert verdict are the next run slot.
 - The heap pass's bounded items (~5-7 ms): the retire-driven mark replacing the blind 1/16 sweep (~2-4 ms), the run coalescing in sync_heaps (~1-1.5 ms), the keep/locks de-contending (~5-8 ms).
 - The heap-record waits at the lists' close (~5-6 ms + 31.5 ms contention spikes).
