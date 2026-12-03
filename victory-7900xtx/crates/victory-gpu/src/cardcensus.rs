@@ -771,6 +771,19 @@ mod tests {
         all
     }
 
+    /// Which five-second shape a [`five_regions`] span is: what a drain inside
+    /// it is refused for. Two shapes, two reasons — a control that asserts one
+    /// says the detector found *that* gate, not whichever check fired first.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Gate {
+        /// The block an `if five` (or `if !five`) opens, or its `else`: it
+        /// runs once per five seconds.
+        Block,
+        /// After an `if !five { return; }`: the rest of the enclosing block
+        /// runs only on the passes `five` was true, so it is five-gated too.
+        EarlyOut,
+    }
+
     /// The byte spans `host.rs` decides `five` in: the block an `if five` or
     /// `if !five` opens (and its `else`), and — for the `if !five { return; }`
     /// early-out — the rest of the enclosing block, which is five-gated too.
@@ -778,7 +791,7 @@ mod tests {
     /// This is what `tests::a_five_second_gate_cannot_hide_a_drain` reads: a
     /// census counter inside one of these spans is a counter drained inside
     /// the five-second block.
-    fn five_regions(text: &str) -> Vec<(usize, usize)> {
+    fn five_regions(text: &str) -> Vec<(usize, usize, Gate)> {
         let code = code(text);
         let braces = braces(&code);
         let starts: Vec<usize> = std::iter::once(0)
@@ -789,7 +802,7 @@ mod tests {
                     .map(|(at, _)| at + 1),
             )
             .collect();
-        let mut regions: Vec<(usize, usize)> = Vec::new();
+        let mut regions: Vec<(usize, usize, Gate)> = Vec::new();
         for (n, &start) in starts.iter().enumerate() {
             let end = starts.get(n + 1).copied().unwrap_or(text.len());
             let line = &text[start..end];
@@ -813,19 +826,33 @@ mod tests {
                 to = close + 1;
             }
             // An early-out on `!five`: everything after it in the enclosing
-            // block runs only when `five` did.
-            if line.contains("if !five") && code[open..close].windows(6).any(|w| w == b"return") {
-                if let Some(&(_, outer)) = braces
+            // block runs only when `five` did, so the span is not the block
+            // but the rest of the block that holds it.
+            let early =
+                line.contains("if !five") && code[open..close].windows(6).any(|w| w == b"return");
+            if early
+                && let Some(&(_, outer)) = braces
                     .iter()
                     .filter(|&&(o, c)| o < start && c > close)
                     .min_by_key(|&&(o, c)| c - o)
-                {
-                    to = outer + 1;
-                }
+            {
+                to = outer + 1;
             }
-            regions.push((start, to));
+            regions.push((start, to, if early { Gate::EarlyOut } else { Gate::Block }));
         }
         regions
+    }
+
+    /// The innermost `{..}` pair `at` sits in, if any: the block whose body
+    /// holds it. A call whose innermost pair is not the meter closure's own is
+    /// in a nested block — an `if`, a loop, a match arm — which the mouth of
+    /// the closure does not guarantee will run.
+    fn innermost(braces: &[(usize, usize)], at: usize) -> Option<(usize, usize)> {
+        braces
+            .iter()
+            .copied()
+            .filter(|&(open, close)| open < at && at < close)
+            .min_by_key(|&(open, close)| close - open)
     }
 
     /// `fn late_line`'s body: from its signature to the first `}` in column
@@ -838,27 +865,33 @@ mod tests {
     }
 
     /// The meter's closure body: where the tick's lines are made, on a thread
-    /// of its own, and where `late_line(frames)` is called on every tick.
-    /// From the `{` after `meter_lines(move ||` to its matching `}`.
-    fn meter_lines_body(text: &str) -> Option<(usize, usize)> {
+    /// of its own, and where `late_line(frames)` is called once per meter
+    /// interval. From the `{` after `meter_lines(move ||` to its matching `}`,
+    /// as the pair — both ends, so the innermost-pair rule can be checked
+    /// against it.
+    fn meter_closure(text: &str) -> Option<(usize, usize)> {
         let at = text.find("meter_lines(move ||")?;
         let open = at + text[at..].find('{')?;
         let close = braces(&code(text)).into_iter().find(|&(o, _)| o == open)?.1;
-        Some((open, close + 1))
+        Some((open, close))
     }
 
     /// The drain contract applied to one `host.rs` source: exactly one
-    /// `cardcensus::line(frames);`, of the tick's own frames, in the meter's
-    /// closure — the one place that runs every tick — and in neither place a
-    /// tick does not reach. `Err` names the part the source breaks.
+    /// `cardcensus::line(frames);`, of the interval's own frames, in the meter's
+    /// closure — the one place that runs once per meter interval — in that
+    /// closure's own body and not a block inside it, and in neither place an
+    /// interval does not reach. `Err` names the part the source breaks.
     ///
     /// Not in `fn late_line`: that function returns early when
     /// `VICTORY_GPU_TIMING` is set or `VICTORY_LATE_WAIT` is `0`, so a drain
     /// inside it goes silent exactly under the switches a gate run uses while
     /// the counters go on counting — a run-cumulative total divided by one
-    /// tick's frames. Not in a five-second block, nor after an
-    /// `if !five { return; }`: one tick's frames over five seconds' counters is
-    /// T036's cadence.
+    /// interval's frames. Not in a five-second block, nor after an
+    /// `if !five { return; }`: one interval's frames over five seconds'
+    /// counters is T036's cadence. Not in a nested block either, which the
+    /// innermost-pair rule covers for the shapes the five-region scanner
+    /// misses — an `if five` whose brace is on the next line, a loop, a match
+    /// arm.
     ///
     /// Zero calls fail: a census with no drain counts into a map that is never
     /// printed and never dropped, which is not the thing this module is for.
@@ -868,8 +901,8 @@ mod tests {
         let named = occurrences(text, "cardcensus::line(");
         if calls.len() != named.len() {
             return Err(format!(
-                "{} call(s) of cardcensus::line(, {} of `{CALL}`: the drain takes this tick's own \
-                 frames and nothing else",
+                "{} call(s) of cardcensus::line(, {} of `{CALL}`: the drain takes this interval's \
+                 own frames and nothing else",
                 named.len(),
                 calls.len()
             ));
@@ -884,7 +917,7 @@ mod tests {
             [at] => at,
             ref many => {
                 return Err(format!(
-                    "{} calls of `{CALL}`: one tick, one drain",
+                    "{} calls of `{CALL}`: one interval, one drain",
                     many.len()
                 ));
             }
@@ -893,32 +926,54 @@ mod tests {
             return Err(
                 "the drain is inside fn late_line, which returns early under VICTORY_GPU_TIMING \
                  and VICTORY_LATE_WAIT=0: the census would be silent under exactly the switches a \
-                 gate run sets, and its counters would divide a run-cumulative total by one tick's \
-                 frames"
+                 gate run sets, and its counters would divide a run-cumulative total by one \
+                 interval's frames"
                     .to_string(),
             );
         }
-        for (from, to) in five_regions(text) {
+        for (from, to, gate) in five_regions(text) {
             if from <= at && at < to {
+                return Err(match gate {
+                    Gate::Block => {
+                        "the drain is in a five-second block: one meter interval's frames over \
+                         five seconds' counters is T036's cadence"
+                    }
+                    Gate::EarlyOut => {
+                        "the drain is after an `if !five { return; }` early-out: the rest of that \
+                         block runs only on the passes `five` was true, so it is a five-second \
+                         drain by another name"
+                    }
+                }
+                .to_string());
+            }
+        }
+        let (open, close) = match meter_closure(text) {
+            None => {
                 return Err(
-                    "the drain is in a five-second block (or after an `if !five { return; }`): a \
-                     five-second count over one tick's frames is T036's cadence"
+                    "meter_lines' closure was not found: the drain has to sit in it, beside \
+                     late_line(frames), so that it runs once per meter interval"
                         .to_string(),
                 );
             }
-        }
-        match meter_lines_body(text) {
-            None => Err(
-                "meter_lines' closure was not found: the drain has to sit in it, beside \
-                 late_line(frames), so that it runs on every tick"
+            Some((open, close)) if !(open < at && at < close) => {
+                return Err(
+                    "the drain is outside the meter_lines closure: it does not run once per \
+                     meter interval"
+                        .to_string(),
+                );
+            }
+            Some(pair) => pair,
+        };
+        let pairs = braces(&code(text));
+        if innermost(&pairs, at) != Some((open, close)) {
+            return Err(
+                "the drain is in a nested block inside the meter_lines closure, not in the \
+                 closure's own body: a block can make it conditional or skip intervals, and it \
+                 is the interval's one drain"
                     .to_string(),
-            ),
-            Some((from, to)) if !(from <= at && at < to) => Err(
-                "the drain is outside the meter_lines closure: it does not run on every tick"
-                    .to_string(),
-            ),
-            Some(_) => Ok(at),
+            );
         }
+        Ok(at)
     }
 
     /// That [`drain_site`] rejects `text` for `reason`: `is_err()` alone would
@@ -929,6 +984,41 @@ mod tests {
             Ok(at) => panic!("accepted at byte {at}: {text:?}"),
             Err(why) => assert!(why.contains(reason), "refused for the wrong reason: {why}"),
         }
+    }
+
+    #[test]
+    fn a_multi_frame_tick_s_parts_add_up_to_its_whole() {
+        let _turn = fresh();
+        const SPAN: (u64, u64) = (0x9000, 0x90_0000);
+        // Five pieces over a three-frame interval: one covered, and one in each
+        // fallback bucket. Every count is a third of a piece a frame, so each
+        // rounds to 0 on its own while the fallback's four thirds round to 1 —
+        // and a line that printed that 1 beside four 0s would not add up.
+        planned(SPAN, 1, 1, true, true, false, Class::DWORD, Stage::Compute);
+        planned(SPAN, 1, 1, true, false, false, Class::NONE, Stage::Compute);
+        planned(SPAN, 1, 1, true, false, false, Class::DWORD, Stage::Unknown);
+        planned(SPAN, 1, 1, true, false, false, Class::TYPED, Stage::Compute);
+        planned(
+            SPAN,
+            1,
+            1,
+            false,
+            false,
+            false,
+            Class::DWORD,
+            Stage::Compute,
+        );
+
+        let head = &drained(3.0)[0];
+        // The total is the sum of the parts printed beside it, not a fifth
+        // independent rounding: the rates stay exact, the counts partition.
+        assert!(
+            head.contains(
+                "fallback 80.0% (0 pieces: unknown view 0, unknown stage 0, other class 0, \
+                 not compared 0)"
+            ),
+            "{head}"
+        );
     }
 
     #[test]
@@ -975,12 +1065,14 @@ mod tests {
 
     #[test]
     #[ignore = "T008c adds the one drain call; RED by construction until then: \
-                no cardcensus::line(frames); in host.rs (measured 2026-12-03)"]
+                no cardcensus::line(frames); in host.rs (measured 2026-12-03). \
+                Delete this attribute in the same commit as the call: \
+                the_contract_accepts_the_real_source_with_the_call fails if it outlives the call"]
     fn the_drain_is_one_call_at_the_meter_lines_site() {
         const HOST: &str = include_str!("host.rs");
         // Exactly one `cardcensus::line(frames);`, in the meter's closure —
-        // beside `late_line(frames)` — and outside the two places a tick does
-        // not reach. RED until T008c adds the call: the message names the
+        // beside `late_line(frames)` — and outside the two places an interval
+        // does not reach. RED until T008c adds the call: the message names the
         // missing part.
         let at = drain_site(HOST).unwrap_or_else(|why| panic!("host.rs: {why}"));
         // It stands on its own, so no third condition wraps it (`if frames >
@@ -1027,8 +1119,8 @@ mod tests {
         );
         rejected(inside, "inside fn late_line");
 
-        // Inside the five-second block: one tick's frames over five seconds'
-        // counters.
+        // Inside the five-second block: one interval's frames over five
+        // seconds' counters.
         let gated = concat!(
             "fn late_line(frames: f64) {\n",
             "}\n",
@@ -1041,7 +1133,21 @@ mod tests {
         );
         rejected(gated, "five-second block");
 
-        // Outside the meter's closure: it does not run on every tick.
+        // After an `if !five { return; }`: four lines further on in the same
+        // block, so the five-region scanner has to extend past the block it
+        // opened, and the refusal has to name that shape and not the block.
+        let early_out = concat!(
+            "fn late_line(frames: f64) {\n",
+            "}\n",
+            "fn meter_lines(move || {\n",
+            "    late_line(frames);\n",
+            "    if !five { return; }\n",
+            "    cardcensus::line(frames);\n",
+            "});\n",
+        );
+        rejected(early_out, "after an `if !five { return; }` early-out");
+
+        // Outside the meter's closure: it does not run once per interval.
         let elsewhere = concat!(
             "fn late_line(frames: f64) {\n",
             "}\n",
@@ -1054,17 +1160,58 @@ mod tests {
         );
         rejected(elsewhere, "outside the meter_lines closure");
 
-        // An argument that is not the tick's own frames: a five-second
+        // In a nested block of the closure, not its own body: the block can be
+        // conditional (`if frames > 0.0`), or run more than once, and either
+        // way it is not the interval's one drain. The `if five` block above is
+        // caught for the sharper reason; this is the generic shape, and it is
+        // also what catches an `if five` whose brace is on the next line, which
+        // the five-region scanner (a brace on the `if five` line) misses.
+        for nest in [
+            "    for _ in 0..1 {\n        cardcensus::line(frames);\n    }\n",
+            "    if five\n    {\n        cardcensus::line(frames);\n    }\n",
+        ] {
+            let nested = format!(
+                "fn late_line(frames: f64) {{\n}}\nfn meter_lines(move || {{\n    \
+                 late_line(frames);\n{nest}}});\n"
+            );
+            rejected(&nested, "not in the closure's own body");
+        }
+
+        // A call a comment mentions is not a call: the text is blanked before
+        // it is read, so a commented-out drain leaves zero.
+        let commented = concat!(
+            "fn late_line(frames: f64) {\n",
+            "}\n",
+            "fn meter_lines(move || {\n",
+            "    late_line(frames);\n",
+            "    // cardcensus::line(frames);\n",
+            "});\n",
+        );
+        rejected(commented, "no `cardcensus::line(frames);`");
+
+        // Nor is one in a string literal: a line about the drain is not the
+        // drain.
+        let quoted = concat!(
+            "fn late_line(frames: f64) {\n",
+            "}\n",
+            "fn meter_lines(move || {\n",
+            "    late_line(frames);\n",
+            "    tracing::info!(\"cardcensus::line(frames);\");\n",
+            "});\n",
+        );
+        rejected(quoted, "no `cardcensus::line(frames);`");
+
+        // An argument that is not the interval's own frames: a five-second
         // divisor, or a fixed one.
         for argument in ["cardcensus::line(frames / 5.0);", "cardcensus::line(1.0);"] {
             let wrong = format!(
                 "fn late_line(frames: f64) {{\n}}\nfn meter_lines(move || {{\n    \
                  late_line(frames);\n    {argument}\n}});\n"
             );
-            rejected(&wrong, "the drain takes this tick's own frames");
+            rejected(&wrong, "the drain takes this interval's own frames");
         }
 
-        // Two calls: one tick, one drain.
+        // Two calls: one interval, one drain.
         let twice = concat!(
             "fn late_line(frames: f64) {\n",
             "}\n",
@@ -1074,7 +1221,7 @@ mod tests {
             "    cardcensus::line(frames);\n",
             "});\n",
         );
-        rejected(twice, "one tick, one drain");
+        rejected(twice, "one interval, one drain");
     }
 
     #[test]
@@ -1103,6 +1250,23 @@ mod tests {
         if let Some(put) = put {
             assert_eq!(site, put, "the site it found is the one that was put there");
         }
+
+        // The ignore trap: `the_drain_is_one_call_at_the_meter_lines_site` is
+        // `#[ignore]`d only because the file it constrains is T008c's. If the
+        // call is in `host.rs` and the attribute is still here, the merged gate
+        // counts 1 ignored and nothing fails — the contract would be off, not
+        // green. So the acceptance side checks the attribute's absence the
+        // moment the call exists, which makes it self-extinguishing: T008c
+        // cannot leave it behind without this test going red. The needle is
+        // built from parts so it cannot match the text of this check.
+        if !occurrences(HOST, "cardcensus::line(frames);").is_empty() {
+            let attribute = concat!("#[ignore", " = \"T008c");
+            assert!(
+                !include_str!("cardcensus.rs").contains(attribute),
+                "host.rs has the drain and cardcensus.rs still carries `{attribute}…`: delete the \
+                 attribute with the call, or the merged gate reports one ignored test and passes"
+            );
+        }
     }
 
     #[test]
@@ -1116,15 +1280,16 @@ mod tests {
         assert!(
             regions
                 .iter()
-                .any(|&(from, to)| HOST[from..to].contains("card_kinds()")),
+                .any(|&(from, to, _)| HOST[from..to].contains("card_kinds()")),
             "the five-second block was not found in host.rs: {} regions",
             regions.len()
         );
         for at in occurrences(HOST, "cardcensus::") {
-            for &(from, to) in &regions {
+            for &(from, to, gate) in &regions {
                 assert!(
                     !(from <= at && at < to),
-                    "a census counter is drained in the five-second block (host.rs byte {at}): {}",
+                    "a census counter is drained in the five-second block ({gate:?}, host.rs byte \
+                     {at}): {}",
                     &HOST[from..to.min(from + 200)]
                 );
             }
@@ -1253,11 +1418,25 @@ mod tests {
             ),
             "{head}"
         );
+        // The same number under one name. `not compared` is `Why::Whole`, which
+        // also holds the no-twin pieces that were never fetched; printing it a
+        // second time as `fetched whole` said the same count twice and named it
+        // wrong for half its pieces.
+        assert!(!head.contains("fetched whole"), "{head}");
         // And the copy itself: 103 pieces, one of them picked.
         assert!(lines[1].contains("103 pieces"), "{:?}", lines[1]);
         assert!(lines[1].contains("3 picked"), "{:?}", lines[1]);
         assert!(
             lines[1].contains(", pre-join 2 (103 pieces: dword 1, none 1)"),
+            "{:?}",
+            lines[1]
+        );
+        // And its own fallback make-up, because §5's `U` is read per key and
+        // not frame-wide: unknown view and unknown stage are `U`, and the
+        // other two are what stops the four from adding up to less than the
+        // copy's fallback.
+        assert!(
+            lines[1].contains(", fallback 50 (view 25, stage 12, class 8, not compared 5)"),
             "{:?}",
             lines[1]
         );
@@ -1288,6 +1467,18 @@ mod tests {
         let lines = drained(1.0);
         assert!(
             lines[1].starts_with("  0x88af0000+0xae00000: "),
+            "{:?}",
+            lines[1]
+        );
+        // A copy the plan declared but nothing declared before the join still
+        // closes its group, so the switch marker after it is not read as the
+        // class parenthetical: `pre-join 0` says so, in a parenthetical of its
+        // own, and the marker is a second one after it.
+        assert!(
+            lines[1].ends_with(
+                "pre-join 0 (no declarations recorded), fallback 0 (view 0, stage 0, class 0, \
+                 not compared 0) (VICTORY_CARD_CENSUS)"
+            ),
             "{:?}",
             lines[1]
         );
