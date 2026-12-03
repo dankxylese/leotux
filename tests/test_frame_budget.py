@@ -124,10 +124,12 @@ pays for, per key, which the declaration block cannot give (T036).
   five-second block accumulates a multi-tick count and divides it by one
   tick's frames -- T036's bug, inflated by the drain's width). A copy line the
   pattern cannot read refuses its whole print instead of being dropped, so a
-  tick cannot answer for a lighter key than it had.
+  tick cannot answer for a lighter key than it had; and a print whose lines
+  disagree with each other (more copies than the head counted, or a copy
+  declaring more than the tick's whole) is refused as `inconsistent`.
       trace.census = {"ticks", "accepted",
                       "refused": {"no_divisor_tick", "not_one_tick",
-                                  "unreadable_copy"}, "keys"}
+                                  "unreadable_copy", "inconsistent"}, "keys"}
   present only when the trace carries a census line at all, so a trace without
   one reports exactly what it did before. A trace whose every census line is
   refused still reports (exit 0) with an empty series (n 0, median null): the
@@ -150,8 +152,11 @@ run-dirs/fleet/t008-findings.md section 5:
   joined    declarations > 1  a copy already joined has nothing to remove
   workload  >= 1 MiB per declaration on some printed copy (else: not the
             workload)
-  pixel_only covered pieces not from pixel stages only, or the marks ceiling is
-            unbounded (pixel marks are rasterization-bounded and unmeasurable)
+  pixel_only compute share of covered > 0: coverage from pixel stages only is
+            what section 5 stops on. `+gfx` (marks unbounded) is reported in
+            the record's detail and the samples, never judged by this term --
+            it prints when any pixel pending exists at all, and section 5
+            permits a pixel share up to 0.20, which m_compute enforces
 
   The last three are section 5's special STOPs; each is a term like any other,
   so a STOP names it. Bounds are inclusive: D = 0.60 and U = 0.25 hold.
@@ -345,8 +350,7 @@ GATE_TERMS = {
     "d_p10": "D p10 >= 0.50",
     "joined": "declarations > 1 (a joined copy has nothing to remove)",
     "workload": "a printed copy declares >= 1 MiB per declaration",
-    "pixel_only": ("covered pieces are not pixel-only (pixel marks are "
-                   "unbounded)"),
+    "pixel_only": "compute share of covered > 0 (coverage is not pixel-only)",
 }
 
 # One tick of the census for the gate's key: 78,400 of 80,000 declared pieces
@@ -1345,7 +1349,7 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertEqual(census["accepted"], 3)
         self.assertEqual(census["refused"],
                          {"no_divisor_tick": 1, "not_one_tick": 0,
-                          "unreadable_copy": 0})
+                          "unreadable_copy": 0, "inconsistent": 0})
         self.assertEqual(census["keys"], [CENSUS_KEY, CENSUS_OTHER_KEY])
 
         head = metric(report, "card.census.compared", PER_FRAME_SCOPE)
@@ -1427,7 +1431,7 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertEqual(census["accepted"], 3)
         self.assertEqual(census["refused"],
                          {"no_divisor_tick": 2, "not_one_tick": 0,
-                          "unreadable_copy": 0})
+                          "unreadable_copy": 0, "inconsistent": 0})
         refused = metric(report, "card.census.compared", PER_FRAME_SCOPE)
         self.assertEqual(refused["n"], 3)
         self.assertEqual(refused["median"], 3000,
@@ -1530,7 +1534,7 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertEqual(census["accepted"], 1)
         self.assertEqual(census["refused"],
                          {"no_divisor_tick": 1, "not_one_tick": 0,
-                          "unreadable_copy": 1})
+                          "unreadable_copy": 1, "inconsistent": 0})
         self.assertEqual(
             metric(report, "card.census.compared", PER_FRAME_SCOPE)["median"],
             3000, "the unreadable print must not be answered for")
@@ -1608,7 +1612,7 @@ class FrameBudgetTests(unittest.TestCase):
                          "a print covering several meter ticks is not a rate")
         self.assertEqual(census["refused"],
                          {"no_divisor_tick": 1, "not_one_tick": len(drains) - 1,
-                          "unreadable_copy": 0})
+                          "unreadable_copy": 0, "inconsistent": 0})
         drained = metric(report, "card.census.compared", PER_FRAME_SCOPE)
         self.assertEqual(drained["n"], 0, "drain samples must be zero")
         self.assertIsNone(drained["median"],
@@ -1655,7 +1659,7 @@ class FrameBudgetTests(unittest.TestCase):
                          "a capture's first print has no divisor of its own")
         self.assertEqual(report["trace"]["census"]["refused"],
                          {"no_divisor_tick": 1, "not_one_tick": 1,
-                          "unreadable_copy": 0})
+                          "unreadable_copy": 0, "inconsistent": 0})
         self.assertEqual(self.run_tool(mid, "--journal-gate").returncode, 2,
                          "the gate must not answer from a sound-looking print "
                          "that covers four ticks")
@@ -2044,6 +2048,59 @@ class FrameBudgetTests(unittest.TestCase):
                                msg="min() would say 0.45 here")
         self.assertIs(gate["terms"]["d_p10"]["ok"], True)
         self.assertEqual(gate["verdict"], "GO", gate)
+
+    # ---------------------- 19/20: what a pixel share does, and does not, do
+
+    def test_19_a_pixel_share_does_not_stop_a_compute_covered_key(self):
+        """`+gfx` is reported, not judged: section 5 permits a pixel share.
+
+        The host prints `+gfx` when *any* pixel-stage pending mark exists
+        (cardcensus prints it from `pending.unbounded`), so a key at 99.5%
+        compute-covered with a trace of pixel coverage carries it. Section 5
+        stops only when the covered share is pixel *only*; the 80/20 split is
+        `m_compute`'s job. Reading the flag as a condition would stop a run
+        section 5 passes, which is the one direction this gate must not err in
+        ... but it must not err in either: a STOP on a permitted run wastes the
+        mechanism's only gate.
+        """
+        tick = gate_tick(declarations=30, pieces=80000, covered=78400,
+                         covered_compute=78000, covered_pixel=400,
+                         marks_unbounded=1)
+        report = self.report(self.journal_trace("gate-gfx.log", [tick] * 3),
+                             "--json", "--journal-gate")
+        gate = report["journal_gate"]
+        self.assertEqual(gate["verdict"], "GO", gate)
+        self.assertEqual(gate["failed"], [])
+        self.assertAlmostEqual(gate["terms"]["pixel_only"]["value"],
+                               78000 / 78400.0, places=4)
+        self.assertIs(gate["terms"]["pixel_only"]["ok"], True,
+                      "99.5% compute-covered is not pixel-only")
+        self.assertAlmostEqual(gate["samples"]["pixel_share"],
+                               400 / 78400.0, places=4)
+        self.assertEqual(gate["samples"]["marks_unbounded"], 1,
+                         "the flag is a sample, not a condition")
+        text = self.run_tool(self.journal_trace("gate-gfx-text.log",
+                                               [tick] * 3), "--journal-gate")
+        self.assertIn("journal gate: GO", text.stdout)
+        self.assertIn("marks unbounded 1", text.stdout,
+                      "text mode must state the flag it read")
+
+    def test_20_pixel_only_coverage_stops_the_gate(self):
+        """Coverage from pixel stages only: section 5's third special STOP."""
+        tick = gate_tick(covered_compute=0, covered_pixel=78400)
+        gate = self.report(self.journal_trace("gate-pixel-only.log",
+                                              [tick] * 3),
+                           "--json", "--journal-gate")["journal_gate"]
+        self.assertEqual(gate["verdict"], "STOP")
+        self.assertEqual(gate["failed"], ["m_compute", "pixel_only"],
+                         "no compute-declared coverage: both name it")
+        self.assertEqual(gate["terms"]["pixel_only"]["value"], 0.0)
+        self.assertIs(gate["terms"]["pixel_only"]["ok"], False)
+        text = self.run_tool(self.journal_trace("gate-pixel-only-text.log",
+                                                [tick] * 3), "--journal-gate")
+        self.assertIn("journal gate: STOP", text.stdout)
+        self.assertIn("compute share of covered > 0", text.stdout,
+                      "the STOP must name the term")
 
 
 if __name__ == "__main__":

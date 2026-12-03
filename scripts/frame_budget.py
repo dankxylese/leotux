@@ -207,8 +207,8 @@ GATE_TERMS = (
     # express, and each names itself in `failed` like any other term.
     ("joined", "declarations > 1 (a joined copy has nothing to remove)"),
     ("workload", "a printed copy declares >= 1 MiB per declaration"),
-    ("pixel_only", "covered pieces are not pixel-only (pixel marks are "
-                   "unbounded)"),
+    ("pixel_only", "compute share of covered > 0 (coverage is not "
+                   "pixel-only)"),
 )
 # The window every gate input is read from, the same one the report prints
 # (`per_frame.last30`): one population, so a run longer than the window cannot
@@ -444,7 +444,7 @@ def parse_trace(path, world_draws):
     census_keys = []
     census_accepted = 0
     census_refused = {"no_divisor_tick": 0, "not_one_tick": 0,
-                      "unreadable_copy": 0}
+                      "unreadable_copy": 0, "inconsistent": 0}
     for print_ in census_prints:
         if print_["broken"]:
             census_refused["unreadable_copy"] += 1
@@ -457,6 +457,16 @@ def parse_trace(path, world_draws):
             reason = ("no_divisor_tick" if span is None or span == 0
                       else "not_one_tick")
             census_refused[reason] += 1
+            continue
+        head = print_["head"]
+        if (len(print_["copies"]) > head["copies"]
+                or any(entry["pieces"] > head["declared"]
+                       for entry in print_["copies"])):
+            # The two lines must agree: more copy lines than the head counted,
+            # or a copy declaring more than the tick's whole, is a print this
+            # parser does not understand. It is refused rather than standing in
+            # for a sounder sample.
+            census_refused["inconsistent"] += 1
             continue
         census_accepted += 1
         for term, value in print_["head"].items():
@@ -639,8 +649,14 @@ def metric_median(metrics, name):
     return None
 
 
-def gate_term(name, value, threshold, ok):
-    return {"term": name, "value": value, "threshold": threshold, "ok": bool(ok)}
+def gate_term(name, value, threshold, ok, detail=None):
+    record = {"term": name, "value": value, "threshold": threshold,
+              "ok": bool(ok)}
+    if detail is not None:
+        # What the term read besides its value, so a STOP traces to the numbers
+        # it judged rather than to one of them.
+        record["detail"] = detail
+    return record
 
 
 def journal_gate(analysis):
@@ -660,11 +676,13 @@ def journal_gate(analysis):
     if not census["accepted"]:
         raise ReportError(
             "no accepted card census samples: %d refused (no divisor tick %d, "
-            "not one meter tick %d, unreadable copy %d); a census print must be "
-            "one meter tick's drain, and this trace has no such sample"
+            "not one meter tick %d, unreadable copy %d, inconsistent %d); a "
+            "census print must be one meter tick's drain, and this trace has "
+            "no such sample"
             % (refused["no_divisor_tick"] + refused["not_one_tick"]
-               + refused["unreadable_copy"], refused["no_divisor_tick"],
-               refused["not_one_tick"], refused["unreadable_copy"])
+               + refused["unreadable_copy"] + refused["inconsistent"],
+               refused["no_divisor_tick"], refused["not_one_tick"],
+               refused["unreadable_copy"], refused["inconsistent"])
         )
     window = census["window"]
     if not window["keys"]:
@@ -672,7 +690,12 @@ def journal_gate(analysis):
             "the accepted card census samples name no copy: the gate is read "
             "from a copy line, and this trace printed none"
         )
-    key = window["keys"][0]
+    # The key with the most accepted prints in the window, ties to the first
+    # seen (the heaviest of the first tick): a key that dropped out of the
+    # top eight early must not answer for a window it is barely in.
+    key = max(window["keys"],
+              key=lambda name: (len(window["copies"][name]["pieces"]),
+                                -window["keys"].index(name)))
     copies = window["copies"][key]
 
     metrics = analysis["report"]["metrics"]
@@ -760,11 +783,20 @@ def journal_gate(analysis):
         elif term_id == "workload":
             record = gate_term(name, per_declaration_mb, 1.0,
                                per_declaration_mb >= 1.0)
+        elif term_id == "pixel_only":
+            # The share alone, as section 5 states it: coverage from pixel
+            # stages only. `+gfx` is not this term's business -- it prints when
+            # any pixel pending exists at all, and section 5 permits a pixel
+            # share up to 0.20, which `m_compute` enforces -- so it is reported
+            # as a sample and stated in this record's detail, not judged here.
+            record = gate_term(
+                name, compute_share, 0.0, compute_share > 0.0,
+                "compute share %.4f, pixel share %.4f, marks unbounded %d"
+                % (compute_share, pixel_share, marks_unbounded))
         else:
-            # Pixel-only coverage whose marks have no ceiling: the journal
-            # would remove pieces whose cost cannot be bounded (section 5).
-            record = gate_term(name, compute_share, 0.0,
-                               compute_share > 0.0 and marks_unbounded == 0)
+            raise ReportError(
+                "the gate has no rule for term %r: the term table and its rules "
+                "have drifted apart" % term_id)
         terms[term_id] = record
 
     failed = [term_id for term_id, _ in GATE_TERMS if not terms[term_id]["ok"]]
@@ -776,7 +808,8 @@ def journal_gate(analysis):
             "p": p,
             "t": t_value,
             "f": f,
-            "f_pieces_window": statistics.median([n for _, n in records]),
+            "f_pieces_window": statistics.median(
+                [n for _, n in records[-CENSUS_WINDOW:]]),
             "d": d,
             "d_p10": d_p10,
             "u": u,
@@ -795,22 +828,28 @@ def journal_gate(analysis):
 def journal_gate_text(gate):
     lines = ["journal gate: %s (key %s)" % (gate["verdict"], gate["key"])]
     for record in gate["terms"].values():
-        lines.append(
+        line = (
             "  %s: value=%s threshold=%s %s"
             % (record["term"], number_text(record["value"]),
                number_text(record["threshold"]),
                "holds" if record["ok"] else "FAILED")
         )
+        if record.get("detail"):
+            line += " (" + record["detail"] + ")"
+        lines.append(line)
     samples = gate["samples"]
     lines.append(
-        "  samples: p=%s t=%s f=%s d=%s d_p10=%s u=%s m=%s"
+        "  samples: ticks=%s p=%s t=%s f=%s d=%s d_p10=%s u=%s m=%s"
         % tuple(number_text(samples[name]) for name in
-                ("p", "t", "f", "d", "d_p10", "u", "m")))
+                ("ticks", "p", "t", "f", "d", "d_p10", "u", "m")))
     lines.append("  failed: " + (", ".join(gate["failed"]) or "none"))
     lines.append(
         "  all inputs are the last %d accepted ticks (T and F: their own last "
         "%d); F = the traffic line's fetched MB a frame over the 64 KiB piece"
         % (CENSUS_WINDOW, CENSUS_WINDOW))
+    lines.append(
+        "  the key is the one with the most accepted prints in that window, "
+        "and `ticks` is how many it saw there")
     lines.append(
         "  F = 0 (no fetched piece on this key) makes p_f vacuous: it holds at "
         "any P, so read P and P/T beside it")
