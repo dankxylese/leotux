@@ -102,3 +102,89 @@ Risk to watch at that step: `stored_views()`'s `sort_unstable(); dedup()`
 becomes `merge_views`, so a shader with two stores through one descriptor now
 emits one entry with `sites = 2` — intended, and the tests above are what pin
 it.
+
+## Production step — `7a467cc4` (pushed; `7a467cc4` is the lane HEAD for this step)
+
+The RED the orchestrator measured at tests-only `c01d7999` / docs HEAD
+`6dacc1db`: store's 13 tests passed (the eight new ones among them) and
+`shader_cache::tests::the_entry_marker_moves_with_the_store_class` exited 101
+on the first assertion — `FORMAT` left `1275068419` (`0x4c000003`), right
+`1275068420` (`0x4c000004`) — so `MAGIC` was never reached. Logs:
+`run-dirs/review-gates/t008a/store.log`, `red-format.log`.
+
+What `7a467cc4` changes, and nothing else:
+
+- `emit/mod.rs`: `HostShader::stored_views` is
+  `Option<Vec<store::StoredView>>`; `stored_views()` computes the class once
+  per store instruction (`store::store_class(name)`, `OTHER` if unnamed) with
+  `sites: 1`, and ends in `store::merge_views(out)` where it ended in
+  `sort_unstable(); dedup()`.
+- `shader_cache.rs`: `FORMAT = 0x4c00_0004`, `MAGIC = b"VSL4"`; `encode`
+  writes the section through `store::put_views`, `decode` reads the entry's
+  remainder as words through `store::take_views` and refuses a section that is
+  not whole (`!rest.len().is_multiple_of(4)`, a `None` from `take_views`, or
+  words left over).
+- `pipeline.rs`: `Translated::stored` follows the field's type.
+- `draw.rs`: `may_write` and the two `stored:` parameters take
+  `Option<&[StoredView]>`; the predicate is character-for-character the old
+  one (`v.slot == slot && v.at.is_none_or(|at| at.abs_diff(dwords) < 8)`), the
+  class is never read.
+- `shader_cache::tests::an_entry_carries_the_store_class_and_sites`, added
+  here because it cannot fail before the section existed.
+
+No `TRANSLATOR_VERSION` bump: the DXIL and the binding scheme are unchanged;
+the cache key moves with `FORMAT`, so every shader is retranslated once.
+
+## Expected GREEN (not measured here; no build in this stage)
+
+    systemctl --user list-units 'gta6*' --state=active --no-legend   # must print nothing
+    cargo test -p victory-shader store              # 13, the eight unchanged
+    cargo test -p victory-gpu --lib --target x86_64-pc-windows-msvc \
+        the_entry_marker_moves_with_the_store_class an_entry_carries_the_store_class_and_sites
+    cargo test -p victory-gpu --lib --target x86_64-pc-windows-msvc translations_come_back_from_the_cache
+    cargo test --workspace --locked                 # the CI gate's shape
+
+`translations_come_back_from_the_cache` is the round-trip control: it writes
+and reads an entry through the new section (its shader has `stored_views:
+None`, so the `u32::MAX` shape is what it exercises).
+
+## Mutation controls (each must kill exactly the test named)
+
+| mutation | must fail |
+| --- | --- |
+| `FORMAT` back to `0x4c00_0003` | `the_entry_marker_moves_with_the_store_class` |
+| `MAGIC` back to `b"VSL3"` | the same test, second assertion (the round-trip test still passes: it writes and reads with the same marker) |
+| in `encode`, after `put_views`, `views_words[2] = 0` (class dropped) | `an_entry_carries_the_store_class_and_sites` only — the marker test cannot see it |
+| in `store::format_class`, `"dwordx4"` accepted as `TYPED` | `the_dword_family_is_the_only_covered_class` |
+| in `decode`, `Views::Known(views) => Some(views)` replaced by `=> Some(Vec::new())` | `an_entry_carries_the_store_class_and_sites` |
+| in `stored_views()`, `a.dynamic.is_none().then_some(dwords)` → `Some(dwords)` | no unit test; see the declaration control below |
+
+## Declaration control (no counter moved, and this is why)
+
+The `(slot, dword)` set `stored_views()` produces is unchanged: the two push
+sites carry the same expressions (`rp.slot`,
+`a.dynamic.is_none().then_some(dwords)`, `Some(0)` for `Source::Built`), and
+`merge_views` sorts by `(slot, at)` and collapses equal pairs — the same order
+and the same membership `sort_unstable`/`dedup` gave. `may_write` is the same
+predicate on the same fields, `narrow_declarations` and `write_skip` are
+untouched, and `CARD_KINDS[4]/[5]` (`draw.rs:4953`) therefore counts what it
+counted. A review can confirm this from `git diff 7a467cc4^ 7a467cc4` alone:
+the only changed expressions are the tuple→struct literal and the final merge.
+
+Emitted code: `lower.rs` is untouched and nothing in the lowering reads
+`emit::store`; `cargo test --workspace` plus the semantic suite
+(`python -I scripts/run_semantic_tests.py tests/semantic`, which compares
+`spirv-val`-valid output) are the controls, and no test's expected output is
+edited here.
+
+## Drift and open items
+
+- `decode`'s `HostShader` literal was re-indented (it was an 8-space block);
+  whitespace only.
+- A store whose descriptor the code picks among several leaves counts one
+  site at each view it may name, so `sites` errs high. That is the safe
+  direction for a mark-cost ceiling and is stated in `stored_views()`.
+- Sites are a static count per instruction, not per execution; the census's
+  ceiling multiplies by invocations later, in `cardcensus`, not here.
+- The full retranslation the `FORMAT` bump forces is one-time and expected;
+  it is not a regression to be timed.
