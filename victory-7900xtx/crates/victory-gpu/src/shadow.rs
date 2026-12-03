@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -118,6 +118,12 @@ pub(crate) struct Shadow {
     /// every refresh of every copy took (a frame asked about view memory
     /// some 1,500 times, on up to seven threads).
     pending_count: AtomicU64,
+    /// The generation of `pending`'s set: bumped under `pending`'s lock, and
+    /// only when the set actually changes, so that what a refresh run saw of
+    /// the set can be told from what a later point of use would find
+    /// (`t003-refresh-readiness.md` §4 and §10, R2). Nothing in production
+    /// reads it yet; a plan records it and a claim is refused when it moved.
+    pending_epoch: AtomicU32,
     /// With `VICTORY_WC_NO_BACK=1`: ranges shaders wrote and that were not
     /// copied back ([`crate::wc::no_back`]): title memory there is older
     /// than the copy for good, so a refresh that cannot tell what the CPU
@@ -4160,6 +4166,24 @@ impl Shadow {
         self.pending_count.store(pending.len() as u64, Ordering::Release);
     }
 
+    /// The copy's declared set changed (`pending`, under its lock): bumped here
+    /// and not for a declaration of a range the set already holds, because the
+    /// title declares the same ranges thousands of times a frame and an epoch
+    /// that moved with each would refuse every claim there is
+    /// (`t003-refresh-readiness.md` §10, R2).
+    fn declared_set_changed(&self) {
+        self.pending_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// The generation of the copy's declared set. A plan records it, and a
+    /// point of use refuses the plan's claim of the copy when it has moved since
+    /// (`t003-refresh-readiness.md` §10, R2). Nothing in production reads it
+    /// until T004's production stage does.
+    #[allow(dead_code)]
+    pub(crate) fn pending_epoch(&self) -> u32 {
+        self.pending_epoch.load(Ordering::Acquire)
+    }
+
     /// The whole-copied range holding `[from, to)` as the mirrored notes say
     /// it, without their lock: `Some(at)` for the asking after which it was
     /// taken whole, `None` if the mirror holds none for the span (the notes
@@ -4259,6 +4283,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_count: AtomicU64::new(0),
+            pending_epoch: AtomicU32::new(0),
             card_owned: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -4339,6 +4364,7 @@ impl Shadow {
         if self.card.is_some() {
             pending.push(range);
             self.held(&pending);
+            self.declared_set_changed();
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -4364,6 +4390,7 @@ impl Shadow {
         }
         pending.push(range);
         self.held(&pending);
+        self.declared_set_changed();
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -4648,11 +4675,18 @@ impl Shadow {
         }
         DONE_WITH[0].fetch_add(1, Ordering::SeqCst);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let was = pending.len();
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
             pending.retain(|r| free.binary_search(r).is_err());
         } else {
             pending.retain(|r| !ranges.contains(r));
+        }
+        // (Only a range that actually left moved the declared set: with the
+        // relay another submission may still hold it, and a set that did not
+        // change must not refuse a claim.)
+        if pending.len() != was {
+            self.declared_set_changed();
         }
         self.held(&pending);
         // (Under the lock: who finds a range gone finds this counted.)
@@ -5084,6 +5118,9 @@ impl Shadow {
     /// walk), for the per-range line (`crate::copystat::range`).
     pub(crate) fn update(&self, address: usize, len: usize) -> (usize, u64, u64) {
         let _census = crate::census::tag();
+        // (Test builds: how many updates of this copy are in the air at once.)
+        #[cfg(test)]
+        let _one_at_a_time = crate::shadow::overlap::enter(self);
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return (0, 0, 0);
@@ -9024,5 +9061,58 @@ mod replay_tests {
         println!(
             "T006 replay: gate=pass candidate_ns_per_refresh={candidate} limit_ns_per_refresh={GATE_NS} baseline_ns_per_refresh={baseline}"
         );
+    }
+}
+
+/// Test-only: how many `Shadow::update`s of one copy are in the air at once.
+///
+/// R3 (`t003-refresh-readiness.md` §10) forbids more than one: a copy's page
+/// notes are not re-entrant on one thread, and run27 froze on exactly that
+/// (`runs-hang.md`). `wide`'s wrapper cannot tell — it decrements its
+/// outstanding count after `job()` — so the count is measured here and the
+/// tests assert it; nothing in production compiles this module.
+#[cfg(test)]
+pub(crate) mod overlap {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use super::Shadow;
+
+    /// The most `Shadow::update`s of one copy that were ever in the air at the
+    /// same time.
+    static MOST: AtomicU32 = AtomicU32::new(0);
+
+    fn in_air() -> &'static Mutex<std::collections::HashMap<usize, u32>> {
+        static IN_AIR: OnceLock<Mutex<std::collections::HashMap<usize, u32>>> = OnceLock::new();
+        IN_AIR.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Counts this update of `copy` in; the guard counts it out, however the
+    /// update ends.
+    pub(crate) struct InAir(usize);
+
+    /// Counts one `Shadow::update` of `copy` in.
+    pub(crate) fn enter(copy: &Shadow) -> InAir {
+        let key = std::ptr::from_ref(copy) as usize;
+        let mut now = in_air().lock().unwrap_or_else(|e| e.into_inner());
+        let count = now.entry(key).or_insert(0);
+        *count += 1;
+        MOST.fetch_max(*count, Ordering::Relaxed);
+        InAir(key)
+    }
+
+    impl Drop for InAir {
+        fn drop(&mut self) {
+            let mut now = in_air().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = now.get_mut(&self.0) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// The most updates of one copy that were ever in the air at once (R3: at
+    /// most one).
+    pub(crate) fn most() -> u32 {
+        MOST.load(Ordering::Relaxed)
     }
 }

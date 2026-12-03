@@ -4395,6 +4395,11 @@ mod card_steps;
 pub(crate) mod indirects;
 mod panel;
 mod place;
+/// The refreshes ahead of a submission's steps (`t003-refresh-readiness.md`
+/// §6, §7, §10 R1–R6, §11): T004's tests-ready seam, with no production call
+/// site until the production stage fills it in.
+#[allow(dead_code)]
+mod plan;
 pub(crate) mod rec;
 mod send;
 mod upq;
@@ -9022,7 +9027,7 @@ mod wide_refresh_tests {
 /// dropped one leaves the copy stale on the card (R4). Runs are disjoint and
 /// in address order by construction (R5).
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
-struct Runs(Vec<(usize, usize)>);
+pub(crate) struct Runs(Vec<(usize, usize)>);
 
 impl Runs {
     /// Two runs closer than this are one: 64 KiB, the unit a protection and a
@@ -9179,6 +9184,16 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// This submission's plan of refreshes ahead of its steps
+    /// ([`plan::Plan`]): `None` on the inline path and while no plan is in the
+    /// air. **The tests-ready seam (T004)** holds it, and nothing reads it yet;
+    /// the production stage resolves the planned copies here — before a flush
+    /// takes the journal's read guard (`flush_all`) — and joins whatever the
+    /// walk did not reach (`Batch::resolve_all`; `t003-refresh-readiness.md`
+    /// §10 R1, §11.2). No production reader yet: the tests set it, and the
+    /// production stage reads it.
+    #[allow(dead_code)]
+    plan: Option<std::sync::Arc<plan::Plan>>,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -12949,6 +12964,7 @@ mod refresh_tests {
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
     }
+
 }
 
 #[cfg(test)]
