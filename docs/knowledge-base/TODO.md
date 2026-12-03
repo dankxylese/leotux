@@ -645,8 +645,10 @@ checker's ~12 s at-rest look holding the submission lock. Record:
 performance.jsonl `run106-t017-fetch1-run2` and the queue's COMPLETE section.
 The launcher's defaults (`RELAY=2`, `RELAY_COPY=1`) were in force for run102, so
 run105-review's "RELAY_COPY unset" is corrected in the record. The next
-one-factor discriminator is `VICTORY_RELAY=0` on the same binary, with its own
-conditions and green light. The instrument/population design is
+one-factor discriminator is `VICTORY_RELAY=0` on the same binary: its
+conditions are written and reviewed (`run-dirs/leotux-t017/conditions-relay0.txt`,
+four verdicts, the last PASS WITH NOTES with cosmetic notes only) and it is
+queued as run108-t017-relay0 awaiting the owner's explicit green light. The instrument/population design is
 `run-dirs/fleet/run102-instrument-design.md`; its arm is run107, not yet built
 or queued.
 
