@@ -124,6 +124,91 @@ fn started() -> bool {
     *STARTED.get_or_init(|| std::thread::Builder::new().name("victory-beside".into()).spawn(serve).is_ok())
 }
 
+/// The plan worker's queue: one deep, and a plan is outstanding from the spawn
+/// until its worker has run it — including the one popped and running, which an
+/// empty queue would not show (`t003-refresh-readiness.md` §11.1).
+struct Planned {
+    jobs: Mutex<VecDeque<Arc<super::plan::Plan>>>,
+    more: Condvar,
+    /// How many, for [`spin`].
+    there: AtomicUsize,
+}
+
+static PLAN: Planned = Planned {
+    jobs: Mutex::new(VecDeque::new()),
+    more: Condvar::new(),
+    there: AtomicUsize::new(0),
+};
+
+/// The plan of the submission before, weakly: held only so that [`spawn_plan`]
+/// can see whether that one's work is over. A second plan while a previous
+/// one's runs may still be in the air would be a second `Shadow::update` of a
+/// copy, which R3 forbids (`t003-refresh-readiness.md` §10, §11.1). Weak, so
+/// that a plan the submission let go is not kept alive here (its copies would
+/// not be evictable — §8).
+static LAST: Mutex<Option<std::sync::Weak<super::plan::Plan>>> = Mutex::new(None);
+
+/// The plan worker: a thread of its own, not the kept one — the kept thread
+/// serves the asking and the snapshots, and a plan queued behind them would
+/// move the wait it removes to `snapping.end()` (§11.1).
+fn serve_plan() {
+    crate::cores::keep_on_fast_cores("victory-plan");
+    loop {
+        let job = {
+            spin(|| PLAN.there.load(Ordering::Acquire) > 0);
+            let mut jobs = lock(&PLAN.jobs);
+            loop {
+                if let Some(job) = jobs.pop_front() {
+                    PLAN.there.fetch_sub(1, Ordering::AcqRel);
+                    break job;
+                }
+                jobs = PLAN.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let _working = crate::timeline::span("the plan ahead of a submission's steps");
+        // (The plan's own guards are inside `run`; this is the bookkeeping
+        // around them going, and nothing of the plan may be used after it.)
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
+        if ran.is_err() {
+            crate::host::fail(format_args!("the plan worker's plan ended in a panic"));
+        }
+    }
+}
+
+/// Whether the plan worker is there (made at the first call).
+fn plan_worker() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| std::thread::Builder::new().name("victory-plan".into()).spawn(serve_plan).is_ok())
+}
+
+/// Hands a submission's plan to the plan worker — or runs it here and now if the
+/// thread could not be made, as [`begin`] does (§9).
+///
+/// A plan whose predecessor is still queued or running would be a second
+/// `Shadow::update` of a copy (§10, R3): a `debug_assert`, and `fail(..)` in
+/// release. A submission's own `resolve_all` joins every slot before it returns,
+/// so a live predecessor here is a bug, not a race.
+pub(super) fn spawn_plan(plan: Option<Arc<super::plan::Plan>>) {
+    let Some(plan) = plan else {
+        return;
+    };
+    let previous = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(Arc::downgrade(&plan));
+    if let Some(previous) = previous.and_then(|previous| previous.upgrade())
+        && matches!(previous.state(), super::plan::PlanState::Queued | super::plan::PlanState::Running)
+    {
+        debug_assert!(false, "a second plan while one is still in the air: two updates of one copy (§10, R3)");
+        crate::host::fail(format_args!("a second plan was spawned while one was still in the air: two updates of one copy"));
+    }
+    if plan_worker() {
+        lock(&PLAN.jobs).push_back(plan);
+        PLAN.there.fetch_add(1, Ordering::AcqRel);
+        PLAN.more.notify_one();
+    } else {
+        // (No thread: the plan is run where it was spawned, as `begin` does.)
+        plan.run();
+    }
+}
+
 /// What is lent to the kept thread for the length of a piece of work.
 struct Lent<F>(F);
 

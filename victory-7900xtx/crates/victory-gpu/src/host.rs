@@ -4396,8 +4396,11 @@ pub(crate) mod indirects;
 mod panel;
 mod place;
 /// The refreshes ahead of a submission's steps (`t003-refresh-readiness.md`
-/// §6, §7, §10 R1–R6, §11): T004's tests-ready seam, with no production call
-/// site until the production stage fills it in.
+/// §6, §7, §10 R1–R6, §11): one slot a copy, one job a slot, a join and a
+/// claim a copy. Made by [`Batch::refresh_ahead_plan`], run by the
+/// `victory-plan` thread ([`beside::spawn_plan`]), resolved at each point of
+/// use by [`Batch::resolve`] and at the end of the walk by
+/// [`Batch::resolve_all`].
 #[allow(dead_code)]
 mod plan;
 pub(crate) mod rec;
@@ -6537,6 +6540,9 @@ impl Host {
         // asking ([`refresh_beside`]); and as many declared ranges as were
         // done with before they were begun.
         let mut refreshing = None;
+        // (Whether this submission's refreshes ahead went to a plan — even one
+        // with nothing due, which is no inline pass either.)
+        let mut planned = false;
         let mut done_with = [0; 2];
         let mut stale_settled = false;
         let refresh_beside = refresh_beside();
@@ -6597,7 +6603,16 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            if behind && refresh_beside && (refresh_front() || ahead_of_writes()) {
+            if behind && refresh_beside && ahead_of_writes() && !refresh_front() {
+                // (§11.1, §11.2 step 1: the planning half only — it touches no
+                // copy and writes no memo; the work is the `victory-plan`
+                // thread's, and each copy is joined at its own point of use.)
+                done_with[0] = crate::shadow::ranges_done_with()[1];
+                let plan = batch.refresh_ahead_plan(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+                batch.plan = plan.clone();
+                beside::spawn_plan(plan);
+                planned = true;
+            } else if behind && refresh_beside && (refresh_front() || ahead_of_writes()) {
                 done_with[0] = crate::shadow::ranges_done_with()[1];
                 let (batch, parts, own) = (&mut batch, &parts[..], own.as_ref());
                 // SAFETY: ended below, before the batch, the lists or the
@@ -6619,6 +6634,13 @@ impl Host {
             done_with[1] = crate::shadow::ranges_done_with()[0];
             if !stale.is_empty() {
                 // What is refreshed is refreshed again behind the flights.
+                if batch.void_and_join_plan() {
+                    // (A plan still in the air is voided and joined first: the
+                    // settle below lands title memory no in-flight asking can
+                    // see, and the inline pass must not run beside a live plan
+                    // — §10, R1; §11.2 step 4.)
+                    stale_settled = true;
+                }
                 if let Some(refreshing) = refreshing.take() {
                     let _took = refreshing.end();
                     #[cfg(feature = "diagnostics")]
@@ -6663,14 +6685,25 @@ impl Host {
         // now it is gone for both. So too behind a wait for flights.
         let again = match beside_done {
             Some(()) => (done_with[1] != done_with[0]).then_some(false),
+            // (A plan still live: a declared range that left a copy while its
+            // slots ran is the early redo the beside path takes too — §11.2
+            // step 6. The epoch at each point of use is what makes the design
+            // safe; this keeps the redo and its diagnostic.)
+            None if batch.plan.is_some() => (done_with[1] != done_with[0]).then_some(true),
             None => stale_settled.then_some(true),
         };
         if let Some(textures) = again {
             #[cfg(feature = "diagnostics")]
             BESIDE[5].fetch_add(1, Ordering::Relaxed);
+            // (§11.2 step 6: the inline pass below runs only after the plan is
+            // voided and joined — a void cannot cancel a run already in the air.)
+            batch.void_and_join_plan();
             batch.again(textures);
         }
-        if beside_done.is_none() || again.is_some() {
+        // (The plan path has no inline pass beside it: its copies are joined at
+        // their own points of use and at the net — §11.2 step 7. One with
+        // nothing to do has nothing to redo either.)
+        if batch.plan.is_none() && (again.is_some() || (!planned && beside_done.is_none())) {
             batch.ahead_of_steps(runs, &parts, own.as_ref());
         }
         stage.next("submit: the lists' steps");
@@ -6695,6 +6728,10 @@ impl Host {
         }
         batch.fill();
         stage.next("submit: the last refreshes");
+        // (The net: §11.2 step 9. It joins any planned copy the walk did not
+        // reach — by construction none, and the count must be 0.)
+        let netted = batch.resolve_all();
+        debug_assert_eq!(netted, 0, "a plan outlived the walk: {netted} copies were joined at the net");
         batch.flush();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
@@ -8829,7 +8866,30 @@ impl Split {
 /// the submitting thread's work spread over threads (`crate::shadow::wide`):
 /// how often, and the nanoseconds it stood until the others were done.
 #[cfg(feature = "diagnostics")]
-static BESIDE: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+static BESIDE: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+
+/// Counts a plan's work into BESIDE: the refreshes ahead of the steps
+/// (§11.5's **occupancy**), as the beside thread counts its own.
+pub(crate) fn plan_work(ns: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        BESIDE[3].fetch_add(ns, Ordering::Relaxed);
+        BESIDE[4].fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = ns;
+}
+
+/// The plan's numbers since the last frame-rate line, in BESIDE's tail
+/// (§11.5): 0 copies planned, 1 claimed, 2 refused (a declared range left),
+/// 3 failed; 4 joined at a point of use, 5 joined by the net (must be 0);
+/// 6 waits and 7 their nanoseconds; 8 runs still to do at a first join.
+pub(crate) fn plan_count(i: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
+    BESIDE[11 + i].fetch_add(n, Ordering::Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (i, n);
+}
 
 /// Counts a submission's spreads into [`BESIDE`] when it is over: what
 /// `crate::shadow::wide_waited` said when it began.
@@ -8867,7 +8927,8 @@ fn split_line(frames: f64) {
          a landing (VICTORY_ASK_BESIDE), {:.1} ms of refreshes ahead of the steps for {:.1}, {:.1} done again \
          (VICTORY_REFRESH_BESIDE), {:.1} ms of snapshots for {:.1} (VICTORY_SNAPSHOTS_BESIDE); that thread began {:.1} of its {:.1} \
          pieces of work itself, and the submitting thread was {:.1} ms at the ends of the last two kinds; it stood {:.1} ms at the \
-         ends of {:.0} spreads of its work over threads",
+         ends of {:.0} spreads of its work over threads; the plan ahead of the steps: {:.0} copies planned, {:.0} claimed ({:.0} joined at a \
+         use), {:.0} refused, {:.0} failed; waited for {:.0} times, {:.1} ms; {:.0} runs still to do at a first join; the net joined {:.0}",
         ms[0],
         ms[8],
         ms[1],
@@ -8904,6 +8965,15 @@ fn split_line(frames: f64) {
         b[8] / 1e6,
         b[10] / 1e6,
         b[9],
+        b[11],
+        b[12],
+        b[15],
+        b[13],
+        b[14],
+        b[17],
+        b[18] / 1e6,
+        b[19],
+        b[16],
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
@@ -9068,6 +9138,13 @@ impl Runs {
         self.0.iter().any(|&(a, b)| a <= from && to <= b)
     }
 
+    /// Keeps what a standing claim of a plan does not cover (§10, R1): a run is
+    /// dropped only when one of the claim's runs holds it whole, so a span in
+    /// the gap between two of them is still refreshed.
+    fn drop_claimed(&mut self, claim: &Runs) {
+        self.0.retain(|&(from, to)| !claim.holds(from, to));
+    }
+
     /// `[from, to)` **was** refreshed whole, for the memo of what was done
     /// ahead of the steps ([`Batch::ahead`]): kept exactly, joined only with a
     /// run it touches, never with one across a gap — what lies between two
@@ -9186,13 +9263,9 @@ struct Batch {
     front: bool,
     /// This submission's plan of refreshes ahead of its steps
     /// ([`plan::Plan`]): `None` on the inline path and while no plan is in the
-    /// air. **The tests-ready seam (T004)** holds it, and nothing reads it yet;
-    /// the production stage resolves the planned copies here — before a flush
-    /// takes the journal's read guard (`flush_all`) — and joins whatever the
-    /// walk did not reach (`Batch::resolve_all`; `t003-refresh-readiness.md`
-    /// §10 R1, §11.2). No production reader yet: the tests set it, and the
-    /// production stage reads it.
-    #[allow(dead_code)]
+    /// air. Resolved at every point of use ([`Batch::resolve`]) — before a
+    /// flush takes the journal's read guard — and at the end of the walk
+    /// ([`Batch::resolve_all`]; `t003-refresh-readiness.md` §10 R1, §11.2).
     plan: Option<std::sync::Arc<plan::Plan>>,
 }
 
@@ -9771,8 +9844,10 @@ impl Batch {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         // (The same copy asked for the same span as a moment ago, and held it
         // then: `last_ahead` is only set on a hit, and cleared whenever
-        // `ahead` changes.)
-        if self.last_ahead == (key, address, end) {
+        // `ahead` changes. It is the inline path's cache and cannot see a
+        // plan's slots, so on the plan path a hit could skip a run still in the
+        // air — §10 R1's table.)
+        if self.plan.is_none() && self.last_ahead == (key, address, end) {
             return;
         }
         // (Refreshed ahead already: one of its runs holds the span.)
@@ -9796,6 +9871,9 @@ impl Batch {
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        // R1–R2: the copy's whole slot is joined and its claim resolved before
+        // anything of it is refreshed, declared, snapshotted or read (§10).
+        self.resolve(shadow);
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
@@ -9812,6 +9890,10 @@ impl Batch {
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
+        }
+        if runs.is_empty() {
+            // (Everything the copy asked for was refreshed ahead and claimed.)
+            return;
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -9874,6 +9956,10 @@ impl Batch {
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
+        // R4: a title write voids every claim of the plan — and a void is
+        // paired with a join, before anything of the plan is touched again
+        // (§10, R1; §11.2 step 6).
+        self.void_and_join_plan();
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
@@ -10117,6 +10203,110 @@ impl Batch {
         }
     }
 
+    /// The planning half of [`Batch::refresh_ahead`] for the plan path
+    /// (`t003-refresh-readiness.md` §11.1): the copies the submission's shaders
+    /// write, one slot each with the runs [`written_spans`] gives them. It
+    /// touches no copy and writes no memo: the work is the plan worker's and the
+    /// claims are the slots' (§11.3).
+    fn refresh_ahead_plan(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) -> Option<std::sync::Arc<plan::Plan>> {
+        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+        let mut touches = Vec::new();
+        'steps: for list in runs {
+            for (i, step) in list.deferred().copies.iter().enumerate() {
+                touches.push(match step {
+                    Step::Refresh(shadow, at, len) => {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        copies.entry(key).or_insert_with(|| shadow.clone());
+                        Touch::Refresh(key, *at, *at + *len)
+                    }
+                    Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
+                    Step::Copy(..) if taken(list, i) => Touch::Nothing,
+                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
+                    _ => Touch::Nothing,
+                });
+            }
+        }
+        let due: Vec<_> = written_spans(touches.into_iter())
+            .into_iter()
+            .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
+            .collect();
+        if due.is_empty() {
+            return None;
+        }
+        // (One job a copy, its runs in address order: `runs-hang.md`.)
+        Some(plan::Plan::of(Self::by_copy(due)))
+    }
+
+    /// R1–R2 at a point of use of `shadow`: joins its slot of this submission's
+    /// plan — the copy's **whole** slot, never a prefix of it — fails loudly
+    /// when the plan failed (a copy whose notes were raised for bytes it did not
+    /// take cannot be repaired by a plain update, t003 §5 fact 2), and drops
+    /// from `refreshes` the runs a standing claim covers.
+    fn resolve(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> plan::Resolved {
+        let Some(plan) = self.plan.clone() else {
+            return plan::Resolved::Absent;
+        };
+        let resolved = plan.resolve(shadow);
+        if plan.state() == plan::PlanState::Failed {
+            // (The submission fails rather than read a copy that may be short
+            // of what a run was to take: §9's panic row, R6.)
+            fail(format_args!(
+                "a plan's run panicked: {:#x} may hold notes for bytes it did not take",
+                std::sync::Arc::as_ptr(shadow) as usize
+            ));
+        }
+        if resolved == plan::Resolved::Claimed {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let at = self.index.get(&key).copied();
+            if let (Some(at), Some(slot)) = (at, plan.slot(shadow)) {
+                let claim = slot.runs().clone();
+                self.refreshes[at].1.drop_claimed(&claim);
+            }
+        }
+        resolved
+    }
+
+    /// Resolves every copy still queued in `refreshes` (§10, R1). Called before
+    /// `flush_all`, whose journal read guard must not span a resolution: the
+    /// journal is one `RwLock`, and a resolution's update asks for its write lock.
+    fn resolve_planned(&mut self) {
+        if self.plan.is_none() {
+            return;
+        }
+        for at in 0..self.refreshes.len() {
+            let shadow = self.refreshes[at].0.clone();
+            let _ = self.resolve(&shadow);
+        }
+    }
+
+    /// The net: joins every planned copy no point of use reached and applies its
+    /// claim, so that no plan outlives its submission (§11.2 step 9). The count
+    /// is the diagnostic the submission asserts 0.
+    fn resolve_all(&mut self) -> usize {
+        let Some(plan) = self.plan.clone() else {
+            return 0;
+        };
+        let netted = plan.resolve_all();
+        if plan.state() == plan::PlanState::Failed {
+            fail(format_args!("a plan's run panicked: the submission's copies are not all it would use"));
+        }
+        self.resolve_planned();
+        netted
+    }
+
+    /// Voids and joins this submission's plan if it has one: title memory was
+    /// written, or the spread is redone, and nothing of the plan may be left in
+    /// the air (§10, R1 and R4; §11.2 steps 4 and 6).
+    fn void_and_join_plan(&mut self) -> bool {
+        match self.plan.take() {
+            Some(plan) => {
+                plan.void_and_join();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The fills noted are done.
     fn fill(&mut self) {
         // Below this many the threads cost more than they save.
@@ -10162,6 +10352,9 @@ impl Batch {
 
     fn flush(&mut self) {
         self.refresh_textures();
+        // (§10 R1: every planned copy still queued is resolved here — before
+        // `flush_all` takes the journal's read guard, never inside it.)
+        self.resolve_planned();
         self.index.clear();
         if self.refreshes.is_empty() {
             return;

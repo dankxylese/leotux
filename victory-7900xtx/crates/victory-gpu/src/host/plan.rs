@@ -3,36 +3,35 @@
 //! use that joins the copy's whole slot before it claims anything
 //! (`docs/knowledge-base/t003-refresh-readiness.md` §6, §7, §10 R1–R6, §11).
 //!
-//! **The tests-ready seam (T004).** This file is the contract the production
-//! stage fills in: the types, the fields and the signatures the tests and the
-//! safety argument name. Nothing outside `#[cfg(test)]` makes a `Plan` or calls
-//! one, and every operation that would change what a copy holds panics with
-//! `todo!` until then — so no submission's behaviour changes because of it. It
-//! is committed on its own (`parallel-development.md`, step 1) so the tests
-//! that name these operations can be read and measured as RED before any of it
-//! is real.
+//! The plan is made by `Batch::refresh_ahead_plan` (the planning half of
+//! `Batch::refresh_ahead`: it touches no copy and writes no memo), run by the
+//! `victory-plan` thread (`host/beside.rs`), and resolved at each point of use
+//! by `Batch::resolve` — the flush of one copy, the flush of all, or the
+//! end-of-walk net (`Batch::resolve_all`).
 //!
-//! What the production stage must make of them, in the design's words:
-//!
-//! - [`Plan::run`] — `Running`, then one `wide_each` number a slot: the slot's
-//!   runs in order, each behind its own `catch_unwind`, a release-store of the
-//!   slot's `done` and a wake of the waiters after each run; then `Done`, or
-//!   `Failed` for the slots that had not finished (§11.1; §9's panic rows). It
-//!   must consult `gate::at` before each run — in test builds only — or the
-//!   gate's tests never see their run.
-//! - [`Plan::resolve`] — join `shadow`'s **whole** slot (§10, R1), then put the
-//!   copy's `pending_epoch` against the slot's: `Claimed` or `Refused` (§10,
-//!   R2). A joiner of a plan nobody began runs it where it stands (§9).
-//! - [`Plan::resolve_all`] — the same for every slot no point of use reached,
-//!   and counts them (§11.2 step 9).
-//! - [`Plan::void_and_join`] — `Voided`, and every run of every slot over before
-//!   it returns: a void cannot cancel work already running (§10, R1).
+//! - **Publication is per run:** a slot's `done` is release-stored after each
+//!   run returns, and every waiter is woken then (§6).
+//! - **Consumption is per copy:** a point of use joins the copy's **whole**
+//!   slot, never a prefix of it (§10, R1) — slots run on several threads, and a
+//!   second `Shadow::update` of one copy must never be in the air (§10, R3;
+//!   run27's freeze, `runs-hang.md`).
+//! - **A departure is repaired, not validated:** each slot records the copy's
+//!   `pending_epoch` when the plan is made; a point of use that finds it moved
+//!   claims nothing, and the caller's plain `Shadow::update` copies the bytes
+//!   the landing left (§10, R2).
+//! - **A run that panics fails the plan,** and the submission fails loudly
+//!   rather than use a copy whose notes may have been raised for bytes it did
+//!   not take (§5, fact 2; §9).
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use super::Runs;
 use crate::shadow::Shadow;
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// What a plan is doing (§11.1: `Queued | Running | Done | Failed | Voided`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,12 +56,31 @@ pub(crate) enum Resolved {
     /// Every run of the copy is over and its declared set did not move since
     /// the plan: the spans `Runs::holds` covers were refreshed ahead.
     Claimed,
-    /// The copy's declared set moved since the plan: claim nothing of it, and
-    /// let the caller's plain `Shadow::update` repair the spans that moved
-    /// (§10, R2).
+    /// The copy's declared set moved since the plan, or a run of it did not
+    /// finish: claim nothing of it, and let the caller's plain
+    /// `Shadow::update` refresh its spans (§10, R2).
     Refused,
     /// The plan holds no run of the copy.
     Absent,
+}
+
+impl Resolved {
+    /// The slot's record of this answer (0: not resolved yet).
+    fn code(self) -> u8 {
+        match self {
+            Resolved::Claimed => 1,
+            Resolved::Refused => 2,
+            Resolved::Absent => 0,
+        }
+    }
+
+    fn of(code: u8) -> Resolved {
+        match code {
+            1 => Resolved::Claimed,
+            2 => Resolved::Refused,
+            _ => Resolved::Absent,
+        }
+    }
 }
 
 /// One copy's runs in a plan: the unit of publication (§6) and of a claim.
@@ -77,6 +95,9 @@ pub(crate) struct Slot {
     /// The copy's `pending_epoch` when the plan was made (§10, R2): the run
     /// describes the copy it ran on only while this still matches.
     pending_epoch: u32,
+    /// What this slot's point of use decided, once: a second use is answered as
+    /// the first was, and the net counts only the slots nothing reached.
+    resolved: AtomicU8,
 }
 
 impl Slot {
@@ -99,6 +120,11 @@ impl Slot {
     pub(crate) fn pending_epoch(&self) -> u32 {
         self.pending_epoch
     }
+
+    /// Every run of the copy is over.
+    fn complete(&self) -> bool {
+        self.done() as usize >= self.runs.0.len()
+    }
 }
 
 /// A submission's refreshes ahead of its steps: one slot a copy, one job a
@@ -107,10 +133,15 @@ pub(crate) struct Plan {
     /// One slot a copy, in the order `Batch::by_copy` gives them: that of each
     /// copy's first touch.
     slots: Vec<Slot>,
+    /// Each copy (by `Arc` address) to its slot: a submission's steps ask for
+    /// a copy thousands of times, and a plan holds the copies its shaders
+    /// write.
+    at: super::ByCopy<u32>,
     state: Mutex<PlanState>,
     /// Signalled when a slot's run completes and when the plan ends: a waiter
     /// that joined a slot is woken by either, and a failed plan wakes every
-    /// waiter (§9).
+    /// waiter (§9). Always told with `state`'s lock held, so a waiter that
+    /// looked and found its slot unfinished cannot miss the wake.
     ended: Condvar,
 }
 
@@ -119,24 +150,24 @@ impl Plan {
     /// as `Batch::by_copy` gives them: two slots of one copy would be two
     /// `Shadow::update`s of it, which R3 forbids (§7).
     pub(crate) fn of(entries: Vec<(Arc<Shadow>, Runs)>) -> Arc<Plan> {
-        debug_assert!(
-            {
-                let mut keys: Vec<usize> = entries.iter().map(|(shadow, _)| Arc::as_ptr(shadow) as usize).collect();
-                keys.sort_unstable();
-                keys.windows(2).all(|pair| pair[0] != pair[1])
-            },
-            "a plan holds one slot a copy (§7, R3)"
-        );
+        let mut at: super::ByCopy<u32> = super::ByCopy::default();
+        for (i, (shadow, _)) in entries.iter().enumerate() {
+            let fresh = at.insert(Arc::as_ptr(shadow) as usize, i as u32).is_none();
+            debug_assert!(fresh, "a plan holds one slot a copy (§7, R3)");
+        }
+        crate::host::plan_count(0, entries.len() as u64);
         Arc::new(Plan {
             slots: entries
                 .into_iter()
                 .map(|(shadow, runs)| Slot {
                     pending_epoch: shadow.pending_epoch(),
                     done: AtomicU32::new(0),
+                    resolved: AtomicU8::new(0),
                     shadow,
                     runs,
                 })
                 .collect(),
+            at,
             state: Mutex::new(PlanState::Queued),
             ended: Condvar::new(),
         })
@@ -149,12 +180,12 @@ impl Plan {
 
     /// What the plan is doing.
     pub(crate) fn state(&self) -> PlanState {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+        *lock(&self.state)
     }
 
     /// The slot of `shadow`, if the plan holds one.
     pub(crate) fn slot(&self, shadow: &Arc<Shadow>) -> Option<&Slot> {
-        self.slots.iter().find(|slot| Arc::ptr_eq(&slot.shadow, shadow))
+        self.at.get(&(Arc::as_ptr(shadow) as usize)).map(|&i| &self.slots[i as usize])
     }
 
     /// Runs of `shadow`'s slot that have completed, if the plan holds one.
@@ -164,39 +195,204 @@ impl Plan {
 
     /// Does the plan's work: each slot's runs in order, one number a slot on
     /// `crate::shadow::wide_each`, each run behind its own `catch_unwind` so a
-    /// panicking run fails its slot and wakes every waiter instead of hanging
+    /// panicking run fails the plan and wakes every waiter instead of hanging
     /// the joiner (§9); `Running`, then `Done` or `Failed`.
+    ///
+    /// Called by the plan worker, or where a plan nobody began is joined (§9);
+    /// only the caller that moved `Queued` to `Running` does the work.
     pub(crate) fn run(&self) {
-        todo!("T004 production: run the plan's slots over wide_each, per-run catch_unwind (t003-refresh-readiness.md §11.1)")
+        {
+            let mut state = lock(&self.state);
+            if *state != PlanState::Queued {
+                return;
+            }
+            *state = PlanState::Running;
+        }
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let started = std::time::Instant::now();
+        let before = crate::host::PREPARING[0].load(Ordering::Relaxed);
+        // SAFETY: the caller holds an `Arc<Plan>` for the length of this call
+        // (the worker's queue and its local, `Batch.plan`, or the thread that
+        // joined it), and `wide_each` returns only when every number it handed
+        // out is done — so nothing dereferences the pointer after this returns.
+        // One number is one slot, and a slot's runs are one job: nothing here
+        // touches one copy twice at once (§7, R3).
+        #[derive(Clone, Copy)]
+        struct Me(*const Plan);
+        unsafe impl Send for Me {}
+        unsafe impl Sync for Me {}
+        let me = Me(std::ptr::from_ref(self));
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::shadow::wide_each(self.slots.len(), move |i| {
+                // SAFETY: as above; `i` is below `slots.len()`.
+                unsafe { &*me.0 }.slot_runs(i);
+            });
+        }));
+        #[cfg(feature = "diagnostics")]
+        crate::host::plan_work(began.elapsed().as_nanos() as u64);
+        // (The slots' updates counted their own time, across threads: what is
+        // counted here is the wall time the plan took, as `Batch::refresh_ahead`
+        // does for its spread — the frame line's refresh term is one thread's.)
+        let took = started.elapsed();
+        let summed = crate::host::PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
+        crate::host::PREPARING[0].fetch_sub(summed.saturating_sub(took.as_micros() as u64), Ordering::Relaxed);
+        let mut state = lock(&self.state);
+        if ran.is_err() {
+            // (The plan's own bookkeeping went: nothing of it may be claimed.)
+            *state = PlanState::Failed;
+            crate::host::plan_count(3, 1);
+        } else if *state == PlanState::Running {
+            *state = PlanState::Done;
+        }
+        self.ended.notify_all();
     }
 
-    /// Joins `shadow`'s whole slot and resolves its claim (§10, R1–R2): every
+    /// One slot's runs, in order, on the thread that took the slot's number: a
+    /// run that panics fails the plan — there is nothing to be claimed of a copy
+    /// whose notes may have been raised for bytes it did not take (§5, fact 2) —
+    /// and stops the slot's later runs.
+    fn slot_runs(&self, i: usize) {
+        let slot = &self.slots[i];
+        for (n, (from, to)) in slot.runs.iter().enumerate() {
+            if *lock(&self.state) != PlanState::Running {
+                return;
+            }
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // (Test builds: a test may hold this run, or make it panic.)
+                #[cfg(test)]
+                gate::at(slot, n);
+                super::Batch::update(&slot.shadow, from, to);
+            }));
+            if ran.is_err() {
+                *lock(&self.state) = PlanState::Failed;
+                crate::host::plan_count(3, 1);
+                self.tell();
+                return;
+            }
+            slot.done.store((n + 1) as u32, Ordering::Release);
+            self.tell();
+        }
+    }
+
+    /// Wakes every waiter: taken with `state`'s lock, so a waiter that looked
+    /// and found the slot unfinished cannot miss it.
+    fn tell(&self) {
+        let _state = lock(&self.state);
+        self.ended.notify_all();
+    }
+
+    /// Joins `shadow`'s **whole** slot (§10, R1) and resolves its claim: every
     /// run of the copy has finished or failed first — never only the runs the
     /// caller needs — and then the copy's declared set's generation decides
-    /// between `Claimed` and `Refused`.
+    /// between `Claimed` and `Refused` (§10, R2).
     pub(crate) fn resolve(&self, shadow: &Arc<Shadow>) -> Resolved {
-        let _ = shadow;
-        todo!("T004 production: join the copy's whole slot, then claim or refuse it (t003-refresh-readiness.md §10, R1–R2)")
+        let Some(&i) = self.at.get(&(Arc::as_ptr(shadow) as usize)) else {
+            return Resolved::Absent;
+        };
+        let i = i as usize;
+        let recorded = self.slots[i].resolved.load(Ordering::Acquire);
+        if recorded != 0 {
+            // (A second use of the copy is answered as the first was.)
+            return Resolved::of(recorded);
+        }
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let left = (self.slots[i].runs.0.len() as u32).saturating_sub(self.slots[i].done());
+        self.join(i);
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::host::plan_count(6, 1);
+            crate::host::plan_count(7, began.elapsed().as_nanos() as u64);
+            if left != 0 {
+                // (The runs still to do when a caller first resolved the copy:
+                // how much of the plan's work a use really had to wait for.)
+                crate::host::plan_count(8, left as u64);
+            }
+        }
+        let slot = &self.slots[i];
+        let resolved = if slot.complete() && shadow.pending_epoch() == slot.pending_epoch {
+            Resolved::Claimed
+        } else {
+            Resolved::Refused
+        };
+        slot.resolved.store(resolved.code(), Ordering::Release);
+        crate::host::plan_count(4, 1);
+        crate::host::plan_count(resolved.code() as usize, 1);
+        resolved
     }
 
-    /// Joins every slot no point of use reached and returns how many it joined:
-    /// the net that keeps a plan from outliving its submission (§11.2 step 9).
-    /// On a normal submission this is 0, and the production stage asserts it.
+    /// Waits until `i`'s runs are all over, the plan ended, or its work is done:
+    /// a plan nobody began is run where it is joined (§9).
+    fn join(&self, i: usize) {
+        let mut state = lock(&self.state);
+        loop {
+            if self.slots[i].complete() || matches!(*state, PlanState::Done | PlanState::Failed | PlanState::Voided) {
+                return;
+            }
+            if *state == PlanState::Queued {
+                drop(state);
+                self.run();
+                state = lock(&self.state);
+                continue;
+            }
+            state = self.ended.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Joins every slot no point of use reached and returns how many: the net
+    /// that keeps a plan from outliving its submission (§11.2 step 9). On a
+    /// normal submission this is 0, and `Host::submit` asserts it.
     pub(crate) fn resolve_all(&self) -> usize {
-        todo!("T004 production: join the slots no point of use reached, and count them (t003-refresh-readiness.md §11.2 step 9)")
+        let mut joined = 0;
+        for slot in &self.slots {
+            if slot.resolved.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            let _ = self.resolve(&slot.shadow);
+            crate::host::plan_count(5, 1);
+            joined += 1;
+        }
+        joined
     }
 
     /// Voids the plan and joins it: a void cannot cancel work already running,
     /// so nothing of any copy may be left in the air (§10, R1; §11.2 step 4).
     pub(crate) fn void_and_join(&self) {
-        todo!("T004 production: void the plan and join every slot (t003-refresh-readiness.md §10, R1)")
+        {
+            let mut state = lock(&self.state);
+            match *state {
+                // (Never begun: there is nothing in the air to wait for.)
+                PlanState::Queued => {
+                    *state = PlanState::Voided;
+                    self.ended.notify_all();
+                    return;
+                }
+                PlanState::Running => {}
+                PlanState::Done => {
+                    *state = PlanState::Voided;
+                    self.ended.notify_all();
+                    return;
+                }
+                PlanState::Failed | PlanState::Voided => return,
+            }
+        }
+        for i in 0..self.slots.len() {
+            self.join(i);
+        }
+        let mut state = lock(&self.state);
+        if *state != PlanState::Failed {
+            *state = PlanState::Voided;
+        }
+        self.ended.notify_all();
     }
 }
 
 /// A rendezvous a test holds one of a plan's runs at — T003 §12's "one
 /// artificially slow" copy, and its panicking run. Compiled only into test
-/// builds, and consulted by [`Plan::run`] before each run (the production
-/// stage adds that call); not armed, [`at`] does nothing.
+/// builds, and consulted by `Plan::slot_runs` before each run; not armed, [`at`]
+/// does nothing.
 #[cfg(test)]
 pub(crate) mod gate {
     use std::sync::{Condvar, Mutex, OnceLock};
@@ -268,8 +464,8 @@ pub(crate) mod gate {
         Held { copy, run }
     }
 
-    /// Before `run` of `slot`'s copy, in [`super::Plan::run`]: waits, or
-    /// panics, where a test armed this run; nothing otherwise.
+    /// Before `run` of `slot`'s copy, in `Plan::slot_runs`: waits, or panics,
+    /// where a test armed this run; nothing otherwise.
     pub(crate) fn at(slot: &Slot, run: usize) {
         let copy = std::sync::Arc::as_ptr(slot.shadow()) as usize;
         let gates = gates();

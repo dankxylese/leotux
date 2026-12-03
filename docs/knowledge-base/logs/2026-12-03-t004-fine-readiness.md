@@ -1,9 +1,11 @@
-# T004 — fine-grained readiness for the refresh-ahead wait: tests-ready
+# T004 — fine-grained readiness for the refresh-ahead wait: production-ready
 
-State: **`tests-ready`** (`docs/knowledge-base/parallel-development.md`). No
-production behaviour changed, no cargo, no build, no Wine test, no game launch.
-Run101 was active (`gta6-leotux-run101-t042-attempts.service`) throughout this
-stage; that hold stands for as long as it does.
+State: **`production-ready`** (`docs/knowledge-base/parallel-development.md`):
+tests RED-proven centrally at `1fa401fa`, production implemented (this commit),
+**GREEN not run here** — this stage built nothing and ran nothing by the owner's
+hold (no cargo, no build, no Wine test, no game launch; Run101 was active as
+`gta6-leotux-run101-t042-attempts.service`). The gates the orchestrator runs are
+listed at the end.
 
 Lane: branch `leotux-t004-fine-readiness`, worktree
 `/home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/t004-fine-readiness`,
@@ -144,4 +146,115 @@ under locks already held) and the `cfg(test)` overlap count.
   six names and messages; then resume this lane for production.
 - No runtime candidate, no launch, no kernel/guard work: all of that is out of
   scope (T017's).
+- The shared `docs/knowledge-base/TODO.md` was not edited.
+
+## Production (same lane, second stage)
+
+Implemented in `host/plan.rs`, `host.rs` and `host/beside.rs` only;
+`shadow.rs`, `watch.rs`, `list/*`, `queue/*` and `descriptor/*` are untouched
+(the epoch and the `cfg(test)` overlap count landed with the tests). Built and
+run: **nothing** (owner's hold). Verified by review and by a parse check
+(`rustfmt --emit stdout`, which does not build):
+
+- `Plan::run` — `Running`, one `wide_each` number a slot, each slot's runs in
+  order, per-run `catch_unwind` around the gate call and `Batch::update`, a
+  release store of `done` and a wake of every waiter after each run; the
+  `PREPARING` thread-time corrected to wall time as `refresh_ahead` does; then
+  `Done`, or `Failed` (which stops the other slots' later runs).
+- `Plan::resolve` — the **whole** slot is joined first (a `Queued` plan is run
+  where it is joined, §9), then `pending_epoch` decides `Claimed`/`Refused`; the
+  answer is recorded once, so a second use cannot re-join or re-decide.
+- `Plan::resolve_all` — joins and counts the slots no point of use reached.
+- `Plan::void_and_join` — `Voided` only when nothing of any slot is in the air;
+  a failed plan stays `Failed`.
+- `Batch::refresh_ahead_plan` — the planning half of `refresh_ahead`
+  (`written_spans` + `by_copy`), touching no copy and writing no memo.
+- `Batch::resolve` — at every point of use: resolve, drop the runs a claim
+  covers (`Runs::drop_claimed`, `Runs::holds`), and **fail loudly** on a failed
+  plan (a copy whose notes may have been raised for bytes it did not take cannot
+  be repaired by a plain update — §5 fact 2).
+- `Batch::resolve_planned` — before `flush_all` takes the journal's read guard,
+  never inside it (§10 R1's journal row).
+- `Batch::resolve_all` + `Host::submit`'s net — joins what the walk did not
+  reach; `debug_assert_eq!(netted, 0)`.
+- `Batch::title_written` — voids and joins the plan (R4), after the flush, before
+  the caller's write.
+- `Batch::add` — `last_ahead` is not consulted while a plan is live (§11.3).
+- `Host::submit` — the plan branch replaces `beside::begin(ahead_of_steps)` on
+  the `ahead_of_writes() && !refresh_front()` path; the `6641–6658` barrier
+  (`refreshing.end()`) is gone from that path (the `Begun` path keeps it
+  unchanged for `refresh_front`); `again` voids and joins before it redoes the
+  spread; the inline pass runs only with no live plan and never for a
+  nothing-due plan.
+- `host/beside.rs` — the `victory-plan` kept worker (`serve_plan`, its own queue
+  and condvar, its own fast-core pin), `spawn_plan` running inline when the
+  thread could not be made (§9), and backpressure by the **state** of the
+  previous plan (a `Weak`, so no copy is kept alive): queued or running → a
+  `debug_assert` and `fail` in release.
+- `§11.5` counters, in `BESIDE`'s new tail (indices 11–19, read by the frame
+  line's "the plan ahead of the steps" clause): copies planned, claimed,
+  refused, failed; joined at a use and by the net; waits and their nanoseconds;
+  runs still to do at a first join. Occupancy is `BESIDE[3]`/`[4]`, so
+  `BESIDE[8]` on this path is the **snapshot wait alone** — the split T003 §11.5
+  asks for, without editing `watch.rs`.
+
+### Design drift from T003, with the reason
+
+1. **"the plan's panic resumes on the submitting thread"** (§9) is implemented
+   as `fail(..)` at the point of use instead of a re-raised panic: the process
+   ends through the runtime's own failure path (the same effect, with the
+   device's removal reason attached), and the plan-level contract stays
+   `Failed` + `Refused` for the copy, which is what the RED-proven `T5` asserts.
+2. **Backpressure** (§11.1) asks for "no plan outstanding, including the one
+   popped". A plain outstanding counter races the worker's tail — the submission
+   can return from `resolve_all` while the worker is between its last run and its
+   decrement — so the check is the previous plan's *state* through a `Weak`:
+   `Queued`/`Running` fails, `Done`/`Failed`/`Voided` (or gone) passes. Same
+   invariant, no false trip, and no copy kept alive by the check itself.
+3. **`again` keeps the `done_with` trigger on the plan path too** (§11.2 step 6):
+   a departure while the plan ran voids and joins before the inline redo. The
+   epoch is what makes it safe; the redo keeps its old meaning and cost.
+4. **A plan with nothing due** (`refresh_ahead_plan` → `None`) is still "the plan
+   path taken": no inline pass (as with a `Begun` that did nothing), tracked by a
+   `planned` flag rather than by `batch.plan.is_some()`.
+
+### Gates the orchestrator runs (no GREEN is claimed here)
+
+Focused, per test (Windows target, from `victory-7900xtx/`):
+
+```
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact host::refresh_tests::independent_copies_of_one_plan_do_not_wait_for_each_other
+… the other five `host::refresh_tests::` names of the RED table above
+… the nine controls of the RED run (refreshed_ranges_hold_title_memory,
+  landings_title_writes_and_light_refreshes_at_once,
+  the_runs_of_one_copy_are_one_job_of_the_flush, a_flush_hands_one_job_a_copy,
+  unchanged_ranges_are_known, host::beside::tests::*,
+  host::batch::a_texture_is_checked_once_per_submission,
+  host::batch::title_writes_make_textures_due_again)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1   # whole serial gate
+```
+
+Mutation / negative controls (each must be GREEN before, RED after):
+
+- `Plan::resolve` returning `Claimed` without the epoch comparison → `a_departure_refuses_the_claim_and_a_plain_update_repairs_the_bytes` fails on "a claim survived a departure".
+- `join` returning after the first run instead of the whole slot → `a_use_joins_the_whole_slot_of_its_copy` fails ("came back while the second was in the air").
+- Removing `Batch::resolve_planned` from `flush()` → `a_flush_resolves_planned_copies_before_it_reads_the_journal` fails ("the flush left the plan's copies unresolved"); moving it inside `flush_all`'s read guard hangs the same test (deadline message).
+- Removing the per-run `catch_unwind` → `a_panicking_run_fails_its_slot_and_wakes_the_waiters` hangs the plan thread and trips its 120 s deadline.
+- Removing `resolve_all` → `resolve_all_joins_every_copy_no_point_of_use_reached` fails at the first count.
+- `VICTORY_REFRESH_AHEAD=0` (and `VICTORY_REFRESH_FRONT=1`) → the plan path is not taken; all six still pass (they drive the plan directly), which is the control that the tests do not depend on the switch.
+
+A diagnostics run with the plan path engaged should show, in the frame line: a
+non-zero "copies planned", "claimed" near it, "refused" small (a declared range
+left), "the net joined 0", and `BESIDE[8]` reduced to the snapshot wait.
+
+### Pending for the orchestrator (production stage)
+
+- Run the focused GREEN, the mutations and the full serial gate; report every
+  name that moves. Investigate a `debug_assert` on
+  "a plan outlived the walk" as a real gap in the plan/walk correspondence, not
+  as noise.
+- A failed plan now ends the process through `fail(..)`: if any run in the suite
+  can make a slot panic outside its guard, that is a hang or an abort to triage,
+  not a flaky test.
+- Runtime keep/revert remains T017's, on the user's separate green light.
 - The shared `docs/knowledge-base/TODO.md` was not edited.
