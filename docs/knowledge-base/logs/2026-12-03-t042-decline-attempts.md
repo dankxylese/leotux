@@ -233,3 +233,92 @@ This avoided an agent round trip for a measured formatting defect; it is not the
 implementation. The same ten-test serial rerun then measured exactly seven intended REDs
 and all three controls GREEN. Evidence: `run-dirs/review-gates/t042/red2-format-fix.log`.
 The exception and its test result are committed separately before production resumes.
+
+## 10. Production (`4049283f`)
+
+The minimal capture, on top of `2baf0b9b` (the single-bracket format fix is untouched —
+`Tail::summary` is not edited by this commit). `watch.rs` only.
+
+### 10.1 Where it stands
+
+| site | line | what it does now |
+|---|---|---|
+| `open_seen` | `6482` | one line: `open_fault(…, Some(seen))`; the only caller that asks for a capture |
+| `open` | `6474` | unchanged signature; forwards `None`, so none of its ten call sites changed |
+| `open_fault` | `6522` | gains `mut seen: Option<&mut Seen>`; `captured = at / BLOCK` |
+| the locked read | `6567-6585` | inside the `Guards::lock(shard)` block, right after `mine`, and **before** `told`/`clean`/`protected` are touched: `entry = mine.contains(&captured)`, `desynced = g.desynced.contains`, and the full `Snapshot { marks: Marks::of(&g, captured), watched: watched(captured), in_flight: IN_FLIGHT.any(..) }` |
+| the outcomes | `6748-6752` | after the loop: `opened = u8::from(here != 0)`, `refused = refused_any` — the two answers `open` drops |
+| `came_back` | `7179` | `tail: Option<&mut Tail>`; `CHANGING` writes `NotOpened` before returning; otherwise a fixed `[Attempt; ATTEMPTS]`, a running `made`, one reused `Seen`, the last `Snapshot`, and `Opened { made, ended, attempts, marks_at }` written only when the answer is `false` |
+| `on_write` | `7883` | `let mut came = Tail::default(); offlock/fallback = GiveBack::None` beside `passes`; the tail arm passes `Some(&mut came)` |
+| off-lock branch | `8046` | `offlock = GiveBack::Refused` on the refusal path (`Back` is not assigned: a resumed store leaves no record — dead store, see §10.3) |
+| fallback branch | `8085` | `fallback = GiveBack::Refused` on the one-view refusal path; the `if one_view && make_writable(..)` is split into `if one_view { if make_writable(..) { … return } fallback = Refused }` — same order, same calls |
+| records | `8544`, `8597` | `terminal_at`/`terminal_decline` take the three values and copy them in; the four non-tail sites pass `Tail::NotRun, GiveBack::None, GiveBack::None`, `fallback-refused` passes its own locals |
+| `Marks::of` | `8507` | the field list `marks_of` had, as an associated fn so the capture can read it under a lock it already holds; `marks_of` is now `Marks::of(&g, block)` with `known` unchanged |
+
+### 10.2 What each test must read now (predicted, not claimed)
+
+| test | predicted |
+|---|---|
+| 1 no change | `made=1`, `ended=NoChange`, `attempts[0]=default`, `marks_at` all-false with `known`, `offlock=fallback=None` |
+| 2 four changes | `made=5`, `ended=Four`, five default slots, same `marks_at` |
+| 3a re-guard | `made=2`, `attempts[1]={entry:1,desynced:0,opened:0,refused:1}`, `marks_at` `protected+clean` `desynced=false`, `record.marks` `desynced` and no entry |
+| 3b after a refusal | `made=3`, `attempts[2]={entry:0,desynced:1,opened:0,refused:0}`, `marks_at` `desynced` |
+| 4 E2 | `made=1`, `attempts[0]={entry:0,desynced:1}`, `marks_at` `desynced+watched`, both post-loop words `None` |
+| 5 E5 | `offlock=Refused`, `fallback=Refused`, `made=1`, `attempts[0]={entry:0,desynced:1}` |
+| 6 CHANGING | `came=NotOpened` |
+| 7 control (every-view) | `came=NotRun`, both words `None` |
+| 8 control (taken) | no record |
+| 9 contract | unchanged (the format fix and `summary` are untouched) |
+
+The lane runs none of them: focused GREEN, mutation controls and the full serial gate are
+the orchestrator's.
+
+### 10.3 Caveats
+
+1. **`GiveBack::Back` is never assigned.** In both branches the success path resumes the
+   store and returns before any record exists, so assigning `Back` was a dead store the
+   compiler named. The variant stays as the *print's* vocabulary: a record that ever says
+   `back` is the capture being wrong, which is what the dig asks it to say. Nothing
+   constructs it (`#[allow(dead_code)]` on the enum covers both builds).
+2. **`fallback-refused` prints `fallback=none`.** That return is the all-view repair's
+   refusal; the `fallback` word is the one-view give-back's (7969 in the dig), which that
+   path never asks. The gate names the repair; the word does not lie about a call that was
+   not made. Called out here because a reader of a run may expect `refused`.
+3. **`Ended` is derived, not reported.** `again_after_change` keeps its signature and its
+   test seam; `came_back` reads `made == ATTEMPTS` as `Four`. That is exact on a record:
+   the only way to make five attempts is to spend the wait's four, and any attempt that
+   came back returns `true` before a record is written. Documented at the line.
+4. **`watched(captured)` is read under the shard lock**, as `Guards::rests`/`guard`'s plan
+   already read it there; the value is the seam or `VICTORY_WATCH_RANGE`, not guard state,
+   and `install()` warms the `OnceLock` before any fault.
+5. **The tests' header comment was corrected** (it said the capture was inert). That is the
+   only edit inside `mod tests`: `git diff -U0` shows no `assert`/`#[test]` line touched.
+6. **`Seen` is private and not part of the contract** — no test names it; the contract the
+   tests bind to is `Tail`/`Attempt`/`Snapshot`/`GiveBack`, unchanged.
+7. **Compile evidence.** `cargo check -p victory-gpu --lib --tests --locked --target
+   x86_64-pc-windows-msvc --profile diag --features diagnostics` at `4049283f`:
+   `Finished diag profile … in 12.80s`, exit 0; the only warnings are the tree's own
+   (`victory-shader` `unused_mut`, `descriptor.rs` `slot`, `draw.rs` `HeapRanges`,
+   `host/card_steps.rs::forget`) — **none from `watch.rs`**, and none of the contract's
+   items is unused any more. `git diff --check` clean. Not run: `cargo test`, Wine, the
+   game, the container suite.
+
+### 10.4 The next gate
+
+Focused GREEN for the ten tests at `4049283f`, then the mutation controls (the two that
+matter: drop the `entry` read and `refused` read; make the snapshot post-open and `3a`'s
+`marks_at` must fail), then the full serial suite at its baseline.
+
+## 11. Commits, updated
+
+| commit | what |
+|---|---|
+| `8a7773fa` | the inert contract |
+| `ba3f739a` | the seam and the ten tests (seven RED) |
+| `73b3f9f1`, `38764044` | this log |
+| `2baf0b9b` | the orchestrator's single-bracket format fix, and §9 |
+| `4049283f` | **production**: the capture, as §10 |
+| this commit | §10-§11 of this log |
+
+All on `origin/leotux-t042-decline-attempts`. Files changed by the production commit:
+`victory-7900xtx/crates/victory-gpu/src/watch.rs` only.
