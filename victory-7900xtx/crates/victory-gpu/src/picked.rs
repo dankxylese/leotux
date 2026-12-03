@@ -45,6 +45,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use victory_shader::emit::store::StoreClass;
+
 use crate::host::HostList;
 use crate::shadow::Shadow;
 
@@ -324,12 +326,17 @@ pub(crate) fn log(frames: f64) {
     );
 }
 
-/// Declared writes, per copy, and those of `picked`.
-pub(crate) fn with(mut back: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, picked: &[Range]) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+/// Declared writes, per copy, and those of `picked`: a range found written
+/// through a view nobody declared carries no store class and no stage, which
+/// is what the census counts as `unknown view` (address, end, class, stage).
+pub(crate) fn with(
+    mut back: Vec<(Arc<Shadow>, Vec<(usize, usize, StoreClass, Option<bool>)>)>,
+    picked: &[Range],
+) -> Vec<(Arc<Shadow>, Vec<(usize, usize, StoreClass, Option<bool>)>)> {
     for (copy, at, len) in picked {
-        let range = (*at, *at + *len);
+        let range = (*at, *at + *len, StoreClass::NONE, None);
         match back.iter_mut().find(|b| Arc::ptr_eq(&b.0, copy)) {
-            Some((_, ranges)) if ranges.contains(&range) => {}
+            Some((_, ranges)) if ranges.iter().any(|r| (r.0, r.1) == (*at, *at + *len)) => {}
             Some((_, ranges)) => ranges.push(range),
             None => back.push((copy.clone(), vec![range])),
         }

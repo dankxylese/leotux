@@ -8,6 +8,8 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use victory_shader::emit::store::StoreClass;
+
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -2609,6 +2611,15 @@ struct CardRange {
     /// whatever the draw writes of it. The rest are spans that end inside
     /// their copy. For the census ([`crate::shadow::CARD_KINDS`]).
     whole: bool,
+    /// The store class its declarations union to: what a dword journal would
+    /// cover, and the reason a piece is not covered when it does not. For the
+    /// census.
+    class: StoreClass,
+    /// The stage that declared it: `Some(true)` compute, `Some(false)` the
+    /// pixel stage, `None` a stage whose stores the translator could not name
+    /// — or two declarations of it that disagree, which leaves the range
+    /// unnameable. For the census, as the `Stage` a build without it can hold.
+    compute: Option<bool>,
 }
 
 impl CardPlan {
@@ -2663,8 +2674,14 @@ enum Step {
     /// Work that writes host memory only, and the title memory it reads
     /// (from, to; empty for none).
     Host(Box<dyn Fn() + Send>, (usize, usize)),
-    /// Shaders write a range (address, bytes) of a buffer's host copy.
-    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    /// Shaders write a range (address, bytes) of a buffer's host copy, through
+    /// the view the translation named for it: its store `class`, and the
+    /// `stage` that declared it — `Some(true)` compute, `Some(false)` the
+    /// pixel stage, `None` a stage whose stores the translator could not
+    /// name (T007 §5.1). For the census (cardcensus), which reads the class
+    /// as `unknown view` and the stage as `unknown stage`; a build without it
+    /// carries both inertly.
+    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize, StoreClass, Option<bool>),
     /// Brings a texture's staging buffer up to date and uploads it on the
     /// list's prelude when changed: once per submission, whichever lists
     /// sample it, until a `Copy` or `Run` intervenes.
@@ -3078,8 +3095,9 @@ fn late_writes() -> bool {
 }
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
-/// (address, end).
-type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+/// (address, end), with the store class and the declaring stage each came
+/// through: what the census reads before the join (cardcensus).
+type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize, StoreClass, Option<bool>)>);
 
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
@@ -4529,21 +4547,28 @@ fn declare_once() -> bool {
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     // Where each copy is in it, and the ranges seen: dispatches declare the
-    // same ranges thousands of times a frame.
+    // same ranges thousands of times a frame. The class and the stage are
+    // part of the key: the same range declared twice through different views
+    // unions at the join instead of the first declaration winning.
     let mut places: ByCopy<usize> = ByCopy::default();
-    let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
+    let mut seen = std::collections::HashSet::<(usize, usize, usize, u8, u8), std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
+            if let Step::GpuWrite(shadow, address, len, class, stage) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
-                if !seen.insert((key, *address, *len)) {
+                let which = match stage {
+                    Some(true) => 1,
+                    Some(false) => 2,
+                    None => 0,
+                };
+                if !seen.insert((key, *address, *len, class.bits(), which)) {
                     continue;
                 }
                 let i = *places.entry(key).or_insert_with(|| {
                     back.push((shadow.clone(), Vec::new()));
                     back.len() - 1
                 });
-                back[i].1.push((*address, *address + *len));
+                back[i].1.push((*address, *address + *len, *class, *stage));
             }
         }
     }
@@ -5179,12 +5204,19 @@ impl Host {
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
+            sorted.sort_unstable_by_key(|r| (r.0, r.1));
+            // Overlapping declarations are one range; its class is the union
+            // of theirs (a journal must write what any of them stores), and
+            // two that disagree about the stage leave it unnameable.
+            let mut spans: Vec<(usize, usize, StoreClass, Option<bool>)> = Vec::new();
+            for &(from, to, class, stage) in &sorted {
                 match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
+                    Some(last) if from <= last.1 => {
+                        last.1 = last.1.max(to);
+                        last.2 = last.2.or(class);
+                        last.3 = if last.3 == stage { stage } else { None };
+                    }
+                    _ => spans.push((from, to, class, stage)),
                 }
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
@@ -5192,7 +5224,7 @@ impl Host {
             // size at all) or a whole-buffer view of it declares.
             let (copy_start, copy_len) = shadow.span();
             let end = (copy_start + copy_len) as usize;
-            for (from, to) in spans {
+            for (from, to, class, stage) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -5205,6 +5237,8 @@ impl Host {
                     compared,
                     picked: false,
                     whole: to >= end,
+                    class,
+                    compute: stage,
                 });
                 if compared {
                     at += span.pieces;
@@ -5217,6 +5251,9 @@ impl Host {
                 && twin
                 && u64::from(at + span.pieces) * 4 <= work.differs.2
             {
+                // Looked at, not declared: no view named it, so no class and
+                // no stage a journal could go by.
+                let class = StoreClass::NONE;
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (*from, from + len),
@@ -5225,6 +5262,8 @@ impl Host {
                     compared: true,
                     picked: true,
                     whole: false,
+                    class,
+                    compute: None,
                 });
                 at += span.pieces;
             }
@@ -8157,7 +8196,7 @@ impl HostList {
         let seen = deferred.copies.iter().rev().map(|step| match step {
             Step::Placed(p) => crate::port_rt::Seen::Placed { dst: p.dst, src: p.src, len: p.len, from_upload: p.from_upload() },
             &Step::Copy(d, _, n) => crate::port_rt::Seen::Writes(d, d + n),
-            &Step::GpuWrite(_, a, n) => crate::port_rt::Seen::Writes(a, a + n),
+            &Step::GpuWrite(_, a, n, ..) => crate::port_rt::Seen::Writes(a, a + n),
             Step::Run(_) => crate::port_rt::Seen::Anything,
             _ => crate::port_rt::Seen::Nothing,
         });
@@ -8230,6 +8269,8 @@ impl HostList {
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
+        class: StoreClass,
+        stage: Option<bool>,
     ) {
         // Into write-combined title memory: the card keeps it, nothing is
         // declared (`VICTORY_WC_NO_BACK`).
@@ -8240,7 +8281,7 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len, class, stage));
         }
     }
 
@@ -8719,7 +8760,7 @@ impl HostList {
                     }
                     continue;
                 }
-                Step::GpuWrite(shadow, address, len) => {
+                Step::GpuWrite(shadow, address, len, ..) => {
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every

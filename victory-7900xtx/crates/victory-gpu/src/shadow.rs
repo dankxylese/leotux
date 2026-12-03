@@ -4351,10 +4351,22 @@ impl Shadow {
     /// then no refresh copies title memory over it. Call after the
     /// [`Shadow::refresh`] that gives the shaders the title's data.
     ///
+    /// `class` is the store class of the view the declaration came through
+    /// and `stage` the stage of its pipeline (`Some(true)` compute,
+    /// `Some(false)` pixel, `None` one whose stores could not be named): the
+    /// census's, carried inertly by a build without it.
+    ///
     /// shortcut: what shaders wrote is found by keeping the range's bytes
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
-    pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+    pub(crate) fn gpu_writes(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        class: victory_shader::emit::store::StoreClass,
+        stage: Option<bool>,
+    ) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4365,7 +4377,7 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
-        list.defer_gpu_write(self, address as usize, len as usize);
+        list.defer_gpu_write(self, address as usize, len as usize, class, stage);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
