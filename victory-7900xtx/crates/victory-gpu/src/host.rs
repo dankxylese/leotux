@@ -13408,23 +13408,39 @@ mod refresh_tests {
     /// spread did before it. The plan's claim had no equivalent.)
     ///
     /// The landing lies **inside** the run the plan is given and the second use
-    /// asks for (`[0, PAGE)`): a refresh of a span inside the claim is the only
-    /// one that could take it, so a landing outside that span would leave even a
-    /// copy that did refresh looking untouched — which is how this test first
-    /// read, at `FROM = PAGE + 512`.
+    /// asks for, and both of those name the copy's own title addresses:
+    /// `run = (region, region + PAGE)`. A `Runs` holds **title** addresses and
+    /// every ask is clamped to `[self.start, self.start + len)`
+    /// (`Shadow::asks`; `Shadow::update` clamps the same way), so a run written
+    /// `(0, PAGE)` is outside the copy and refreshes nothing at all: `asks`
+    /// answers `None`, `nothing_new_fast` returns `true` on its first line, and
+    /// the flush drops the run without ever looking at the copy. Those spans were
+    /// symbolic here for two revisions of this fixture, and that short-circuit is
+    /// what the `judged_runs` witness counted — a run taken and judged nothing.
+    /// (The landing must also lie inside the span the second use refreshes, or no
+    /// refresh of it could ever copy the landing: the `const` assertion below
+    /// holds it there.)
     ///
-    /// The copy's **bytes** are not the witness, and nothing here asserts them. A
-    /// landing ends its page's write, so the flush's light path is right to
-    /// answer that the copy has nothing new: the fixture writes title memory and
-    /// calls `copy_back_done` without the landing a flight makes (`crate::land`
-    /// puts the same bytes into the copy), so it leaves a copy stale with every
-    /// note saying clean — a shape the runtime does not have, and one no fixture
-    /// can complete without manufacturing the journal note too. What the finding
-    /// claims is the claim's **re-application**, and two assertions witness it:
-    /// the run stays queued (a re-applied claim drops it from the batch at once),
-    /// and the flush then **takes** that run and judges it
-    /// (`Shadow::judged_runs`) — consumed, not merely absent, which a batch
-    /// emptied by anything else would look like as well.
+    /// The copy's **bytes** are the first witness. The title memory behind this
+    /// copy is not one the write watch was ever told of (`Shadow::unbacked`
+    /// leaves `watched` 0, neither `1` nor `GUARDED`), so a refresh of a span in
+    /// it cannot be answered "nothing new": `Shadow::nothing_new` and
+    /// `nothing_new_fast` both answer `false` at their watch test, before the
+    /// journal is consulted, and `Shadow::update` copies every page of the span —
+    /// this copy holds a note for none of them (`Shadow::walk_stale`,
+    /// `taken == 0`) — so the span whole, whichever of its paths the write watch
+    /// takes it down. That is the shape the runtime has for memory that is not
+    /// write-watched, which is copied whole at every refresh (`Shadow::asks`, its
+    /// doc), and it is what makes the fixture honest: `copy_back_done` is the end
+    /// of a flight and copies nothing, and the fixture calls no landing note, so
+    /// nothing but the refresh can put the landed bytes in the copy.
+    ///
+    /// Two assertions witness the finding, in this order: the copy holds the
+    /// landing after the flush (and not before), and the flush **took** the
+    /// second use's run and judged it (`Shadow::judged_runs`) — consumed, not
+    /// merely absent, which a batch emptied by anything else would look like as
+    /// well. The second one no longer has to carry the finding alone: with the
+    /// spans in the copy's space it stands behind a witness about bytes.
     #[test]
     fn a_second_use_after_a_landing_keeps_its_own_refresh() {
         const LEN: usize = 4 * PAGE;
@@ -13437,22 +13453,25 @@ mod refresh_tests {
         let region = title(LEN, false);
         let data = memory(LEN);
         let copy = Shadow::unbacked(region as u64, data, LEN as u64, false);
+        // The run the plan is given and the second use asks for, in the copy's
+        // own address space (`Runs` hold title addresses).
+        let run = (region, region + PAGE);
         // A range the copy's shaders write, declared before the plan: the plan
         // records the copy's declared set as holding it. It lies inside the run
         // the plan is given, so that run leaves it alone (T003 §5, fact 3) and
         // the copy's bytes there are the landing's to change, not the plan's.
         copy.writing(region + FROM, N);
-        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, PAGE)]))]);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![run]))]);
         plan.run();
         assert_eq!(plan.state(), PlanState::Done, "the plan did not end Done");
         let mut batch = Batch::default();
         batch.plan = Some(plan.clone());
         // The first use of the copy: its span is inside the plan's run, so the
         // run is dropped as done ahead of the steps.
-        batch.add(&copy, 0, PAGE);
+        batch.add(&copy, run.0, run.1 - run.0);
         assert_eq!(batch.resolve(&copy), Resolved::Claimed, "the plan's own answer was not a claim");
         assert!(
-            !batch.refreshes.iter().any(|(s, runs)| Arc::ptr_eq(s, &copy) && runs.holds(0, PAGE)),
+            !batch.refreshes.iter().any(|(s, runs)| Arc::ptr_eq(s, &copy) && runs.holds(run.0, run.1)),
             "the first use did not drop the run the plan covered"
         );
         // The flight lands: its bytes are in title memory, and its range is done
@@ -13467,12 +13486,12 @@ mod refresh_tests {
             "the copy's declared set did not move: the second use's run would be dropped for another reason"
         );
         // The second use, after the landing, asks for a span inside the claim.
-        batch.add(&copy, 0, PAGE);
+        batch.add(&copy, run.0, run.1 - run.0);
         // (The plan joins and decides a copy once: the first use's answer is the
         // plan's, and it stands.)
         assert_eq!(batch.resolve(&copy), Resolved::Claimed, "the plan's recorded claim was re-decided");
         assert!(
-            batch.refreshes.iter().any(|(s, runs)| Arc::ptr_eq(s, &copy) && runs.holds(0, PAGE)),
+            batch.refreshes.iter().any(|(s, runs)| Arc::ptr_eq(s, &copy) && runs.holds(run.0, run.1)),
             "a run queued after the copy's first use was dropped: the landing moved the copy's declared set, so the claim \
              no longer describes its bytes and the second use's own refresh must stay"
         );
@@ -13495,10 +13514,21 @@ mod refresh_tests {
             &landed[..],
             "the test's own title memory did not take the landing"
         );
-        // And the witness: the flush took the second use's run out of its batch
-        // and judged it. A run a re-applied claim drops leaves a batch exactly
-        // like one of a run that was never queued, and this is what tells the two
-        // apart — the queue assertion above, on its own, does not.
+        // The first witness: the copy holds the landing the flush's refresh
+        // copied. It did not before the flush (above), and nothing else in this
+        // fixture copies title memory into it — `copy_back_done` copies nothing,
+        // and the plan's run is the first use's, dropped as done.
+        // SAFETY: the test's own buffer, read only.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(data.add(FROM), N) },
+            &landed[..],
+            "the copy does not hold the landing after the flush: the second use's run was not refreshed, \
+             and with it queued in the copy's own span nothing else can have put the landing's bytes in the copy"
+        );
+        // And the second witness: the flush took the second use's run out of its
+        // batch and judged it. A run a re-applied claim drops leaves a batch
+        // exactly like one of a run that was never queued, and this is what tells
+        // the two apart — the queue assertion above, on its own, does not.
         assert_ne!(
             copy.judged_runs(),
             0,
