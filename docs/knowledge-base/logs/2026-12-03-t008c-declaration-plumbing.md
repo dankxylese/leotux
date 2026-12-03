@@ -238,8 +238,10 @@ eleven calls in `host/card_steps.rs` (2), `host/upcheck.rs` (9),
 They are writers no view named (a card-side copy, a placed copy, a page brought
 up to date), so they now pass `StoreClass::NONE, None`: nothing says a dword
 journal would cover them, which is the census's `unknown view`. `host.rs`
-re-exports the class (`pub(crate) use`) so its three submodules see it through
-`use super::*`; `memory.rs` names the path once. The lane's history is
+re-exports the class (`pub(crate) use`) so its submodules reach it through
+`use super::*`, and the two whose calls stand in a nested `mod tests` import it
+by name as well, so nothing rests on a glob chain; `memory.rs` names the path
+once. The lane's history is
 compile-clean from this commit, not from 2: no compiler ran here to catch it,
 and the first focused gate will be the first to see the whole tree.
 

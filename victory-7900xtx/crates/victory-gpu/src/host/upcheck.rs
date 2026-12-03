@@ -659,6 +659,8 @@ fn look(host: &Host) -> Option<u64> {
 mod tests {
     use super::*;
 
+    use victory_shader::emit::store::StoreClass;
+
     #[test]
     fn notes_are_cut_to_whole_words() {
         // Bytes 5..18 of a copy: the words at 8 and 12.

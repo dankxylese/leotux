@@ -35,6 +35,8 @@
 //! the card has read or written it. So are those of more than 8 MiB out of
 //! memory shaders do not write (streaming).
 
+use victory_shader::emit::store::StoreClass;
+
 use super::*;
 use crate::shadow::Shadow;
 

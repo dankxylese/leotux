@@ -1215,6 +1215,8 @@ pub(super) fn log(frames: f64) {
 mod tests {
     use super::*;
 
+    use victory_shader::emit::store::StoreClass;
+
     #[test]
     fn planned_copy_ranges_must_fit_both_buffers() {
         assert!(copy_range_fits(512, 256, BETWEEN - 256, 256));
