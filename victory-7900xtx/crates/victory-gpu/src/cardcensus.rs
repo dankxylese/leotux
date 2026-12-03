@@ -53,17 +53,23 @@
 //!
 //! ```text
 //! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB), 300 fetched whole; journal-covered 97.9% (78400 pieces), fallback 2.1% (unknown view 1.2%, unknown stage 0.0%, other class 0.5%, not compared 0.4%); marks at most 353 (compute 353, pixel unbounded 1); the most:
-//!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered, marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1)
-//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 100% covered, marks<=0+gfx, stages gfx, pre-join 0 (VICTORY_CARD_CENSUS)
+//!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered (cs 78300/ps 0), marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1)
+//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 100% covered (cs 0/ps 100), marks<=0+gfx, stages gfx, pre-join 0 (VICTORY_CARD_CENSUS)
 //! ```
 //!
+//! `covered (cs A/ps B)` is the covered pieces split by the stage that
+//! declared them: §5's `M` is the compute share of the covered pieces (a
+//! pixel stage's marks are the rasterizer's, so a copy covered mostly by pixel
+//! has no computable ceiling), and it cannot be recovered from anything else on
+//! the line.
+//!
 //! Against §2.3's sketch this adds the fields the counters really have —
-//! `picked`, the pre-join count with what it declared and of what classes, an
-//! `unknown stage` fallback bucket, a `not compared` one, and `+gfx` on a copy
-//! whose marks no ceiling covers — so the four fallback buckets and the
-//! covered share partition the declared pieces exactly. The rates are of the
-//! declared pieces; the counts are per frame, divided by the tick's own frame
-//! count.
+//! `picked`, the covered split, the pre-join count with what it declared and of
+//! what classes, an `unknown stage` fallback bucket, a `not compared` one, and
+//! `+gfx` on a copy whose marks no ceiling covers — so the four fallback
+//! buckets and the covered share partition the declared pieces exactly. The
+//! rates are of the declared pieces; the counts are per frame, divided by the
+//! tick's own frame count.
 //!
 //! What is not here yet: the `DYNAMIC_AT`/`NO_TWIN` flags and the stage of a
 //! table view are T008c's (they travel out of `draw.rs` and the submission
@@ -173,6 +179,14 @@ struct Copy {
     compared: u64,
     /// Pieces a dword journal covers.
     covered: u64,
+    /// Those covered pieces by the stage that declared them: compute first,
+    /// pixel second. It is what §5's `M` is read from — the compute share of
+    /// the covered pieces, because a pixel stage's marks are bounded by the
+    /// rasterizer and cannot be counted — and it has to be counted where the
+    /// stage is still known. The two sum to [`Copy::covered`]: only a
+    /// [`Why::Covered`] piece is counted, and a covered piece is never
+    /// [`Stage::Unknown`].
+    covered_by_stage: [u64; 2],
     /// Pieces the picked look (`crate::picked`) declared.
     picked: u64,
     /// Pieces per [`Why`] bucket; they sum to `pieces`.
@@ -242,9 +256,12 @@ static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 ///
 /// `ranges` is how many joined ranges the call stands for (one, for a single
 /// `CardRange`). `covered` is the plan's answer — the class is only the
-/// reason — but it is masked by [`StoreClass::covered`]: a caller cannot claim
-/// coverage for a class the journal does not write, so a mixed view never
-/// counts as covered however it is reported.
+/// reason — but it is masked twice: by [`StoreClass::covered`], because a
+/// caller cannot claim coverage for a class the journal does not write, and by
+/// the stage, because a range declared by a stage whose stores could not be
+/// named has no nameable writer and so cannot be covered (T007 §5.1). A
+/// covered piece is counted in [`Copy::covered_by_stage`] under the stage that
+/// declared it.
 pub(crate) fn planned(
     span: (u64, u64),
     ranges: u64,
@@ -270,6 +287,12 @@ pub(crate) fn planned(
     }
     if why == Why::Covered {
         copy.covered = copy.covered.saturating_add(pieces);
+        // `Some` for both stages [`why`] can call covered: a covered piece is
+        // never `Stage::Unknown` (the veto below in `why`), so the halves sum
+        // to `covered` rather than to something smaller.
+        if let Some(side) = covered_side(stage) {
+            copy.covered_by_stage[side] = copy.covered_by_stage[side].saturating_add(pieces);
+        }
     }
     if picked {
         copy.picked = copy.picked.saturating_add(pieces);
@@ -425,13 +448,15 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
         );
         let mut text = format!(
             "  {}: {:.0} pieces, {:.0} {declarations_text}, {:.0} compared, {:.0} picked, \
-             {}% covered, marks<={:.0}{}, stages {}",
+             {}% covered (cs {:.0}/ps {:.0}), marks<={:.0}{}, stages {}",
             key(*span),
             per_frame(c.pieces),
             per_frame(c.declarations),
             per_frame(c.compared),
             per_frame(c.picked),
             whole_percent(c.covered, c.pieces),
+            per_frame(c.covered_by_stage[0]),
+            per_frame(c.covered_by_stage[1]),
             per_frame(s.pending.marks).ceil(),
             if s.pending.unbounded > 0 { "+gfx" } else { "" },
             stage_labels(stages),
@@ -462,8 +487,11 @@ fn why(compared: bool, covered: bool, class: StoreClass, stage: Stage) -> Why {
         return Why::Whole;
     }
     // A caller can ask for coverage; it cannot claim it. Only the dword family
-    // is ever covered, whatever the plan reports (T008a's `StoreClass`).
-    if covered && class.covered() {
+    // is ever covered, whatever the plan reports (T008a's `StoreClass`), and
+    // never through a stage whose stores could not be named: the writer of the
+    // range is not known, so nothing may say the journal would cover it
+    // (T007 §5.1). Both are decided here, from what the call already holds.
+    if covered && class.covered() && stage != Stage::Unknown {
         return Why::Covered;
     }
     if class.bits() == 0 {
@@ -473,6 +501,16 @@ fn why(compared: bool, covered: bool, class: StoreClass, stage: Stage) -> Why {
         return Why::UnknownStage;
     }
     Why::Other
+}
+
+/// Which half of [`Copy::covered_by_stage`] a covered piece goes in: compute,
+/// pixel, or `None` for a stage [`why`] never calls covered.
+const fn covered_side(stage: Stage) -> Option<usize> {
+    match stage {
+        Stage::Compute => Some(0),
+        Stage::Graphics => Some(1),
+        Stage::Unknown => None,
+    }
 }
 
 /// The class bucket of `class`: its index in [`CLASS_NAMES`], or the union
@@ -579,6 +617,13 @@ mod tests {
     fn buckets(span: (u64, u64)) -> Option<[u64; WHY]> {
         let all = super::spans().lock().unwrap_or_else(|e| e.into_inner());
         all.as_ref()?.get(&span).map(|s| s.copy.why)
+    }
+
+    /// The covered pieces of `span` by stage, compute and pixel, before a
+    /// drain.
+    fn covered_split(span: (u64, u64)) -> Option<[u64; 2]> {
+        let all = super::spans().lock().unwrap_or_else(|e| e.into_inner());
+        all.as_ref()?.get(&span).map(|s| s.copy.covered_by_stage)
     }
 
     /// Every byte position `needle` starts at in `text` with its strings and
@@ -1258,6 +1303,51 @@ mod tests {
     }
 
     #[test]
+    fn a_covered_piece_is_split_by_the_stage_that_declared_it() {
+        let _turn = fresh();
+        const SPAN: (u64, u64) = (0x8000, 0x80_0000);
+        // §5's `M` is the compute share of the covered pieces: a pixel stage's
+        // marks are the rasterizer's, so a copy covered mostly by pixel has no
+        // computable ceiling and the split has to be counted where the stage is
+        // still known, not inferred later.
+        planned(SPAN, 1, 60, true, true, false, Class::DWORD, Stage::Compute);
+        planned(
+            SPAN,
+            1,
+            40,
+            true,
+            true,
+            false,
+            Class::DWORD,
+            Stage::Graphics,
+        );
+        // A stage whose stores could not be named cannot be covered at all:
+        // the piece falls to `unknown stage`, and to neither half.
+        planned(SPAN, 1, 9, true, true, false, Class::DWORD, Stage::Unknown);
+
+        let split = covered_split(SPAN).expect("the span");
+        assert_eq!(split, [60, 40], "compute 60, pixel 40");
+        assert_eq!(split.iter().sum::<u64>(), 100, "the halves sum to covered");
+        assert_eq!(
+            buckets(SPAN),
+            Some([100, 0, 0, 9, 0]),
+            "the unknown stage's piece is not covered"
+        );
+
+        let lines = drained(1.0);
+        assert!(
+            lines[0].contains("journal-covered 91.7% (100 pieces)"),
+            "{}",
+            lines[0]
+        );
+        let copy = lines
+            .iter()
+            .find(|l| l.starts_with("  0x8000+0x800000: "))
+            .expect("the copy");
+        assert!(copy.contains("92% covered (cs 60/ps 40)"), "{copy}");
+    }
+
+    #[test]
     fn a_piece_is_in_one_bucket() {
         // The reason decision on its own, every way a piece can fall.
         assert_eq!(why(true, true, Class::DWORD, Stage::Compute), Why::Covered);
@@ -1272,6 +1362,14 @@ mod tests {
         );
         assert_eq!(
             why(true, false, Class::DWORD, Stage::Unknown),
+            Why::UnknownStage
+        );
+        // A covered request through a stage whose stores could not be named is
+        // not covered: the range has no nameable writer, so neither the class
+        // nor the plan's word can say the journal would cover it. Fail closed
+        // on what the call already holds.
+        assert_eq!(
+            why(true, true, Class::DWORD, Stage::Unknown),
             Why::UnknownStage
         );
         assert_eq!(why(true, false, Class::NARROW, Stage::Compute), Why::Other);
