@@ -200,7 +200,7 @@ impl Plan {
     ///
     /// Called by the plan worker, or where a plan nobody began is joined (§9);
     /// only the caller that moved `Queued` to `Running` does the work.
-    pub(crate) fn run(&self) {
+    pub(crate) fn run(self: &Arc<Self>) {
         {
             let mut state = lock(&self.state);
             if *state != PlanState::Queued {
@@ -212,22 +212,12 @@ impl Plan {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = crate::host::PREPARING[0].load(Ordering::Relaxed);
-        // SAFETY: the caller holds an `Arc<Plan>` for the length of this call
-        // (the worker's queue and its local, `Batch.plan`, or the thread that
-        // joined it), and `wide_each` returns only when every number it handed
-        // out is done — so nothing dereferences the pointer after this returns.
+        // Keep the plan alive until every number handed out has completed.
         // One number is one slot, and a slot's runs are one job: nothing here
         // touches one copy twice at once (§7, R3).
-        #[derive(Clone, Copy)]
-        struct Me(*const Plan);
-        unsafe impl Send for Me {}
-        unsafe impl Sync for Me {}
-        let me = Me(std::ptr::from_ref(self));
+        let me = self.clone();
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::shadow::wide_each(self.slots.len(), move |i| {
-                // SAFETY: as above; `i` is below `slots.len()`.
-                unsafe { &*me.0 }.slot_runs(i);
-            });
+            crate::shadow::wide_each(self.slots.len(), move |i| me.slot_runs(i));
         }));
         #[cfg(feature = "diagnostics")]
         crate::host::plan_work(began.elapsed().as_nanos() as u64);
@@ -286,7 +276,7 @@ impl Plan {
     /// run of the copy has finished or failed first — never only the runs the
     /// caller needs — and then the copy's declared set's generation decides
     /// between `Claimed` and `Refused` (§10, R2).
-    pub(crate) fn resolve(&self, shadow: &Arc<Shadow>) -> Resolved {
+    pub(crate) fn resolve(self: &Arc<Self>, shadow: &Arc<Shadow>) -> Resolved {
         let Some(&i) = self.at.get(&(Arc::as_ptr(shadow) as usize)) else {
             return Resolved::Absent;
         };
@@ -325,7 +315,7 @@ impl Plan {
 
     /// Waits until `i`'s runs are all over, the plan ended, or its work is done:
     /// a plan nobody began is run where it is joined (§9).
-    fn join(&self, i: usize) {
+    fn join(self: &Arc<Self>, i: usize) {
         let mut state = lock(&self.state);
         loop {
             if self.slots[i].complete() || matches!(*state, PlanState::Done | PlanState::Failed | PlanState::Voided) {
@@ -344,7 +334,7 @@ impl Plan {
     /// Joins every slot no point of use reached and returns how many: the net
     /// that keeps a plan from outliving its submission (§11.2 step 9). On a
     /// normal submission this is 0, and `Host::submit` asserts it.
-    pub(crate) fn resolve_all(&self) -> usize {
+    pub(crate) fn resolve_all(self: &Arc<Self>) -> usize {
         let mut joined = 0;
         for slot in &self.slots {
             if slot.resolved.load(Ordering::Acquire) != 0 {
@@ -359,7 +349,7 @@ impl Plan {
 
     /// Voids the plan and joins it: a void cannot cancel work already running,
     /// so nothing of any copy may be left in the air (§10, R1; §11.2 step 4).
-    pub(crate) fn void_and_join(&self) {
+    pub(crate) fn void_and_join(self: &Arc<Self>) {
         {
             let mut state = lock(&self.state);
             match *state {

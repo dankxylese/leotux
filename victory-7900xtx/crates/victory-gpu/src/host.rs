@@ -6545,6 +6545,7 @@ impl Host {
         let mut planned = false;
         let mut done_with = [0; 2];
         let mut stale_settled = false;
+        let mut stale_to_settle = None;
         let refresh_beside = refresh_beside();
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
@@ -6633,14 +6634,7 @@ impl Host {
             // was found declared where the title's bytes went under it.)
             done_with[1] = crate::shadow::ranges_done_with()[0];
             if !stale.is_empty() {
-                // What is refreshed is refreshed again behind the flights.
-                if batch.void_and_join_plan() {
-                    // (A plan still in the air is voided and joined first: the
-                    // settle below lands title memory no in-flight asking can
-                    // see, and the inline pass must not run beside a live plan
-                    // — §10, R1; §11.2 step 4.)
-                    stale_settled = true;
-                }
+                // Finish the old borrow of the batch before plan cleanup.
                 if let Some(refreshing) = refreshing.take() {
                     let _took = refreshing.end();
                     #[cfg(feature = "diagnostics")]
@@ -6650,9 +6644,7 @@ impl Host {
                     }
                     stale_settled = true;
                 }
-                let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
-                settled += settling.elapsed();
+                stale_to_settle = Some((stale, ranges));
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
             let settling = std::time::Instant::now();
@@ -6679,6 +6671,20 @@ impl Host {
                 let _ = SPLIT[6].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |ns| Some(ns.saturating_sub(took) + waited));
             }
         });
+        if let Some((stale, ranges)) = stale_to_settle {
+            // What is refreshed is refreshed again behind the flights, after
+            // the old refresh's borrow of the batch has ended.
+            if batch.void_and_join_plan() {
+                // (A plan still in the air is voided and joined first: the
+                // settle below lands title memory no in-flight asking can
+                // see, and the inline pass must not run beside a live plan
+                // — §10, R1; §11.2 step 4.)
+                stale_settled = true;
+            }
+            let settling = std::time::Instant::now();
+            self.settle_stale(&mut submitted, runs, stale, &ranges);
+            settled += settling.elapsed();
+        }
         // Done beside: once more only if a declared range left its copy
         // meanwhile. The refreshes found it declared and left it alone, and
         // what puts the title's bytes under flights' writes found it gone:
