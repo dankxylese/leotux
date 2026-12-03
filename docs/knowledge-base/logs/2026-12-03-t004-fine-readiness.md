@@ -1,0 +1,147 @@
+# T004 — fine-grained readiness for the refresh-ahead wait: tests-ready
+
+State: **`tests-ready`** (`docs/knowledge-base/parallel-development.md`). No
+production behaviour changed, no cargo, no build, no Wine test, no game launch.
+Run101 was active (`gta6-leotux-run101-t042-attempts.service`) throughout this
+stage; that hold stands for as long as it does.
+
+Lane: branch `leotux-t004-fine-readiness`, worktree
+`/home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/t004-fine-readiness`,
+base master `6d79d010b7d4db2333c6aaa7a244f2ed3c258bf0`. Running findings (design
+drift, anchors, open questions) are kept outside Git at
+`/home/manse/A.Projects/GTA6-Emulation/run-dirs/fleet/t004-findings.md`.
+
+## What was done
+
+1. **T003 re-verified against master, not against its own line numbers.**
+   The design note was written at `0a921c6`; 152 commits have landed since. Its
+   design maps onto current master unchanged, and only its line numbers moved:
+   `host.rs` anchors are exact (`6389`, `6422`, `6534`, `6603`, `6611`, `6644`,
+   `6693`, `6694`, `9025`, `9735`, `9754`, `9783`, `9832`, `10052`, `10166`),
+   `host/beside.rs` is byte-for-byte the same file (`serve` 100, `Begun::end`
+   178), `shadow.rs` drifted by +128 (`PREPARED`, `wide`, `wide_each`,
+   `Drop`), +222 (`writing`), +248 (`update`), +1026 (`walk_stale`), +1033
+   (`take_parts`), and `watch.rs` by +260 to +462 (`JOURNAL` 546, `writes`
+   1826, `ask_once` 1567). The load-bearing facts were re-checked by content —
+   memo-before-work in `refresh_ahead` (10074–10093), exact `Runs::add_exact`
+   (9073), `flush_all`'s read guard ending before any update (10185–10213),
+   `update`'s `busy` taken from the live `pending` (5109–5119),
+   `stale_under_writes` reading the live set only (4767–4783), `writing`'s two
+   `pending` pushes (4340, 4365) with its early return for a held range (4333),
+   and `wide`'s decrement-after-`job()` panic hazard (2053–2060). Evidence and
+   the full anchor table: the findings file.
+
+2. **The seam, committed on its own (`833aeb99`).** `host/plan.rs` holds
+   `Plan`/`Slot`/`PlanState`/`Resolved` — the types, fields and signatures
+   T003 §11.1 names, a debug assertion that a plan holds one slot a copy (§7),
+   and `todo!` bodies for the four operations that would change a copy (`run`,
+   `resolve`, `resolve_all`, `void_and_join`). Nothing outside `#[cfg(test)]`
+   makes a `Plan` or calls one, no submission reads `Batch.plan`, and the file
+   is `#[allow(dead_code)]`. Two facts the design needs were added where they
+   belong and are read by nothing in production: `Shadow.pending_epoch`
+   (bumped under `pending`'s lock, **only when the declared set actually
+   changes**) and a `cfg(test)` in-flight count of `Shadow::update`s of one copy
+   (T003 §12's R3 measure, `shadow::overlap`). A `cfg(test)` gate module lets a
+   test hold one run of one copy — T003 §12's "one artificially slow" copy and
+   its panicking run.
+
+   *Why a seam at all:* the six discriminating tests name `Plan`, `Slot`, the
+   epoch, `resolve`/`resolve_all` and a per-run rendezvous. Without them the
+   tests cannot be written; with a bed that re-implemented the mechanism they
+   would prove nothing about production. This is the minimum that lets the
+   tests be read, and it is behaviour-free by construction.
+
+3. **Six regression tests, in the existing bed** (`mod refresh_tests`,
+   `host.rs:12197`), never a second bed (T003 §12). Commit: this one.
+
+## Tests, commands, predicted RED
+
+Run under the lane's usual Windows target, from `victory-7900xtx/`:
+
+```
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact <name>
+```
+
+| test (`host::refresh_tests::…`) | predicted failure today |
+| --- | --- |
+| `independent_copies_of_one_plan_do_not_wait_for_each_other` | `Plan::run` panics `todo!` ("T004 production: run the plan's slots over wide_each…"); the plan thread ends, and the assertion is *"the plan never reached the gate: does `Plan::run` consult `gate::at` before each run, and did it end first?"* |
+| `a_use_joins_the_whole_slot_of_its_copy` | same `todo!` panic; *"the plan never reached its second run's gate"* |
+| `a_departure_refuses_the_claim_and_a_plain_update_repairs_the_bytes` | `Plan::run` panics `todo!` at the plan's first run; the epoch facts before it already hold (`pending_epoch` moved, `stale_under_writes` false), so once `run` exists the assertion that must fail next is `plan.resolve(..) == Refused` — *"a claim survived a departure from the copy's declared set"* |
+| `a_flush_resolves_planned_copies_before_it_reads_the_journal` | the flush returns (it resolves nothing today) and then fails *"the flush left the plan's copies unresolved"*. This is the intended RED shape: an implementation that resolved *inside* `flush_all`'s journal read guard would instead never return, and the deadline message names it. |
+| `a_panicking_run_fails_its_slot_and_wakes_the_waiters` | `Plan::run` panics before the gate; the waiter's `resolve` panics too, so the message is *"the waiter was not woken by the failed plan: Disconnected"* |
+| `resolve_all_joins_every_copy_no_point_of_use_reached` | `Plan::run` panics `todo!` at once; once `run` exists, `resolve_all` panics `todo!` — *"T004 production: join the slots no point of use reached, and count them…"* |
+
+No test is expected GREEN. Each fails with its own name and message; none can
+hang: the two gate tests stop waiting the moment the plan thread ends, and
+every other wait has a deadline whose message names the wrong-order failure it
+would catch.
+
+## Controls that must stay GREEN (unchanged by this lane)
+
+Same command shape, `--exact` each:
+
+- `host::refresh_tests::refreshed_ranges_hold_title_memory` — the bed's own
+  random title/shader/copy interleaving.
+- `host::refresh_tests::landings_title_writes_and_light_refreshes_at_once` —
+  landings, merges, sends and light refreshes at once; the `cfg(test)` overlap
+  count must stay at 1 through it.
+- `host::refresh_tests::the_runs_of_one_copy_are_one_job_of_the_flush` —
+  run27's freeze on a copy's second run.
+- `host::refresh_tests::a_flush_hands_one_job_a_copy`
+- `host::refresh_tests::unchanged_ranges_are_known` — the notes' "nothing new".
+- `host::beside::tests::work_begun_is_done_at_its_end_whoever_did_it`,
+  `host::beside::tests::a_panic_of_the_work_comes_out_at_its_end` — the kept
+  thread's contract that the plan worker will not use.
+- `host::batch::title_writes_make_textures_due_again`,
+  `host::batch::a_texture_is_checked_once_per_submission` — `Batch::default()`
+  with the new field.
+- Whole suite: `cargo test --profile diag -p victory-gpu --lib --locked
+  --target x86_64-pc-windows-msvc -- --test-threads=1`.
+
+The only production-path edits in these two commits are additive and read by
+nothing: `Runs` becomes `pub(crate)` (the seam's signature names it), `Batch`
+gains `plan` (default `None`), `Shadow` gains `pending_epoch` (two increments
+under locks already held) and the `cfg(test)` overlap count.
+
+## Design findings for the production stage
+
+1. **The epoch must move only when the declared set changes.** `writing`
+   returns early for a range already declared (4332–4335) and the title
+   declares the same ranges thousands of times a frame; an epoch bumped per
+   declaration would refuse nearly every claim and the design would collapse
+   into the plain path. `copy_back_done` bumps only when a range actually left
+   (with the relay, another submission may still hold it). The seam's
+   `Shadow::pending_epoch` already does exactly this; the production stage must
+   not "improve" it into an unconditional bump.
+2. **`Plan::run` must consult `gate::at` before each run** (test builds only).
+   The gate tests check for it explicitly and fail with a message that names
+   the omission rather than hanging.
+3. **The journal order is already right in `flush_all`/`flush_one`** — the
+   read guard is a block that ends before any `update`. The production change
+   must put the resolution *before* that block, never inside it, and
+   `last_ahead` must stay off the plan path (§11.3).
+4. **A failed slot is `Refused`, not `Claimed`**, and the net counts it as
+   joined: R6's "everything else is a refusal or a completion".
+5. **`resolve_all` must not re-join a resolved slot** (the test asserts the
+   second call returns 0), which is what lets its count be the diagnostic §11.5
+   asks for.
+
+## Proposed minimal production file set (next stage)
+
+| file | what the production stage adds |
+| --- | --- |
+| `crates/victory-gpu/src/host/plan.rs` | `Plan::run` (slots over `wide_each`, per-run `catch_unwind`, watermark store, wake), `resolve` (whole-slot join, epoch gate), `resolve_all`, `void_and_join`; the `cfg(test)` gate call |
+| `crates/victory-gpu/src/host.rs` | `Batch::refresh_ahead_plan` (planning half of `refresh_ahead`), `Batch::resolve`/`resolve_all`, resolution in `flush_one`/`flush` before the journal read guard, `submit` wiring at 6603–6669 (delete the `6641–6658` barrier, `again` after void+join), `BESIDE[8]` split and the §11.5 counters |
+| `crates/victory-gpu/src/host/beside.rs` | the `victory-plan` kept worker, `spawn_plan`, queue depth 1 and the backpressure assert (a popped plan still counts as outstanding) |
+| `crates/victory-gpu/src/shadow.rs` | none expected: the epoch and the `cfg(test)` overlap count are already here |
+
+`watch.rs`, `list/*`, `queue/*`, `descriptor/*` need no change.
+
+## Pending for the orchestrator
+
+- Measure the intentional RED under Wine with the commands above and report the
+  six names and messages; then resume this lane for production.
+- No runtime candidate, no launch, no kernel/guard work: all of that is out of
+  scope (T017's).
+- The shared `docs/knowledge-base/TODO.md` was not edited.
