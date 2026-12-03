@@ -240,7 +240,26 @@ pub(crate) fn planned(
     class: StoreClass,
     stage: Stage,
 ) {
-    todo!("T008b: the census's counters and their line")
+    let why = why(compared, covered, class, stage);
+    let mut all = spans().lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    if all.len() >= SPANS && !all.contains_key(&span) {
+        return;
+    }
+    let copy = &mut all.entry(span).or_default().copy;
+    copy.declarations = copy.declarations.saturating_add(ranges);
+    copy.pieces = copy.pieces.saturating_add(pieces);
+    copy.why[why.at()] = copy.why[why.at()].saturating_add(pieces);
+    if compared {
+        copy.compared = copy.compared.saturating_add(pieces);
+    }
+    if why == Why::Covered {
+        copy.covered = copy.covered.saturating_add(pieces);
+    }
+    if picked {
+        copy.picked = copy.picked.saturating_add(pieces);
+    }
+    copy.stages |= stage.bit();
 }
 
 /// One draw's or dispatch's pendings: `sites` store instructions the program
@@ -251,7 +270,23 @@ pub(crate) fn planned(
 /// 1024 groups of 64 threads through two sites is 131 072 marks, and a number
 /// that would overflow saturates rather than wraps.
 pub(crate) fn pending(span: (u64, u64), sites: u32, invocations: Option<u64>) {
-    todo!("T008b: the census's counters and their line")
+    let sites = u64::from(sites);
+    let mut all = spans().lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    if all.len() >= SPANS && !all.contains_key(&span) {
+        return;
+    }
+    let pending = &mut all.entry(span).or_default().pending;
+    match invocations {
+        Some(invocations) => {
+            pending.marks = pending
+                .marks
+                .saturating_add(sites.saturating_mul(invocations));
+        }
+        // Counted, and left out of the ceiling: a pixel stage's executions are
+        // the rasterizer's, and unmeasurable from here.
+        None => pending.unbounded = pending.unbounded.saturating_add(1),
+    }
 }
 
 /// One declaration before the join: its copy, its class, the stage of the
@@ -261,7 +296,17 @@ pub(crate) fn pending(span: (u64, u64), sites: u32, invocations: Option<u64>) {
 /// one declaration or 29 — and the class histogram the coverage rate is
 /// explained by.
 pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: Stage, pieces: u64) {
-    todo!("T008b: the census's counters and their line")
+    let mut all = spans().lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    if all.len() >= SPANS && !all.contains_key(&span) {
+        return;
+    }
+    let declared = &mut all.entry(span).or_default().declared;
+    declared.all = declared.all.saturating_add(1);
+    declared.pieces = declared.pieces.saturating_add(pieces);
+    let slot = class_slot(class);
+    declared.classes[slot] = declared.classes[slot].saturating_add(1);
+    declared.stages |= pipeline_stage.bit();
 }
 
 /// The one drain and the one printer: what the tick since the last call
@@ -271,13 +316,19 @@ pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: S
 /// Called with the census off, the map is still drained and dropped: the
 /// growth is bounded whether or not the line is printed.
 pub(crate) fn line(frames: f64) {
-    todo!("T008b: the census's counters and their line")
+    for text in drained(frames) {
+        tracing::info!("{text}");
+    }
 }
 
 /// [`line`]'s work, as the lines it would print: nothing when the tick is
 /// empty or the census is off, and in either case nothing left behind.
 fn drained(frames: f64) -> Vec<String> {
-    todo!("T008b: the census's counters and their line")
+    let all = take();
+    if all.is_empty() || !on() {
+        return Vec::new();
+    }
+    render(&all, frames)
 }
 
 /// Everything the tick counted, dropped.
@@ -291,51 +342,201 @@ fn take() -> HashMap<(u64, u64), Span> {
 
 /// The line, from what was drained.
 fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
-    todo!("T008b: the census's counters and their line")
+    // A tick that counted no frame divides by one, as `traffic` does: never by
+    // zero.
+    let frames = frames.max(1.0);
+    let mut copies: Vec<((u64, u64), &Span)> = all.iter().map(|(&span, s)| (span, s)).collect();
+    copies.sort_by_key(|&(span, s)| (std::cmp::Reverse(s.copy.pieces), span));
+
+    let mut declarations = 0u64;
+    let mut declared = 0u64;
+    let mut compared = 0u64;
+    let mut covered = 0u64;
+    let mut why = [0u64; WHY];
+    let mut marks = 0u64;
+    let mut unbounded = 0u64;
+    for (_, s) in &copies {
+        declarations = declarations.saturating_add(s.copy.declarations);
+        declared = declared.saturating_add(s.copy.pieces);
+        compared = compared.saturating_add(s.copy.compared);
+        covered = covered.saturating_add(s.copy.covered);
+        for (total, &n) in why.iter_mut().zip(s.copy.why.iter()) {
+            *total = total.saturating_add(n);
+        }
+        marks = marks.saturating_add(s.pending.marks);
+        unbounded = unbounded.saturating_add(s.pending.unbounded);
+    }
+
+    let per_frame = |n: u64| n as f64 / frames;
+    let mb = |n: u64| per_frame(n) * PIECE / 1e6;
+    let copies_text = plural(copies.len() as u64, "copy", "copies");
+    let declarations_text = plural(
+        per_frame(declarations).round() as u64,
+        "declaration",
+        "declarations",
+    );
+    let mut lines = Vec::with_capacity(TOP + 1);
+    lines.push(format!(
+        "card census per frame: {} {copies_text}, {:.0} {declarations_text}, {:.0} pieces declared ({:.1} MB), \
+         {:.0} compared ({:.1} MB), {:.0} fetched whole; journal-covered {:.1}% ({:.0} pieces), \
+         fallback {:.1}% (unknown view {:.1}%, unknown stage {:.1}%, other class {:.1}%, \
+         not compared {:.1}%); marks at most {:.0} (compute {:.0}, pixel unbounded {}); the most:",
+        copies.len(),
+        per_frame(declarations),
+        per_frame(declared),
+        mb(declared),
+        per_frame(compared),
+        mb(compared),
+        per_frame(why[Why::Whole.at()]),
+        percent(covered, declared),
+        per_frame(covered),
+        percent(declared.saturating_sub(covered), declared),
+        percent(why[Why::UnknownView.at()], declared),
+        percent(why[Why::UnknownStage.at()], declared),
+        percent(why[Why::Other.at()], declared),
+        percent(why[Why::Whole.at()], declared),
+        per_frame(marks).ceil(),
+        per_frame(marks).ceil(),
+        unbounded,
+    ));
+
+    for (span, s) in copies.iter().take(TOP) {
+        let c = &s.copy;
+        let stages = c.stages | s.declared.stages;
+        let declarations_text = plural(
+            per_frame(c.declarations).round() as u64,
+            "declaration",
+            "declarations",
+        );
+        let mut text = format!(
+            "  {}: {:.0} pieces, {:.0} {declarations_text}, {:.0} compared, {:.0} picked, \
+             {}% covered, marks<={:.0}{}, stages {}",
+            key(*span),
+            per_frame(c.pieces),
+            per_frame(c.declarations),
+            per_frame(c.compared),
+            per_frame(c.picked),
+            whole_percent(c.covered, c.pieces),
+            per_frame(s.pending.marks).ceil(),
+            if s.pending.unbounded > 0 { "+gfx" } else { "" },
+            stage_labels(stages),
+        );
+        // The pre-join side: how many declarations the joined ranges were made
+        // of, and of what classes.
+        let _ = write!(text, ", pre-join {}", s.declared.all);
+        if s.declared.all > 0 {
+            let _ = write!(text, " ({})", class_list(&s.declared.classes));
+        }
+        lines.push(text);
+    }
+    if let Some(last) = lines.last_mut() {
+        last.push_str(" (VICTORY_CARD_CENSUS)");
+    }
+    lines
 }
 
 /// Why a declared piece is not covered, or that it is: the one place the
 /// buckets are decided, so they cannot overlap.
 fn why(compared: bool, covered: bool, class: StoreClass, stage: Stage) -> Why {
-    todo!("T008b: the census's counters and their line")
+    if !compared {
+        return Why::Whole;
+    }
+    // A caller can ask for coverage; it cannot claim it. Only the dword family
+    // is ever covered, whatever the plan reports (T008a's `StoreClass`).
+    if covered && class.covered() {
+        return Why::Covered;
+    }
+    if class.bits() == 0 {
+        return Why::UnknownView;
+    }
+    if stage == Stage::Unknown {
+        return Why::UnknownStage;
+    }
+    Why::Other
 }
 
 /// The class bucket of `class`: its index in [`CLASS_NAMES`], or the union
 /// bucket for a set of two or more.
 fn class_slot(class: StoreClass) -> usize {
-    todo!("T008b: the census's counters and their line")
+    match class.bits() {
+        0 => 0,  // none
+        1 => 1,  // dword
+        2 => 2,  // narrow
+        4 => 3,  // typed
+        8 => 4,  // atomic
+        16 => 5, // other
+        _ => 6,  // a union of classes
+    }
 }
 
 /// A copy's key, in `traffic`'s own form (`0x88af0000+0xae00000`), so the two
 /// lines join on it offline.
 fn key((start, len): (u64, u64)) -> String {
-    todo!("T008b: the census's counters and their line")
+    format!("{start:#x}+{len:#x}")
 }
 
 /// `part` of `whole`, in percent; zero of nothing is zero.
 fn percent(part: u64, whole: u64) -> f64 {
-    todo!("T008b: the census's counters and their line")
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
 }
 
 /// `part` of `whole`, in whole percent, rounded half up.
 fn whole_percent(part: u64, whole: u64) -> u64 {
-    todo!("T008b: the census's counters and their line")
+    if whole == 0 {
+        0
+    } else {
+        part.saturating_mul(100).saturating_add(whole / 2) / whole
+    }
 }
 
 /// `one` or `many`, for a count the line prints.
 fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
-    todo!("T008b: the census's counters and their line")
+    if n == 1 { one } else { many }
 }
 
 /// The stages of a copy's declarations: `cs`, `gfx`, `?`, or several of them.
 fn stage_labels(bits: u8) -> String {
-    todo!("T008b: the census's counters and their line")
+    let mut out = String::new();
+    for (bit, label) in [
+        (Stage::Compute.bit(), "cs"),
+        (Stage::Graphics.bit(), "gfx"),
+        (Stage::Unknown.bit(), "?"),
+    ] {
+        if bits & bit != 0 {
+            if !out.is_empty() {
+                out.push('|');
+            }
+            out.push_str(label);
+        }
+    }
+    if out.is_empty() {
+        out.push('?');
+    }
+    out
 }
 
 /// The pre-join declarations by class: `dword 27, atomic 2` — the journal's
 /// own class first, and "no class at all" last, where it reads as an aside.
 fn class_list(counts: &[u64; CLASSES]) -> String {
-    todo!("T008b: the census's counters and their line")
+    let mut out = String::new();
+    for i in [1, 2, 3, 4, 5, 6, 0] {
+        let n = counts[i];
+        if n == 0 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{} {n}", CLASS_NAMES[i]);
+    }
+    if out.is_empty() {
+        out.push_str("no class");
+    }
+    out
 }
 
 #[cfg(test)]
