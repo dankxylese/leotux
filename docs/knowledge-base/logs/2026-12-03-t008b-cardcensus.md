@@ -339,3 +339,23 @@ First real gate: the orchestrator's Windows diagnostics compile (already
 `--no-run` clean here) plus the focused run above, then a fresh-context
 verifier. No runtime request; nothing here changes the binary's behaviour, so
 no run is needed for this lane.
+
+## Orchestrator: the contract test is ignored until T008c (2026-12-03)
+
+Lane rule: a lane merges green; an intentional RED is a proof stage, not an
+integration state, and T008c cannot start before T004. The orchestrator
+therefore added `#[ignore = "T008c adds the one drain call; RED by
+construction until then: no cardcensus::line(frames); in host.rs (measured
+2026-12-03)"]` to `the_drain_is_one_call_at_the_meter_lines_site` — a
+test-only, one-attribute change (the orchestrator's small-fix exception; no
+production or public behaviour). T008c's first hunk is to add the call, run
+this test with `--ignored` (it is the intentional RED), then delete the
+attribute so the merged gate is 12/12.
+
+Measured at this head in the prefixed gate environment:
+
+- focused `--features diagnostics`: **11 passed, 0 failed, 1 ignored**;
+- non-feature full serial: **565 passed, 2 failed, 43 ignored** — the two
+  established descriptor exposure failures, no new name.
+
+Both logs under `run-dirs/review-gates/t008b/`.

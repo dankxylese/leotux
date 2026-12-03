@@ -974,6 +974,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "T008c adds the one drain call; RED by construction until then: \
+                no cardcensus::line(frames); in host.rs (measured 2026-12-03)"]
     fn the_drain_is_one_call_at_the_meter_lines_site() {
         const HOST: &str = include_str!("host.rs");
         // Exactly one `cardcensus::line(frames);`, in the meter's closure —
