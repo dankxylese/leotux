@@ -2,13 +2,17 @@
 
 State: **`tests-ready`** — `production-ready` at `2ea9f51d`, returned here twice by
 measurement: the central mutation gate's catch-unwind mutation was not killed (the
-test that should pin it was corrected), and the second-use test's last assertion was
-measured unreachable twice — first its span (Finding 5, `f6a9517e`), then its bytes
-(Finding 6, `699e04a5` and `45faae8c`), a witness no honest fixture can reach. The
-GREEN, the mutations, their controls and the full serial gate are the orchestrator's
-to measure. History: tests RED-proven centrally at `1fa401fa`, production
-implemented at `2ea9f51d`; this lane has run no Windows test binary, no Wine and no
-game (owner's hold) — compile checks only.
+test that should pin it was corrected), and the second-use test's assertion about
+bytes was given up twice — first for its span (Finding 5, `f6a9517e`), then for a
+reason that did not hold (Finding 6, `699e04a5` and `45faae8c`): the fixture had
+never entered the copy's address space, so the flush short-circuited before it
+judged a byte, and the reason recorded for dropping the assertion was about a
+question the code never asked (Finding 7, `f9e6f2f9`). The assertion is back, and
+every plan-bed run now names its copy (`f843cbb9`). The GREEN, the mutations, their
+controls and the full serial gate are the orchestrator's to measure. History:
+tests RED-proven centrally at `1fa401fa`, production implemented at `2ea9f51d`;
+this lane has run no Windows test binary, no Wine and no game (owner's hold) —
+compile checks only.
 
 Lane: branch `leotux-t004-fine-readiness`, worktree
 `/home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/t004-fine-readiness`,
@@ -1012,6 +1016,15 @@ measurement showed it — Finding 6. That assertion is gone.*
 
 ### Finding 6 (blocking, measured at `630915a1`): the byte assertion was unreachable — the landing ends the page's write
 
+*(The reason recorded below is wrong, and the next verifier's reading of the code
+plus the orchestrator's measurements showed it: the flush never asked the journal
+about any page's write — it never got that far. The fixture's spans were outside the
+copy, `asks` clamped them to nothing, and `nothing_new_fast` answered `true` on its
+first line. See Finding 7, which restores the assertion this finding gave up. What
+stands here is the measurement — the test failed at the byte assertion at
+`630915a1` — and the account of what `crate::land` does; what falls is the
+explanation of why a refresh could not copy the landing.)*
+
 The orchestrator ran the corrected test at `630915a1` in the prefixed gate
 environment. It passed the run-stays-queued assertion and then failed the byte
 assertion (`host.rs:13466`, `the second use's refresh did not run: the copy still
@@ -1090,19 +1103,150 @@ or copied) — in this fixture the answer is legitimately "clean". That a copy e
 holding a landing's bytes in production is `crate::land`'s merge and the guards'
 landing notes, not this test, and nothing here measures that.
 
+### Finding 7 (substantive, second verifier; the orchestrator's measurements confirm): the second-use fixture never left the copy's address space
+
+Every span in the fixture was an **offset**, and `Runs` holds **title addresses**.
+
+`Runs` (`host.rs:9108`) is a list of `(from, to)` ranges of a copy's *title* memory,
+and both ends of every ask are clamped to the copy: `asks` (`shadow.rs:5358`)
+intersects `[address, address + len)` with `[self.start, self.start + self.len)` and
+answers `None` when nothing is left, and `update` (`shadow.rs:5166`) clamps the same
+way. The copy starts at `region`, a `VirtualAlloc` address far above zero, so
+`(0, PAGE)` intersected with it is empty. `nothing_new_fast` (`shadow.rs:5319`)
+answers `true` from the `else` arm of its first statement, the `let … else` that
+asks `Shadow::asks` — so the flush **dropped the run without looking at the copy**,
+and the `judged_runs` seam counted exactly that: it is incremented before the
+question is asked (`Batch::flush_all`, `host.rs:10432`), so it recorded a run taken,
+judged, and dropped on an answer about no bytes at all. That is what Finding 6
+mistook for "the landing ends the page's write": nothing ever asked the journal
+anything.
+
+**Finding 6's probe failed for the same reason.** `copy.writing(region + FROM, N)`
+after `copy_back_done` only adds a declared range; the run's span was still
+`(0, PAGE)`, so `asks` still answered `None` and the run was still dropped before any
+`update`. The probe changed the fixture's declared set, not its address space.
+
+**The correction** (`f9e6f2f9`, the test alone; no production change). The plan's
+run and both of the submission's `add`s are the copy's own span,
+`run = (region, region + PAGE)` (`host.rs:13485`, `13498`, `13516`); the landing
+stays at `region + PAGE / 4` (`FROM = PAGE / 4`, `N = 1024`) and the `const`
+assertion holds it inside the run. The byte assertion is **restored** after the
+flush (`host.rs:13549`): the copy holds the landed bytes, and the pre-flush read
+(`host.rs:13529`) still asserts it did not before. The `judged_runs` witness stays
+(`host.rs:13559`) as a second witness, not the only one.
+
+**Why it can pass now, from the code.** The copy is `Shadow::unbacked`
+(`shadow.rs:7365`), which leaves `watched` at 0 — neither `1` nor `GUARDED`. Both
+`nothing_new_fast` (`shadow.rs:5323`) and `nothing_new` (`shadow.rs:5264`) test that
+first and answer `false`; neither consults the journal, so no landing note is needed.
+`Shadow::update` then clamps to `[region, region + PAGE)`, finds no declared range
+(`copy_back_done` cleared it, `shadow.rs:4704`) and `update_gap` (`shadow.rs:5502`)
+copies every page of it: the copy holds a note for none, so `walk_stale`'s
+`taken == 0` (`shadow.rs:6607`) is true of all of them — whether `writes_taken`
+answers from the write watch or falls to `NOT_WATCHED` and copies the span whole
+(`shadow.rs:5528`). That is the shape the runtime has for memory that is not
+write-watched, which `Shadow::asks`' own doc says is copied whole at every refresh.
+`copy_back_done` copies nothing and the fixture writes no landing note, so the bytes
+are the refresh's work.
+
+**What the fixture still is not.** The unwatched-copy shape, not the watched one: in
+the watcher's shape `crate::land` puts the landing's bytes into the copy itself
+(`land.rs`, `taken`) and the flush is right to answer "nothing new". The finding
+this test drives is the claim's **re-application**, and both shapes drop the second
+use's run the same way; what the byte assertion adds is that in a shape where only a
+refresh can carry the bytes, the drop is visible as stale bytes and not only as a
+missing run.
+
+**The REDs, re-predicted.** Drop `&& shadow.pending_epoch() == slot.pending_epoch()`
+from `Batch::resolve`'s `if let` (`host.rs:10291`), nothing else:
+
+```
+thread 'host::refresh_tests::a_second_use_after_a_landing_keeps_its_own_refresh' panicked at
+crates/victory-gpu/src/host.rs:13520:
+a run queued after the copy's first use was dropped: the landing moved the copy's
+declared set, so the claim no longer describes its bytes and the second use's own
+refresh must stay
+```
+
+That assertion removed as well, so a mutant reaches the flush:
+
+```
+thread 'host::refresh_tests::a_second_use_after_a_landing_keeps_its_own_refresh' panicked at
+crates/victory-gpu/src/host.rs:13549:
+the copy does not hold the landing after the flush: the second use's run was not
+refreshed, and with it queued in the copy's own span nothing else can have put the
+landing's bytes in the copy
+```
+
+In the second order nothing refreshes: the re-applied claim's `drop_claimed` empties
+the copy's `Runs`, `flush` still reaches `flush_all` (its `refreshes` is not empty —
+one entry, no runs) and `jobs()` hands the threads nothing, so the copy keeps its
+zeros and the restored assertion fires before the `judged_runs` one. With the guard
+restored the run survives, the flush copies the span and both witnesses pass.
+
+**Still unproven, exactly.** The GREEN and both orders are the orchestrator's to
+measure; this lane compiled and reasoned, and ran nothing. Two things in the account
+above are read from code and not measured: that `writes_taken` takes the
+write-watch path rather than `NOT_WATCHED` for this span (either way the span is
+copied, which is why the assertion holds both ways), and that no other test in the
+binary leaves a journal note over the fixture's pages — the copies are owned by this
+test, `WATCH` state is process-wide, and a note from another test's title memory
+could only make the flush *more* likely to copy, not less.
+
+### The audit: every other plan-bed fixture, and the two the brief's list did not name
+
+The same slip — spans that are offsets, not the copy's title addresses — was in the
+whole plan bed. Each is fixed at the span and given one line of doc saying what the
+span is and whether the claim is about bytes; **no assertion text and no claim was
+changed**. Two adjacent tests carry the same defect and are fixed with them.
+
+| test | span before | now | what the claim is, and why the span mattered |
+| --- | --- | --- | --- |
+| `a_use_joins_the_whole_slot_of_its_copy` (`host.rs:13312`) | `(0, PAGE)`, `(FAR, FAR + PAGE)` | `(region, region + PAGE)`, `(region + FAR, region + FAR + PAGE)` | the join (whole slot, not a prefix) and R3. State only — but the runs copied nothing, so the plan's work and the `overlap::most() <= 1` check were watching no-ops |
+| `a_departure_refuses_the_claim_and_a_plain_update_repairs_the_bytes` (`13376`) | `(0, LEN)` twice | `(region, region + LEN)`, `(region2, region2 + LEN)` | bytes, but the asserted bytes are the **plain update's**. The run's part is the epoch and the refusal: at `(0, LEN)` it "left the declared range alone" vacuously, not by §5 fact 3 |
+| `a_flush_resolves_planned_copies_before_it_reads_the_journal` (`13580`) | `(0, 2 * PAGE)`, `add(&copy, 0, 2 * PAGE)` | `(region, region + 2 * PAGE)`, `add(&copy, region, ...)` | **the ordering hazard itself.** The hazard is a resolution's `update` asking the journal's write lock inside the read guard; at `(0, …)` the update returned at its clamp and the wrong order could not hang — the test could not have failed for the reason it exists |
+| `a_panicking_run_fails_its_slot_and_wakes_the_waiters` (`13628`) | `(0, PAGE)` twice | the copies' own spans | plan state and the waiters; the gate panics before any `update`, so the span changes nothing the test claims |
+| `resolve_all_joins_every_copy_no_point_of_use_reached` (`13696`) | `(0, PAGE)` twice | the copies' own spans | the net's count and the plan's state |
+| `a_void_joins_the_run_it_cannot_cancel` (`13724`) | `(0, PAGE)` twice | the copies' own spans | the void's join and the plan's state |
+| `independent_copies_of_one_plan_do_not_wait_for_each_other` (`13265`) — not in the brief's list | `(0, PAGE)` twice | `(fast, fast + PAGE)`, `(slow, slow + PAGE)` | independence of the slots; the runs were no-ops, so the held/fast comparison ran no work |
+| `the_runs_of_one_copy_are_one_job_of_the_flush` (`12617`) — not plan-bed, found by the audit | `(0, BIG)`, `(BIG + 3 * PAGE, …)`, and `add(shadow, 0, len)` for the other three copies | the copies' own spans | **liveness.** With every run outside its copy the flush had nothing to do and came back, so the run27 re-entry it exists to catch could not happen, and `take_parts`' megabyte path was never taken. This is the test's first real exercise |
+| `a_flush_hands_one_job_a_copy` (`12567`) | offsets, unchanged | unchanged | the claim is `Batch::jobs`'s grouping, and `jobs` never clamps a span; its `Runs` are shape, and real addresses would churn the expected vectors for nothing. Recorded, not changed |
+
+**Unproven, and worth saying to the orchestrator:** these fixtures are now doing work
+they were not doing before — real copies of up to a megabyte in
+`the_runs_of_one_copy_are_one_job_of_the_flush`, a real journal ask inside the
+flush-ordering test — and none of it is measured here. A new failure in them in the
+next gate is this change's, not a flake; a *hang* in
+`the_runs_of_one_copy_are_one_job_of_the_flush` would be run27's bug rather than a
+regression in the fixture.
+
 ## What the orchestrator runs (Windows target, from `victory-7900xtx/`)
 
 ```
-# 1. the new epoch test (expect 1 passed)
+# 1. the second-use fixture (expect 1 passed)
 cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
   --test-threads=1 --exact host::refresh_tests::a_second_use_after_a_landing_keeps_its_own_refresh
-# 2. the mutation: in crates/victory-gpu/src/host.rs, Batch::resolve, drop the
-#    `&& shadow.pending_epoch() == slot.pending_epoch()` of the `if let`, nothing
-#    else → expect Finding 6's re-predicted RED (the run-stays-queued assertion,
-#    `host.rs:13474`); restore → 1 GREEN again (control)
-#    (cross-check, not a gate: with that assertion removed as well, the flush's
-#    judgement of the run fails — `host.rs:13502`, `the second use's run was not
-#    in the batch the flush judged`; the seam is `#[cfg(test)]` only)
+# 2. the mutation: in crates/victory-gpu/src/host.rs, Batch::resolve (`host.rs:10291`),
+#    drop the `&& shadow.pending_epoch() == slot.pending_epoch()` of the `if let`,
+#    nothing else → expect Finding 7's first RED (the run-stays-queued assertion,
+#    `host.rs:13520`); restore → 1 GREEN again (control)
+#    (cross-check, not a gate: with that assertion removed as well, the restored byte
+#    assertion fails — `host.rs:13549`, `the copy does not hold the landing after the
+#    flush`, with `judged_runs` still 0 behind it; the seam is `#[cfg(test)]` only)
+# 2b. the audit's fixtures, whose runs now name their copies (expect 8 passed; no
+#     claim or assertion text changed, only the spans):
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact \
+  host::refresh_tests::a_use_joins_the_whole_slot_of_its_copy \
+  host::refresh_tests::a_departure_refuses_the_claim_and_a_plain_update_repairs_the_bytes \
+  host::refresh_tests::a_flush_resolves_planned_copies_before_it_reads_the_journal \
+  host::refresh_tests::a_panicking_run_fails_its_slot_and_wakes_the_waiters \
+  host::refresh_tests::resolve_all_joins_every_copy_no_point_of_use_reached \
+  host::refresh_tests::a_void_joins_the_run_it_cannot_cancel \
+  host::refresh_tests::independent_copies_of_one_plan_do_not_wait_for_each_other \
+  host::refresh_tests::the_runs_of_one_copy_are_one_job_of_the_flush
+#    (the last one is the 240 s deadline probe: it is now doing the work it exists to
+#    watch — a *hang* there is run27's bug, not a fixture regression)
 # 3. the other two new tests (expect 2 passed)
 cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
   --test-threads=1 --exact \
@@ -1158,18 +1302,38 @@ the same executable path,
 change no symbol of a shipped build; `git diff --check` is clean. Nothing was
 executed: no Windows test binary, no Wine, no game.
 
-Lane state: **`tests-ready`**, returned twice by measurement with both findings
+Run again over Finding 7's fixture correction (`f9e6f2f9`) and over the audit's
+spans (`f843cbb9`), same target and flags. Two invocations **failed before compiling
+this crate**: `error[E0463]: can't find crate for 'core' … could not compile
+'windows-link' (lib)` — the toolchain the shim resolved had no msvc `rust-std` in
+place. The identical command without `nice -n 19` then completed: `Finished 'diag'
+profile` in **1m 47s** over the audit (an earlier clean run covered the fixture
+correction), `victory-gpu (lib test) generated 6 warnings` (the same six:
+`card_steps.rs` `forget`, `list.rs` `totals`, `watch.rs` `alone_line`, `texback.rs`
+`landed_counts`, `descriptor.rs` `slot`, and the `plan_work` dead function), and the
+same executable path,
+`target/x86_64-pc-windows-msvc/diag/deps/victory_gpu-8c29ef6a6745f80e.exe`, written
+after both edits. `git diff --check` is clean. Nothing was executed: no Windows test
+binary, no Wine, no game. (Every E0463 run had `nice -n 19` and every clean one did
+not; that correlation is the whole of what was observed, and no mechanism is claimed
+for it — the toolchain on this box does have
+`lib/rustlib/x86_64-pc-windows-msvc/lib/libcore-*.rlib`, twice over.)
+
+Lane state: **`tests-ready`**, returned three times by measurement with all findings
 closed. The focused GREEN, the two mutations, the switch control, the full serial
 gate and a fresh independent verdict are the orchestrator's. What the first
-measurement found — the second-use fixture's span outside the run it refreshes —
-was corrected at `f6a9517e`; what the second found — its byte assertion
-unreachable, because the landing ends the page's write and the flush's light path
-is right to call it clean — is corrected at `699e04a5` (the assertion dropped, the
-doc comment saying why) and `45faae8c` (a `#[cfg(test)]` count of the runs a flush
-judges, which the test asserts was 0 before `batch.flush()` and is not 0 after),
-with the guard-removal RED re-predicted for the third time. The G/Y of the
-corrected test is still the orchestrator's to measure. No runtime candidate, no
-merge and no FPS claim follows from these deterministic results.
+measurement found — the second-use fixture's span outside the run it refreshes — was
+corrected at `f6a9517e`; what the second found — its byte assertion unreachable —
+was answered at `699e04a5` (assertion dropped) and `45faae8c` (a `#[cfg(test)]`
+count of the runs a flush judges), on a reason that **did not hold**: the fixture's
+spans were offsets, not the copy's title addresses, so the flush short-circuited in
+`Shadow::asks` and never asked the journal anything (Finding 7 above, `f9e6f2f9`). The
+assertion is restored, the run and both `add`s are the copy's own span, and every
+other plan-bed fixture — plus two beside them, one of which was a vacuous liveness
+probe — now names its copy (`f843cbb9`). The guard-removal RED is re-predicted for
+the fourth time. The G/Y of the corrected test and of the audited eight is still the
+orchestrator's to measure. No runtime candidate, no merge and no FPS claim follows
+from these deterministic results.
 The shared `docs/knowledge-base/TODO.md`, `strategy.md` and `closed-paths.md` were
 not edited.
 
@@ -1189,7 +1353,9 @@ not edited.
   probe that added `copy.writing(region + FROM, N)` after `copy_back_done` failed
   the same way — the landing ends the page's write, so the flush's light path is
   right to call the span clean. The `judge_run` witness proves the queued run was
-  consumed instead.
+  consumed instead. *(The measurement stands; the explanation does not — the spans
+  were `(0, PAGE)`, outside the copy, and the flush never asked the journal
+  anything. Finding 7.)*
 - Full prefixed serial: **573 passed, 2 failed, 43 ignored**; the two failures are
   the established descriptor exposure pair and no new name appears
   (`run-dirs/review-gates/t004/full-38b8cc92-serial-prefixed.log`).
