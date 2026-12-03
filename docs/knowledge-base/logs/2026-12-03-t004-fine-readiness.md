@@ -432,3 +432,178 @@ the lane here (`parallel-development.md`: a failed gate returns to the prior
 state). Step 4's expected counts are unchanged from `2ea9f51d` (568 passed, 3
 failed, 43 ignored, the three established runner-exposure failures); no
 production change is proposed and none is needed.
+
+## Central gates at `48f544fc` — the mutation is killed, and two fixtures were not
+
+Measured by the orchestrator on the Windows target (logs in
+`run-dirs/review-gates/t004/`):
+
+- **Corrected panic test GREEN**, 1/1 (`corrected-panic-green.log`).
+- **The catch-unwind mutation now kills it.** Removing the per-run
+  `catch_unwind` in `Plan::slot_runs` with its `if ran.is_err()` block: exit
+  101 after 120.05 s, `thread 'victory-wide-2' panicked at plan.rs:486: a run of
+  the plan panicked at the test's gate`, and the waiter failed with `the waiter
+  was not woken by the failed plan: Timeout`
+  (`corrected-panic-mutation-catch-unwind.log`). Restored, the control was GREEN
+  again (`corrected-panic-restore-control.log`). The RED is the one predicted in
+  the section above, including its shape: the deadline, not a deadlock.
+- **Full prefixed serial: 567 passed, 4 failed, 43 ignored**
+  (`full-48f544fc-serial-prefixed.log`). The two established runner-exposure
+  failures are there (descriptor host views beside the heap,
+  `descriptor/host.rs:6392`; descriptor fresh-table half views,
+  `descriptor.rs:2246`), plus **two new** ones, both at `watch.rs:9918`,
+  `no 4194304-byte view in one shard`:
+  `watch::tests::a_merged_call_is_split_by_a_block_shown_at_another_view` and
+  `watch::tests::a_view_guarded_again_is_protected_in_as_few_calls_as_its_runs`.
+  Both are GREEN when run focused (`watch-pair-focused.log`), and with the new
+  panic test skipped the same serial gate is **568 passed, 2 failed, 43
+  ignored** (`full-48f544fc-skip-panic.log`) — only the two established
+  failures. So the third failure is a fixture's, triggered by the new test's
+  presence in the suite, not a regression of the corrected test's behaviour.
+
+### Diagnosis: confirmed, with the mechanism corrected
+
+The two failing fixtures ask `one_view_one_shard(BLOCKS * BLOCK)` for a **4 MiB**
+view and need its 64 blocks in one shard's 64 MiB region
+(`SHARD_REGION_BLOCKS = (64 << 20) / BLOCK`, `watch.rs:3820`). A 4 MiB view is
+one region's only from a **4 MiB-aligned** start (the region is sixteen pieces),
+and neither the old helper nor the OS promised that:
+
+- A null-base `MapViewOfFile` under this Wine lands where
+  `NtMapViewOfSection` puts a size with no base: `map_reserved_area` at the low
+  end of a reservation if one fits, otherwise `map_anon_area` — a host
+  `mmap(NULL)` trimmed **up to the 64 KiB granularity**
+  (`dlls/ntdll/unix/virtual.c`, `granularity_mask = 0xffff`). The start is
+  therefore granularity-aligned and arbitrary modulo the piece.
+- The retry loop mapped the same 4 MiB view again after unmapping it, and the
+  freed block is the block the next request fits: **all eight attempts got the
+  same start**. So the retry could never move a start that was already off the
+  piece — it only helped the "one in five hundred" straddle of a *granularity*
+  -aligned start, which is the case the old comment described.
+- T004's new test maps a 2 MiB title view (`title(2 * PAGE)`) before those
+  fixtures run, and a size that is not a piece's multiple moves every later
+  start off the piece. Straddle probability then is
+  `misalignment / 64 MiB`, not `view / 64 MiB`: for a 4 MiB view a piece's half
+  off, every second piece of a region is a straddle (8 of 16), and a start that
+  is off by 64 KiB straddles 1 in 1024 — the fixtures were simply the first to
+  be placed off the piece.
+
+Corrected: it is first-fit placement, not a moving cursor — the observable ("the
+retry returns the start it gave back, and the new test moved it") is the same,
+but the fix cannot rely on a cursor's arithmetic. `two_views_of_one_page` was
+**not** among the failures (a 2-block view straddles 1 in 512 even off the
+piece) but had the identical retry shape and the identical blind spot: with the
+start off the piece its own retry could not move it either, so it was left one
+unlucky placement away from the same panic. It is fixed with the others.
+
+## The fix (test-only: both helpers are inside `#[cfg(test)] mod tests`)
+
+Commits `769af684` (the test) and `df2b8671` (the fix), both pushed.
+
+- **`watch.rs::one_view_at_piece(bytes)`** — new. Reserves a placeholder of
+  `2 * PIECE` with `VirtualAlloc2(MEM_RESERVE | MEM_RESERVE_PLACEHOLDER)` at a
+  null base, computes `at = hole.div_ceil(PIECE) * PIECE`, gives the ranges
+  either side back with `VirtualFree(MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)`
+  and releases the placeholders those cuts leave, then maps the section **into**
+  the kept piece with
+  `MapViewOfFile3(…, at, …, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE)`
+  and registers it as `one_view` does (`forget_test_range`,
+  `title_memory_view`). `None` only where the reservation itself fails.
+- **`one_view_one_shard(bytes)`** — asserts `bytes <= PIECE` and
+  `PIECE % bytes == 0` (every fixture size divides a piece: `BLOCK`, `2 * BLOCK`,
+  `16 * BLOCK`, `64 * BLOCK`), keeps `seams::disarm()`, keeps the bounded eight
+  attempts (now for the reservation), keeps a `debug_assert` of the shard
+  property, and panics `no {bytes}-byte view at a {PIECE}-byte-aligned start`.
+- **`two_views_of_one_page()`** — `one` from `one_view_at_piece(2 * BLOCK)`, `two`
+  still a null-base view of the section's second block; same bounded attempts,
+  same registration, `debug_assert` of the one-region property, panic
+  `no two-block view at a {PIECE}-byte-aligned start`.
+
+**Why a placeholder and not the filler the brief sketched.** The brief's shape —
+map a filler of `GRANULARITY - probe % GRANULARITY` and then the real view — was
+the first plan; the allocator's code says it cannot be relied on. A filler only
+moves the target if the target is placed *after* it, and a null-base view is
+placed at the low end of a reservation or by a host `mmap` **below** the filler,
+not adjacent to it, so "the filler ends where the target begins" is not a
+contract. The property wanted is a *chosen* start, and the piece-aligned
+placeholder gives that directly: a view of a piece or less from a piece-aligned
+start is in one region by construction, whatever the allocator did around it.
+Every primitive used (`VirtualAlloc2` placeholder, the `MEM_PRESERVE_PLACEHOLDER`
+cut, `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`, `UnmapViewOfFile` on the result)
+is already exercised by `two_views_in_different_shards`, which passes under this
+Wine, so no new OS behaviour is assumed.
+
+No production line changes: `Plan`, `Batch`, `beside`, `watch`'s guards and
+`shadow` are byte-for-byte as at `48f544fc`; every edit is in the test module.
+
+## The regression test, and its predicted RED
+
+`watch::tests::a_view_is_one_shard_however_the_address_space_is_shifted`
+(committed alone as `769af684`). Eight rounds; each maps a view of three blocks,
+four, … ten blocks — never a piece's multiple — keeps it mapped (so the start a
+null-base view would get is moved by an offset that is not the piece's), then
+asks both fixtures for a view and asserts:
+
+1. `view % PIECE == 0` — the start the region divides by;
+2. `shard_of(first) == shard_of(first + PIECE / BLOCK - 1)` — the blocks one
+   region's (the old helper's only assertion, and the one that is not enough);
+3. the same two for `two_views_of_one_page`'s first view.
+
+**Predicted RED under the old helpers.** The assertion that fails is the
+alignment, and it fails as an assertion rather than as the old helper's panic
+wherever the fixture's start is off the piece but its view does not straddle:
+`assertion left == right failed: a 4 MiB view at 0x… after a 196608-byte shift:
+its start is not one piece's`, `left` the start modulo the piece, `right: 0`;
+where the start also straddles, the old helper panics first with
+`no 4194304-byte view in one shard` at `watch.rs:9918` after its eight attempts.
+Both are RED. It is not formally deterministic, and this is the honest measure:
+one start in sixty-four is a piece's, so a round passes only on that one start,
+and the eight rounds each shift afresh — the run should fail in its first round.
+Under the fix the test is GREEN by construction (`view == at`, a multiple of the
+piece), so it is a property test, not a placement lottery.
+
+## Build check run here
+
+`CARGO_BUILD_JOBS=2 nice -n 19 cargo test --no-run --profile diag -p victory-gpu
+--lib --locked --target x86_64-pc-windows-msvc` → `Finished diag profile in
+1m 22s`, `victory-gpu (lib test) generated 6 warnings` (the same six as at
+`2ea9f51d`), `Executable … target/x86_64-pc-windows-msvc/diag/deps/victory_gpu-8c29ef6a6745f80e.exe`.
+The test-only commit was built the same way before the fix was committed
+(`Finished … in 0.21s` incremental, 6 warnings). Nothing was executed: no
+Windows test binary, no Wine, no game. `cargo fmt --check` still cannot gate
+(the tree is not rustfmt-clean at `48f544fc`, and the pinned toolchain has no
+rustfmt component installed here); `git diff --check` is clean.
+
+## Commands for the orchestrator (Windows target, from `victory-7900xtx/`)
+
+```
+# 1. the two fixtures that failed the full gate, focused (expect 2 passed)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact \
+  watch::tests::a_merged_call_is_split_by_a_block_shown_at_another_view \
+  watch::tests::a_view_guarded_again_is_protected_in_as_few_calls_as_its_runs
+# 2. the new test (expect 1 passed) — and, for the record, its RED at 769af684
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact watch::tests::a_view_is_one_shard_however_the_address_space_is_shifted
+# 3. the fixtures that map views and must stay GREEN (one sample of each shape)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact watch::tests::a_write_through_an_alias_not_in_the_guard_set_is_opened \
+  watch::tests::a_desync_on_a_page_shown_twice_is_opened_at_every_view \
+  watch::tests::a_write_to_a_block_a_call_passes_over_is_taken
+# 4. the full prefixed serial gate
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1
+```
+
+Expected at `df2b8671`: step 1 **2 passed**; step 2 **1 passed**; step 3
+**3 passed**; step 4 **569 passed, 2 failed, 43 ignored** — the two established
+descriptor runner-exposure failures and nothing else (568 at
+`full-48f544fc-skip-panic.log` plus the one new fixture test).
+
+Lane state: **`production-ready`** — production is as measured at `2ea9f51d`
+(the panic test's correction is test-only, and the mutation is now killed); the
+red full gate was two view-placement fixtures, corrected in test code at
+`df2b8671`. The focused GREEN, the full serial gate, the switch control and the
+independent verifier verdict are the orchestrator's. No runtime candidate, no
+merge and no FPS claim follows from these deterministic results. The shared
+`docs/knowledge-base/TODO.md`, `strategy.md` and `closed-paths.md` were not
+edited.
