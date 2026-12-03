@@ -10041,10 +10041,58 @@ mod tests {
         panic!("no two-block view at a {PIECE}-byte-aligned start");
     }
 
-    /// A view is one shard's however the address space sits around it: each
-    /// round shifts the start a null base would get — a view of a size that is
-    /// not a piece's multiple, kept mapped — and both placement fixtures still
-    /// come back with a start of the piece's and their blocks one region's.
+    /// The blocks [`two_views_of_one_page_one_region`] maps: nine, so that a
+    /// pair of its blocks is inside one region whatever the draw — the view
+    /// crosses a region boundary at most once, and eight pairs are its.
+    const PAIR_BLOCKS: usize = 9;
+
+    /// [`two_views_of_one_page`], with a pair of its blocks inside one region:
+    /// one asking's plan, for the fixtures whose call must not be split by a
+    /// shard's lock ([`segments`]).
+    ///
+    /// The pair is chosen, the start is not. Both views are plain null-base
+    /// mappings, because that is what makes them one page under this Wine — a
+    /// view placed in a placeholder does not alias a plain view of the same
+    /// section (the lane log's probe) — and a plain view lands where the
+    /// allocator puts it. So the view is taken [`PAIR_BLOCKS`] wide and a pair
+    /// of its blocks that shares a region is picked from the address it got.
+    ///
+    /// Returns the views ([`Views`], dropped by the fixture), then the pair's
+    /// first block's address and the pair's second block at an address of its
+    /// own.
+    fn two_views_of_one_page_one_region() -> (Views, usize, usize) {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let (section, base) = one_view(PAIR_BLOCKS * BLOCK);
+        let first = base / BLOCK;
+        // (The draw's second block opens the next region only where the first
+        // is a region's last: the pair moves one on, and the seven after it are
+        // inside the region it lands in either way.)
+        let piece = if first % SHARD_REGION_BLOCKS == SHARD_REGION_BLOCKS - 1 { first + 1 } else { first };
+        let offset = (piece + 1 - first) * BLOCK;
+        // SAFETY: the same section, the pair's second block alone, at an
+        // address of its own; the views keep the section alive and the handle
+        // is closed when the views go.
+        let two = unsafe {
+            MapViewOfFile(section as *mut std::ffi::c_void, FILE_MAP_WRITE, 0, offset as u32, BLOCK).Value as usize
+        };
+        assert_ne!(two, 0, "the pair's second block at an address of its own");
+        assert_ne!(two, (piece + 1) * BLOCK, "the pair, at two addresses");
+        forget_test_range(two, BLOCK);
+        crate::inplace::title_memory_view(two, BLOCK, section, offset as u64);
+        debug_assert_eq!(
+            shard_of(piece),
+            shard_of(piece + 1),
+            "the pair the fixture is built on is one asking's"
+        );
+        let views = Views::take(section, &[(base, PAIR_BLOCKS * BLOCK), (two, BLOCK)]);
+        (views, piece * BLOCK, two)
+    }
+
+    /// A view [`one_view_one_shard`] places is one shard's however the address
+    /// space sits around it: each round shifts the start a null base would get
+    /// — a view of a size that is not a piece's multiple, kept mapped — and the
+    /// fixture still comes back with a start of the piece's and its blocks one
+    /// region's.
     ///
     /// (This is the state T004's 2 MiB title view left the suite in: a start
     /// moved half a piece off, and a retry — placed in the address space it has
@@ -10052,6 +10100,16 @@ mod tests {
     /// alignment is what a null base never promises: one start in sixty-four
     /// is a piece's, so the first round's shift of three blocks already leaves
     /// a start that fails it.)
+    ///
+    /// One helper is tested here, not two: a chosen start is a *placed* view's
+    /// property, and it is [`one_view_one_shard`]'s alone.
+    /// [`two_views_of_one_page`] promises the page at two addresses instead,
+    /// and its start is the allocator's — under this Wine a view placed in a
+    /// placeholder does not share its pages with a plain view of the section,
+    /// so the aliasing it is for cannot come from a chosen start (the lane log's
+    /// probe). A fixture that needs both asks
+    /// [`two_views_of_one_page_one_region`], which chooses a pair of blocks
+    /// inside a plain view rather than the view's start.
     #[test]
     fn a_view_is_one_shard_however_the_address_space_is_shifted() {
         let mut kept = Vec::new();
@@ -10074,10 +10132,6 @@ mod tests {
                 "a 4 MiB view at {view:#x}: its first and last block are two regions'"
             );
             let _ = Views::take(section, &[(view, PIECE)]);
-            let (section, one, two) = two_views_of_one_page();
-            assert_eq!(one % PIECE, 0, "the page's two-block view at {one:#x}: its start is not one piece's");
-            assert_eq!(shard_of(one / BLOCK), shard_of(one / BLOCK + 1), "the page's two blocks, two regions");
-            let _ = Views::take(section, &[(one, 2 * BLOCK), (two, BLOCK)]);
         }
         assert_eq!(kept.len(), 8, "eight shifts, all kept mapped");
     }
@@ -12062,8 +12116,11 @@ mod tests {
     fn a_merged_call_does_not_cross_a_block_shown_at_another_view() {
         const SIZE: usize = 2 * BLOCK;
         let _seams = seams::armed();
-        let (section, one, two) = two_views_of_one_page();
-        let _views = Views::take(section, &[(one, SIZE), (two, BLOCK)]);
+        // (The piece and the gap are one region's — one asking's plan, which a
+        // plain two-block view does not promise: the pair is chosen inside the
+        // view instead, [`two_views_of_one_page_one_region`]. Both views are
+        // plain, so the gap is one page at two addresses.)
+        let (_views, one, two) = two_views_of_one_page_one_region();
         let (piece, gap) = (one / BLOCK, one / BLOCK + 1);
         assert!(guard(one, one + SIZE).is_some(), "a view");
         assert!(guard(two, two + BLOCK).is_some(), "the page at its other view");
