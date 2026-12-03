@@ -479,3 +479,107 @@ own wording fails as well as one that moved a number.
 
 Expected now: `python -I tests/test_frame_budget.py` -> **Ran 17 tests, OK**
 (the sixteen above plus `test_17_a_short_series_still_resolves`).
+
+## Fresh-context verdict at `e21d0b7e`: FAIL, three substantive
+
+All three could make the gate say GO where section 5 says STOP, which is the
+only failure mode this ticket cannot ship with. Fixed here, with the three
+special STOPs implemented rather than the claims weakened.
+
+### S1 -- section 5's special STOPs were not implemented
+
+`journal_gate` checked the eight numeric terms and never read a copy's
+`declarations` or `marks_unbounded`, both of which it already parsed. Three
+terms are now part of `GATE_TERMS`, each a term like any other -- `{term,
+value, threshold, ok}`, its id in `failed` -- so a special STOP names itself as
+plainly as a numeric one (`journal_gate: STOP ... / failed: joined`):
+
+- **`joined`** -- "declarations > 1 (a joined copy has nothing to remove)":
+  `value` is the key's median `declarations` over the window, `ok` is `> 1`.
+  A copy already joined has nothing for a journal to remove.
+- **`workload`** -- "a printed copy declares >= 1 MiB per declaration": `value`
+  is the largest `pieces * 65536 / declarations` over every copy in the window,
+  `ok` is `>= 1.0` MiB. Nothing that big on any copy means the run is not the
+  workload.
+- **`pixel_only`** -- "covered pieces are not pixel-only (pixel marks are
+  unbounded)": `value` is the compute share of the key's covered pieces, `ok` is
+  `> 0` **and** the key's `marks_unbounded` is 0. Coverage from pixel stages
+  with no marks ceiling removes pieces whose cost cannot be bounded.
+
+The GO fixture was dishonest under (i): it declared one declaration. `GATE_TICK`
+now carries `declarations: 29`, which is 180.8 MB a declaration -- a copy with
+something left to join and a workload that passes (ii) -- and the copy/head
+fixtures print it. Three controls, one per special case: `declarations=1`;
+200 declarations of 0.65 MB with P and T scaled so nothing else fails; and a
+key covered entirely by a pixel stage with `+gfx`. `pixel_only` names the same
+fact as `m_compute` from the other side (no compute-declared coverage), so that
+control asserts both ids and says why; the other two fail alone.
+
+### S2 -- a capture's first print could be accepted as one tick
+
+`ticks_since_census` started at 0, so a capture beginning one tick before a
+five-second boundary had a first print whose "span" was 1: a five-tick drain
+read as one sample, P inflated five-fold, and the gate needed only that one
+sample to answer. The counter now starts at `None` and the first print is
+refused as `no_divisor_tick` (nothing fixes its divisor; the healthy every-tick
+case loses exactly that one print and keeps its rate). The exact fixture is in
+test 14: a clock, a five-second block, four clocks, another print -- accepted 0,
+gate exit 2.
+
+### S3 -- P, M, D and U came from every tick while T came from the last 30
+
+The report prints `per_frame.last30`; the gate averaged every accepted tick. On
+a run longer than thirty ticks the gate's P and the P printed above it were
+different numbers, and P and T were different populations. `parse_trace` now
+publishes the window it prints (`census["window"]`: the last 30 accepted ticks,
+per head term and per copy term), and every gate input -- P, D, d_p10, U, M,
+the compute and pixel shares, declarations, the per-declaration size and the
+window itself -- is read from it; T and F take their own last 30 samples. A gate
+that averaged all sixty ticks would answer 55000 where the line says 10000.
+
+### The cosmetics
+
+- **C1** the fixtures print the clock before the census, while the host prints
+  the census first. test 13 builds the same ticks both ways and requires the
+  same block and the same numbers; the rule counts the clocks *between* prints,
+  which is why order does not matter.
+- **C2** `metric_median`'s un-suffixed branch -- the one every production run
+  takes -- had no fixture. test 17 now runs 31 ticks with a CARD_STATS line on
+  each, so both the census and T series have exactly thirty samples and are
+  stored without `(n=K)`; it asserts the exact keys and that the answer matches
+  the one-sample run.
+- **C3** `d_p10` was only tested at a length where the formula equals `min()`.
+  test 18 puts one low tick among eleven accepted: the formula says 0.98
+  (`sorted[int(0.1*10)]`), `min()` would say 0.45 and stop a run that section 5
+  passes.
+- **C4** no fixture sat exactly on a bound. test 15 now pins D = 0.60 and
+  U = 0.25 as GO -- the text says `>=` and `<=`, so a stray `>` fails.
+- **C5** a copy line the pattern could not read was dropped uncounted.
+  `CENSUS_COPY_MAYBE_RE` catches a line shaped like a copy but unreadable, and
+  the whole print is refused (`unreadable_copy`) rather than answering for a
+  lighter key: a copy missing from a tick would make that tick look like less
+  work than it was. test 13 corrupts one number and requires the print's good
+  copy to appear nowhere.
+- **C6** an all-refused census with no other telemetry hit the "no complete FPS
+  or telemetry samples" guard and exited 2, contradicting the docstring's "still
+  reports". The guard now also requires that no census line was printed at all,
+  so the refusal is reportable data (exit 0, empty series) and only
+  `--journal-gate` refuses it, naming the census. test 13 pins both.
+- **C7** the F provenance sentence claimed section 5's "about 24 pieces" as its
+  source; that 24 came from the *up* side (1.55 MB / 64 KiB) and run91's fetched
+  side is `0.00 MB in 0`. The contract now says so, and the gate's text prints
+  the consequence: F = 0 makes `p_f` vacuous, so P and P/T must be read beside
+  it.
+- **C8** `track_run.py` copies `report["trace"]` into a schema-2 record, so a
+  census trace adds `trace.census` without a version bump. Recorded as a
+  decision, not a change: the tracker is untouched, `validate_record` checks
+  required keys and tolerates extras, and a consumer that wants the block reads
+  it by name. A schema-3 bump would be a separate ticket if the block ever
+  becomes load-bearing for the store.
+- **C9** `marks_unbounded` now has a consumer (S1 iii). `pre_join_pieces` still
+  has none in the gate: it is stored because the copy line prints it and the
+  report is a faithful reading of the line, and nothing in section 5 reads it.
+- **C10** no change: the copy series' punctuation is documented and consistent.
+
+Expected now: `python -I tests/test_frame_budget.py` -> **Ran 18 tests, OK**
+(the seventeen above plus `test_18_the_gate_reads_the_window_the_report_prints`).
