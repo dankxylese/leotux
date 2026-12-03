@@ -4324,6 +4324,8 @@ impl Shadow {
     /// How many of the copy's queued runs a flush has taken and judged — in
     /// `crate::host`'s `Batch::flush_all` (judged clean, or handed to a thread
     /// as a job) and `Batch::flush_one` (judged before shaders get the copy).
+    /// A run the light path keeps is judged there and again where it becomes a
+    /// job, and counted both times: it was taken from the batch twice.
     ///
     /// A run a claim re-applied is dropped from the batch before any of them
     /// sees it, and that leaves the batch exactly as a run that was never
