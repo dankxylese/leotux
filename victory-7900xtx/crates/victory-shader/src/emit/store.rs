@@ -274,3 +274,263 @@ fn format_class(width: &str) -> StoreClass {
         _ => StoreClass::OTHER,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{StoreClass, StoredView, Views, merge_views, put_views, store_class, take_views};
+
+    /// The translator's own source: the class table must not drift from the
+    /// arm of `Lower::buffer` that admits a buffer access.
+    const LOWER: &str = include_str!("lower.rs");
+
+    fn view(slot: u8, at: Option<u32>, class: StoreClass, sites: u16) -> StoredView {
+        StoredView {
+            slot,
+            at,
+            class,
+            sites,
+        }
+    }
+
+    /// The quoted literals of `text`, in order. (The region this reads holds
+    /// no escaped quote.)
+    fn quoted(text: &str) -> Vec<&str> {
+        text.split('"').skip(1).step_by(2).collect()
+    }
+
+    /// The part of `Lower::buffer` that classifies an access: from the store
+    /// test to the address operand that follows the `(typed, count)` match.
+    fn lower_classification() -> &'static str {
+        let from = LOWER
+            .find("let store = name.starts_with(\"buffer_store_\");")
+            .expect("Lower::buffer's store test");
+        let to = LOWER
+            .find("let Operand::Vector { reg: areg, .. } = *addr else {")
+            .expect("the address operand after Lower::buffer's classification");
+        &LOWER[from..to]
+    }
+
+    /// Every name `Lower::buffer` admits as a buffer store, composed the way
+    /// it composes them: the dword widths, the format widths (plain and d16),
+    /// the byte/short pair, and the atomics.
+    fn accepted_store_names() -> Vec<String> {
+        let mut names = Vec::new();
+        for width in ["dword", "dwordx2", "dwordx3", "dwordx4"] {
+            names.push(format!("buffer_store_{width}"));
+        }
+        for format in ["format_x", "format_xy", "format_xyz", "format_xyzw"] {
+            names.push(format!("buffer_store_{format}"));
+            names.push(format!(
+                "buffer_store_{}",
+                format.replace("format_", "format_d16_")
+            ));
+        }
+        for narrow in ["byte", "short"] {
+            names.push(format!("buffer_store_{narrow}"));
+        }
+        for op in [
+            "add", "and", "or", "xor", "smin", "smax", "umin", "umax", "swap", "cmpswap",
+        ] {
+            names.push(format!("buffer_atomic_{op}"));
+        }
+        names
+    }
+
+    /// Every store `Lower::buffer` accepts is classified, and every name in
+    /// its classification is still an arm of the lowering. A rule added
+    /// there (a new width, a new atomic) leaves this RED rather than a
+    /// census that silently calls the new store `OTHER`.
+    #[test]
+    fn every_accepted_store_name_is_classified() {
+        let found = quoted(lower_classification());
+        for name in accepted_store_names() {
+            let class = store_class(&name).unwrap_or_else(|| {
+                panic!("{name} is accepted by Lower::buffer and not classified")
+            });
+            assert_ne!(
+                class,
+                StoreClass::OTHER,
+                "{name} is accepted and must have a class"
+            );
+            // The lowering composes the name from a suffix (or its narrow
+            // match, or the atomic operation); each must still be there.
+            let composed = if let Some(suffix) = name.strip_prefix("buffer_store_") {
+                let suffix = suffix.replace("format_d16_", "format_");
+                found.contains(&suffix.as_str()) || found.contains(&name.as_str())
+            } else {
+                let op = name.strip_prefix("buffer_atomic_").expect("atomic");
+                found.contains(&op)
+            };
+            assert!(composed, "{name}'s arm is gone from Lower::buffer");
+        }
+    }
+
+    /// The one class the journal may narrow a compare to is the untyped
+    /// dword family, exactly; every class the lowering also admits is not.
+    #[test]
+    fn the_dword_family_is_the_only_covered_class() {
+        for width in ["dword", "dwordx2", "dwordx3", "dwordx4"] {
+            let class = store_class(&format!("buffer_store_{width}")).expect("dword");
+            assert_eq!(class, StoreClass::DWORD, "{width}");
+            assert!(class.covered(), "{width}");
+        }
+        for name in [
+            "buffer_store_byte",
+            "buffer_store_short",
+            "buffer_store_format_x",
+            "buffer_store_format_xyzw",
+            "buffer_store_format_d16_x",
+            "buffer_atomic_cmpswap",
+            "tbuffer_store_format_xy",
+        ] {
+            let class = store_class(name).unwrap_or_else(|| panic!("{name}"));
+            assert!(!class.covered(), "{name} must not be covered ({class:?})");
+        }
+        assert_eq!(store_class("buffer_store_byte"), Some(StoreClass::NARROW));
+        assert_eq!(
+            store_class("buffer_store_format_d16_xyz"),
+            Some(StoreClass::TYPED)
+        );
+        assert_eq!(store_class("buffer_atomic_add"), Some(StoreClass::ATOMIC));
+    }
+
+    /// A name the table does not know is `OTHER`, never `DWORD`; a load is
+    /// no store at all.
+    #[test]
+    fn an_unknown_store_is_other_and_a_load_is_no_store() {
+        for name in [
+            "buffer_store_qword",
+            "buffer_store_dwordx8",
+            "buffer_store_format_xyzwv",
+            "buffer_atomic_inc",
+            "tbuffer_store_dword",
+        ] {
+            let class = store_class(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(class, StoreClass::OTHER, "{name}");
+            assert!(!class.covered(), "{name}");
+        }
+        for name in [
+            "buffer_load_dword",
+            "buffer_load_format_xy",
+            "tbuffer_load_format_xyzw",
+            "s_load_dwordx4",
+            "global_store_dword",
+        ] {
+            assert_eq!(
+                store_class(name),
+                None,
+                "{name} stores nothing through a view"
+            );
+        }
+    }
+
+    /// The MTBUF stores the classification names are the ones the lowering
+    /// refuses: no program that reaches the census can contain one, and the
+    /// guard that refuses them is still in place.
+    #[test]
+    fn tbuffer_stores_are_classified_but_refused_by_the_lowering() {
+        let class = store_class("tbuffer_store_format_xy").expect("named");
+        assert_eq!(class, StoreClass::TYPED);
+        assert!(!class.covered());
+        assert!(
+            LOWER.contains("format.is_some() && !name.starts_with(\"tbuffer_load_format_\")"),
+            "the guard that refuses every MTBUF store is gone"
+        );
+    }
+
+    /// Two stores through one descriptor meet before anything is deduped:
+    /// their classes union and their sites add, so a caller cannot see a
+    /// `DWORD` and miss the atomic beside it, and two marks are not counted
+    /// as one.
+    #[test]
+    fn two_stores_through_one_view_merge_before_dedup() {
+        let merged = merge_views(vec![
+            view(2, Some(8), StoreClass::ATOMIC, 1),
+            view(0, Some(4), StoreClass::DWORD, 1),
+            view(0, Some(4), StoreClass::DWORD, 2),
+            view(0, None, StoreClass::TYPED, 1),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                view(0, None, StoreClass::TYPED, 1),
+                view(0, Some(4), StoreClass::DWORD, 3),
+                view(2, Some(8), StoreClass::ATOMIC, 1),
+            ]
+        );
+        assert!(merged[1].class.covered());
+        let mixed = merge_views(vec![
+            view(0, Some(4), StoreClass::DWORD, 1),
+            view(0, Some(4), StoreClass::ATOMIC, 1),
+        ]);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].class, StoreClass::DWORD.or(StoreClass::ATOMIC));
+        assert!(!mixed[0].class.covered());
+        // A program with more store instructions than the count holds
+        // saturates rather than wrapping to a cheap view.
+        let full = merge_views(vec![
+            view(0, Some(4), StoreClass::DWORD, u16::MAX),
+            view(0, Some(4), StoreClass::DWORD, 1),
+        ]);
+        assert_eq!(full[0].sites, u16::MAX);
+    }
+
+    /// The section a cache entry will hold reads back exactly, both shapes,
+    /// and takes exactly the words it used.
+    #[test]
+    fn views_round_trip_through_their_words() {
+        let views = vec![
+            view(0, None, StoreClass::NONE, 0),
+            view(3, Some(12), StoreClass::DWORD, 2),
+            view(7, Some(0), StoreClass::DWORD.or(StoreClass::ATOMIC), 5),
+        ];
+        let mut words = Vec::new();
+        put_views(&Views::Known(views.clone()), &mut words);
+        assert_eq!(words.len(), 1 + 4 * views.len());
+        let mut taken = words.as_slice();
+        assert_eq!(take_views(&mut taken), Some(Views::Known(views)));
+        assert!(taken.is_empty(), "the section took exactly its words");
+
+        let mut words = Vec::new();
+        put_views(&Views::Unknown, &mut words);
+        assert_eq!(words, [u32::MAX]);
+        let mut taken = words.as_slice();
+        assert_eq!(take_views(&mut taken), Some(Views::Unknown));
+        assert!(taken.is_empty());
+    }
+
+    /// `0x4c00_0003` wrote two words a view (slot and dword) and no class.
+    /// Read as four, it must be refused: never decoded with a class the entry
+    /// does not hold, and never with `DWORD`.
+    #[test]
+    fn an_older_section_without_class_words_is_refused() {
+        // One view of the old shape, and two.
+        for old in [vec![1u32, 0, 8], vec![2u32, 0, 8, 1, 16]] {
+            let mut words = old.as_slice();
+            assert_eq!(take_views(&mut words), None, "{old:?}");
+        }
+        // An empty old section is no views, which is the one shape in which
+        // two words a view and four cannot be told apart.
+        let empty = [0u32];
+        let mut words = empty.as_slice();
+        assert_eq!(take_views(&mut words), Some(Views::Known(Vec::new())));
+    }
+
+    /// A class the entry does not name is refused, and the class a missing
+    /// value reads as is `NONE`, which is never covered.
+    #[test]
+    fn a_missing_class_is_none_and_never_dword() {
+        assert_eq!(StoreClass::default(), StoreClass::NONE);
+        assert_eq!(StoreClass::from_bits(0), Some(StoreClass::NONE));
+        assert!(!StoreClass::default().covered());
+        assert!(StoreClass::from_bits(0x80).is_none());
+        assert_eq!(
+            StoreClass::from_bits(0x1f).map(StoreClass::bits),
+            Some(0x1f)
+        );
+        // A word of unknown bits inside a section refuses the section.
+        let classed = [1u32, 0, u32::MAX, 0x80, 1];
+        let mut words = classed.as_slice();
+        assert_eq!(take_views(&mut words), None);
+    }
+}

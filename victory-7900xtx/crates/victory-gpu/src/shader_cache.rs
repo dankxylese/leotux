@@ -567,6 +567,30 @@ mod tests {
         }
     }
 
+    /// The entry's format, through a call so the assertion is on a value.
+    fn entry_format() -> u32 {
+        FORMAT
+    }
+
+    /// RED until T008a's production step. `stored_views` entries gain a store
+    /// class and a site count, so the words an entry holds change and both
+    /// markers must move with them: `0x4c00_0003` names the two-word section
+    /// (`shader_cache::encode`'s last block), and `MAGIC`'s byte names the
+    /// encoding a reader trusts. A cache still keyed `0x4c00_0003` would serve
+    /// entries the new decode refuses, or read them without a class; an entry
+    /// still starting `VSL3` would be read with the wrong section shape.
+    /// (`victory_shader::emit::store::take_views` refuses a two-word section
+    /// as the second line of defence.)
+    #[test]
+    fn the_entry_marker_moves_with_the_store_class() {
+        assert_eq!(
+            entry_format(),
+            0x4c00_0004,
+            "FORMAT must move with the entry's stored-views words"
+        );
+        assert_eq!(MAGIC, b"VSL4", "an older entry is refused at its first four bytes");
+    }
+
     #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
