@@ -4395,6 +4395,13 @@ mod card_steps;
 pub(crate) mod indirects;
 mod panel;
 mod place;
+/// The refreshes ahead of a submission's steps (`t003-refresh-readiness.md`
+/// §6, §7, §10 R1–R6, §11): one slot a copy, one job a slot, a join and a
+/// claim a copy. Made by [`Batch::refresh_ahead_plan`], run by the
+/// `victory-plan` thread ([`beside::spawn_plan`]), resolved at each point of
+/// use by [`Batch::resolve`] and at the end of the walk by
+/// [`Batch::resolve_all`].
+mod plan;
 pub(crate) mod rec;
 mod send;
 mod upq;
@@ -6532,8 +6539,12 @@ impl Host {
         // asking ([`refresh_beside`]); and as many declared ranges as were
         // done with before they were begun.
         let mut refreshing = None;
+        // (Whether this submission's refreshes ahead went to a plan — even one
+        // with nothing due, which is no inline pass either.)
+        let mut planned = false;
         let mut done_with = [0; 2];
         let mut stale_settled = false;
+        let mut stale_to_settle = None;
         let refresh_beside = refresh_beside();
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
@@ -6592,7 +6603,16 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            if behind && refresh_beside && (refresh_front() || ahead_of_writes()) {
+            if behind && refresh_beside && ahead_of_writes() && !refresh_front() {
+                // (§11.1, §11.2 step 1: the planning half only — it touches no
+                // copy and writes no memo; the work is the `victory-plan`
+                // thread's, and each copy is joined at its own point of use.)
+                done_with[0] = crate::shadow::ranges_done_with()[1];
+                let plan = batch.refresh_ahead_plan(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+                batch.plan = plan.clone();
+                beside::spawn_plan(plan);
+                planned = true;
+            } else if behind && refresh_beside && (refresh_front() || ahead_of_writes()) {
                 done_with[0] = crate::shadow::ranges_done_with()[1];
                 let (batch, parts, own) = (&mut batch, &parts[..], own.as_ref());
                 // SAFETY: ended below, before the batch, the lists or the
@@ -6613,7 +6633,7 @@ impl Host {
             // was found declared where the title's bytes went under it.)
             done_with[1] = crate::shadow::ranges_done_with()[0];
             if !stale.is_empty() {
-                // What is refreshed is refreshed again behind the flights.
+                // Finish the old borrow of the batch before plan cleanup.
                 if let Some(refreshing) = refreshing.take() {
                     let _took = refreshing.end();
                     #[cfg(feature = "diagnostics")]
@@ -6623,9 +6643,7 @@ impl Host {
                     }
                     stale_settled = true;
                 }
-                let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
-                settled += settling.elapsed();
+                stale_to_settle = Some((stale, ranges));
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
             let settling = std::time::Instant::now();
@@ -6652,20 +6670,45 @@ impl Host {
                 let _ = SPLIT[6].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |ns| Some(ns.saturating_sub(took) + waited));
             }
         });
+        if let Some((stale, ranges)) = stale_to_settle {
+            // What is refreshed is refreshed again behind the flights, after
+            // the old refresh's borrow of the batch has ended.
+            if batch.void_and_join_plan() {
+                // (A plan still in the air is voided and joined first: the
+                // settle below lands title memory no in-flight asking can
+                // see, and the inline pass must not run beside a live plan
+                // — §10, R1; §11.2 step 4.)
+                stale_settled = true;
+            }
+            let settling = std::time::Instant::now();
+            self.settle_stale(&mut submitted, runs, stale, &ranges);
+            settled += settling.elapsed();
+        }
         // Done beside: once more only if a declared range left its copy
         // meanwhile. The refreshes found it declared and left it alone, and
         // what puts the title's bytes under flights' writes found it gone:
         // now it is gone for both. So too behind a wait for flights.
         let again = match beside_done {
             Some(()) => (done_with[1] != done_with[0]).then_some(false),
+            // (A plan still live: a declared range that left a copy while its
+            // slots ran is the early redo the beside path takes too — §11.2
+            // step 6. The epoch at each point of use is what makes the design
+            // safe; this keeps the redo and its diagnostic.)
+            None if batch.plan.is_some() => (done_with[1] != done_with[0]).then_some(true),
             None => stale_settled.then_some(true),
         };
         if let Some(textures) = again {
             #[cfg(feature = "diagnostics")]
             BESIDE[5].fetch_add(1, Ordering::Relaxed);
+            // (§11.2 step 6: the inline pass below runs only after the plan is
+            // voided and joined — a void cannot cancel a run already in the air.)
+            batch.void_and_join_plan();
             batch.again(textures);
         }
-        if beside_done.is_none() || again.is_some() {
+        // (The plan path has no inline pass beside it: its copies are joined at
+        // their own points of use and at the net — §11.2 step 7. One with
+        // nothing to do has nothing to redo either.)
+        if batch.plan.is_none() && (again.is_some() || (!planned && beside_done.is_none())) {
             batch.ahead_of_steps(runs, &parts, own.as_ref());
         }
         stage.next("submit: the lists' steps");
@@ -6690,6 +6733,10 @@ impl Host {
         }
         batch.fill();
         stage.next("submit: the last refreshes");
+        // (The net: §11.2 step 9. It joins any planned copy the walk did not
+        // reach — by construction none, and the count must be 0.)
+        let netted = batch.resolve_all();
+        debug_assert_eq!(netted, 0, "a plan outlived the walk: {netted} copies were joined at the net");
         batch.flush();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
@@ -8824,7 +8871,32 @@ impl Split {
 /// the submitting thread's work spread over threads (`crate::shadow::wide`):
 /// how often, and the nanoseconds it stood until the others were done.
 #[cfg(feature = "diagnostics")]
-static BESIDE: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+static BESIDE: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+
+/// Counts a plan's work into BESIDE: the refreshes ahead of the steps
+/// (§11.5's **occupancy**), as the beside thread counts its own.
+pub(crate) fn plan_work(ns: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        BESIDE[3].fetch_add(ns, Ordering::Relaxed);
+        BESIDE[4].fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = ns;
+}
+
+/// The plan's numbers since the last frame-rate line, in BESIDE's tail
+/// (§11.5): 0 copies planned, 1 claimed, 2 refused (a declared range left),
+/// 3 failed (**one a plan**, however many of its runs panicked); 4 joined at a
+/// point of use (a copy the walk flushed, not one the flush of all or the net
+/// reached), 5 joined by the net (must be 0); 6 waits and 7 their nanoseconds;
+/// 8 runs still to do at a first join.
+pub(crate) fn plan_count(i: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
+    BESIDE[11 + i].fetch_add(n, Ordering::Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (i, n);
+}
 
 /// Counts a submission's spreads into [`BESIDE`] when it is over: what
 /// `crate::shadow::wide_waited` said when it began.
@@ -8862,7 +8934,8 @@ fn split_line(frames: f64) {
          a landing (VICTORY_ASK_BESIDE), {:.1} ms of refreshes ahead of the steps for {:.1}, {:.1} done again \
          (VICTORY_REFRESH_BESIDE), {:.1} ms of snapshots for {:.1} (VICTORY_SNAPSHOTS_BESIDE); that thread began {:.1} of its {:.1} \
          pieces of work itself, and the submitting thread was {:.1} ms at the ends of the last two kinds; it stood {:.1} ms at the \
-         ends of {:.0} spreads of its work over threads",
+         ends of {:.0} spreads of its work over threads; the plan ahead of the steps: {:.0} copies planned, {:.0} claimed ({:.0} joined at a \
+         use), {:.0} refused, {:.0} failed; waited for {:.0} times, {:.1} ms; {:.0} runs still to do at a first join; the net joined {:.0}",
         ms[0],
         ms[8],
         ms[1],
@@ -8899,6 +8972,15 @@ fn split_line(frames: f64) {
         b[8] / 1e6,
         b[10] / 1e6,
         b[9],
+        b[11],
+        b[12],
+        b[15],
+        b[13],
+        b[14],
+        b[17],
+        b[18] / 1e6,
+        b[19],
+        b[16],
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
@@ -9022,7 +9104,7 @@ mod wide_refresh_tests {
 /// dropped one leaves the copy stale on the card (R4). Runs are disjoint and
 /// in address order by construction (R5).
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
-struct Runs(Vec<(usize, usize)>);
+pub(crate) struct Runs(Vec<(usize, usize)>);
 
 impl Runs {
     /// Two runs closer than this are one: 64 KiB, the unit a protection and a
@@ -9061,6 +9143,13 @@ impl Runs {
     /// after it was done ahead of the steps need not be done again.
     fn holds(&self, from: usize, to: usize) -> bool {
         self.0.iter().any(|&(a, b)| a <= from && to <= b)
+    }
+
+    /// Keeps what a standing claim of a plan does not cover (§10, R1): a run is
+    /// dropped only when one of the claim's runs holds it whole, so a span in
+    /// the gap between two of them is still refreshed.
+    fn drop_claimed(&mut self, claim: &Runs) {
+        self.0.retain(|&(from, to)| !claim.holds(from, to));
     }
 
     /// `[from, to)` **was** refreshed whole, for the memo of what was done
@@ -9179,6 +9268,12 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// This submission's plan of refreshes ahead of its steps
+    /// ([`plan::Plan`]): `None` on the inline path and while no plan is in the
+    /// air. Resolved at every point of use ([`Batch::resolve`]) — before a
+    /// flush takes the journal's read guard — and at the end of the walk
+    /// ([`Batch::resolve_all`]; `t003-refresh-readiness.md` §10 R1, §11.2).
+    plan: Option<std::sync::Arc<plan::Plan>>,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -9756,8 +9851,10 @@ impl Batch {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         // (The same copy asked for the same span as a moment ago, and held it
         // then: `last_ahead` is only set on a hit, and cleared whenever
-        // `ahead` changes.)
-        if self.last_ahead == (key, address, end) {
+        // `ahead` changes. It is the inline path's cache and cannot see a
+        // plan's slots, so on the plan path a hit could skip a run still in the
+        // air — §10 R1's table.)
+        if self.plan.is_none() && self.last_ahead == (key, address, end) {
             return;
         }
         // (Refreshed ahead already: one of its runs holds the span.)
@@ -9781,6 +9878,15 @@ impl Batch {
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        // R1–R2: the copy's whole slot is joined and its claim resolved before
+        // anything of it is refreshed, declared, snapshotted or read (§10).
+        let resolved = self.resolve(shadow);
+        // (§11.5's "joined at a use": this is the one real point of use — the
+        // flush of all and the net resolve copies no step of the walk reached,
+        // and count as joins by the net.)
+        if resolved != plan::Resolved::Absent {
+            plan_count(4, 1);
+        }
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
@@ -9798,6 +9904,10 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
+        if runs.is_empty() {
+            // (Everything the copy asked for was refreshed ahead and claimed.)
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // (The summaries first, under one read of the journal for the copy's
@@ -9808,6 +9918,10 @@ impl Batch {
         {
             let journal = crate::watch::read();
             for (from, to) in runs.iter() {
+                // (A run taken and judged is one the copy's queue held: the
+                // seam a test reads to tell consumption from absence.)
+                #[cfg(test)]
+                shadow.judge_run();
                 if !(crate::watch::light() && shadow.nothing_new_fast(&journal, from, to - from)) {
                     keep.push((from, to));
                 }
@@ -9859,6 +9973,10 @@ impl Batch {
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
+        // R4: a title write voids every claim of the plan — and a void is
+        // paired with a join, before anything of the plan is touched again
+        // (§10, R1; §11.2 step 6).
+        self.void_and_join_plan();
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
@@ -10102,6 +10220,123 @@ impl Batch {
         }
     }
 
+    /// The planning half of [`Batch::refresh_ahead`] for the plan path
+    /// (`t003-refresh-readiness.md` §11.1): the copies the submission's shaders
+    /// write, one slot each with the runs [`written_spans`] gives them. It
+    /// touches no copy and writes no memo: the work is the plan worker's and the
+    /// claims are the slots' (§11.3).
+    fn refresh_ahead_plan(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) -> Option<std::sync::Arc<plan::Plan>> {
+        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+        let mut touches = Vec::new();
+        'steps: for list in runs {
+            for (i, step) in list.deferred().copies.iter().enumerate() {
+                touches.push(match step {
+                    Step::Refresh(shadow, at, len) => {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        copies.entry(key).or_insert_with(|| shadow.clone());
+                        Touch::Refresh(key, *at, *at + *len)
+                    }
+                    Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
+                    Step::Copy(..) if taken(list, i) => Touch::Nothing,
+                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
+                    _ => Touch::Nothing,
+                });
+            }
+        }
+        let due: Vec<_> = written_spans(touches.into_iter())
+            .into_iter()
+            .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
+            .collect();
+        if due.is_empty() {
+            return None;
+        }
+        // (One job a copy, its runs in address order: `runs-hang.md`.)
+        Some(plan::Plan::of(Self::by_copy(due)))
+    }
+
+    /// R1–R2 at a point of use of `shadow`: joins its slot of this submission's
+    /// plan — the copy's **whole** slot, never a prefix of it — fails loudly
+    /// when the plan failed (a copy whose notes were raised for bytes it did not
+    /// take cannot be repaired by a plain update, t003 §5 fact 2), and drops
+    /// from `refreshes` the runs a standing claim covers.
+    fn resolve(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> plan::Resolved {
+        let Some(plan) = self.plan.clone() else {
+            return plan::Resolved::Absent;
+        };
+        let resolved = plan.resolve(shadow);
+        if plan.state() == plan::PlanState::Failed {
+            // (The submission fails rather than read a copy that may be short
+            // of what a run was to take: §9's panic row, R6.)
+            fail(format_args!(
+                "a plan's run panicked: {:#x} may hold notes for bytes it did not take",
+                std::sync::Arc::as_ptr(shadow) as usize
+            ));
+        }
+        if resolved == plan::Resolved::Claimed {
+            // The plan decides a copy once, and the *answer* stands: it says the
+            // plan's runs are done and nothing had moved when the first point of
+            // use asked. What the answer no longer says is that the copy's bytes
+            // are the plan's — a `copy_back_done` after the first use clears a
+            // range from the declared set, moves the epoch, and leaves the copy
+            // holding the landing's bytes, which no run of the plan took. A run
+            // queued after that first use is the copy's only refresh of them, so
+            // it is dropped only while the epoch is the slot's still (§10, R2):
+            // the same re-check the first resolve makes, made again here. (The
+            // inline path needs no such rule: `flush_one` drops the copy's
+            // `ahead` memo at its first use.)
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let at = self.index.get(&key).copied();
+            if let (Some(at), Some(slot)) = (at, plan.slot(shadow))
+                && shadow.pending_epoch() == slot.pending_epoch()
+            {
+                let claim = slot.runs().clone();
+                self.refreshes[at].1.drop_claimed(&claim);
+            }
+        }
+        resolved
+    }
+
+    /// Resolves every copy still queued in `refreshes` (§10, R1). Called before
+    /// `flush_all`, whose journal read guard must not span a resolution: the
+    /// journal is one `RwLock`, and a resolution's update asks for its write lock.
+    fn resolve_planned(&mut self) {
+        if self.plan.is_none() {
+            return;
+        }
+        for at in 0..self.refreshes.len() {
+            let shadow = self.refreshes[at].0.clone();
+            let _ = self.resolve(&shadow);
+        }
+    }
+
+    /// The net: joins every planned copy no point of use reached and applies its
+    /// claim, so that no plan outlives its submission (§11.2 step 9). The count
+    /// is the diagnostic the submission asserts 0.
+    fn resolve_all(&mut self) -> usize {
+        let Some(plan) = self.plan.clone() else {
+            return 0;
+        };
+        let netted = plan.resolve_all();
+        if plan.state() == plan::PlanState::Failed {
+            fail(format_args!("a plan's run panicked: the submission's copies are not all it would use"));
+        }
+        self.resolve_planned();
+        netted
+    }
+
+    /// Voids and joins this submission's plan if it has one: title memory was
+    /// written, or the spread is redone, and nothing of the plan may be left in
+    /// the air (§10, R1 and R4; §11.2 steps 4 and 6).
+    fn void_and_join_plan(&mut self) -> bool {
+        match self.plan.take() {
+            Some(plan) => {
+                plan.void_and_join();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The fills noted are done.
     fn fill(&mut self) {
         // Below this many the threads cost more than they save.
@@ -10147,6 +10382,9 @@ impl Batch {
 
     fn flush(&mut self) {
         self.refresh_textures();
+        // (§10 R1: every planned copy still queued is resolved here — before
+        // `flush_all` takes the journal's read guard, never inside it.)
+        self.resolve_planned();
         self.index.clear();
         if self.refreshes.is_empty() {
             return;
@@ -10187,6 +10425,10 @@ impl Batch {
                 for (shadow, runs) in &mut self.refreshes {
                     let mut keep = Vec::with_capacity(runs.0.len());
                     for (from, to) in std::mem::take(&mut runs.0) {
+                        // (The batch's own runs, judged here whatever this
+                        // answers: see `Shadow::judged_runs`.)
+                        #[cfg(test)]
+                        shadow.judge_run();
                         if !shadow.nothing_new_fast(&journal, from, to - from) {
                             keep.push((from, to));
                         }
@@ -10281,7 +10523,16 @@ impl Batch {
     /// that lock on the thread that holds it and wait for ever (run27 froze
     /// exactly so; `runs-hang.md`).
     fn jobs(&mut self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, Runs)> {
-        std::mem::take(&mut self.refreshes)
+        let jobs = std::mem::take(&mut self.refreshes);
+        // (A run taken as a job is one this flush judged and will copy without a
+        // second look: the other half of `Shadow::judged_runs`' seam.)
+        #[cfg(test)]
+        for (shadow, runs) in &jobs {
+            for _ in runs.iter() {
+                shadow.judge_run();
+            }
+        }
+        jobs
     }
 
     /// `spans`, a run each, as jobs of one copy each, in the order of their
@@ -12196,6 +12447,7 @@ mod spare {
 #[cfg(test)]
 mod refresh_tests {
     use super::Batch;
+    use super::plan::{Plan, PlanState, Resolved};
     use crate::shadow::Shadow;
     use std::sync::Arc;
     use windows_sys::Win32::System::Memory::{
@@ -12948,6 +13200,533 @@ mod refresh_tests {
         );
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+    }
+
+    // -- T004: fine-grained readiness, the first coherent slice -------------
+    //
+    // `docs/knowledge-base/t003-refresh-readiness.md` §12 and §10 R1–R3: the
+    // six discriminating cases. They are written against `super::plan`'s seam
+    // (`host/plan.rs`), whose operations panic `todo!` until the production
+    // stage fills them in, so each fails today with its own named message
+    // instead of hanging or quietly passing.
+
+    /// Waits until `held`'s run is at its gate, or the plan has ended (its
+    /// thread signalled, or is gone). A plan whose `run` does not consult
+    /// `gate::at` — or one that panics at once, as the seam's `todo!` does —
+    /// fails the caller here in a moment rather than after the whole wait.
+    fn wait_at_gate(held: &super::plan::gate::Held, ended: &std::sync::mpsc::Receiver<()>) -> bool {
+        for _ in 0..600 {
+            if held.reached() {
+                return true;
+            }
+            match ended.try_recv() {
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Spins until `done` holds, for a while: a plan runs its slots on other
+    /// threads, so a test that looked once would race them.
+    fn within(done: impl Fn() -> bool) -> bool {
+        for _ in 0..600 {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// T003 §12, independent ranges; §7. One plan, two copies: the first is
+    /// held at the gate, and the second must be refreshed and its claim resolved
+    /// while the first has not run. A plan that did its slots one after the
+    /// other would leave the second at zero for ever, and a claim that reached
+    /// across copies would wait for the held one — both are the single
+    /// submission-wide wait T004 exists to remove.
+    ///
+    /// (The held copy is listed **first**, so a sequential plan stops at it and
+    /// the fast copy's run never starts: the order is what makes this test
+    /// discriminate parallelism, rather than pass whichever way the plan runs.)
+    #[test]
+    fn independent_copies_of_one_plan_do_not_wait_for_each_other() {
+        let (fast, slow) = (title(2 * PAGE, true), title(2 * PAGE, true));
+        let fast_copy = Shadow::unbacked(fast as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let slow_copy = Shadow::unbacked(slow as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let plan = Plan::of(vec![
+            (slow_copy.clone(), super::Runs(vec![(0, PAGE)])),
+            (fast_copy.clone(), super::Runs(vec![(0, PAGE)])),
+        ]);
+        let held = super::plan::gate::hold_at(&slow_copy, 0, super::plan::gate::Hold::Block);
+        let (ended, end) = std::sync::mpsc::channel::<()>();
+        let running = plan.clone();
+        let worker = std::thread::Builder::new()
+            .name("test: a plan of two copies".into())
+            .spawn(move || {
+                running.run();
+                let _ = ended.send(());
+            })
+            .expect("a test thread");
+        assert!(
+            wait_at_gate(&held, &end),
+            "the plan never reached the gate: does `Plan::run` consult `gate::at` before each run, and did it end first?"
+        );
+        assert_eq!(plan.done_runs(&slow_copy), Some(0), "the held copy ran");
+        assert!(
+            within(|| plan.done_runs(&fast_copy) == Some(1)),
+            "a copy of its own was not refreshed while another was held: the plan's copies are one wait again"
+        );
+        assert_eq!(plan.resolve(&fast_copy), Resolved::Claimed, "a use of the fast copy waited for the slow one");
+        held.release();
+        worker.join().expect("the plan's thread");
+        assert_eq!(plan.done_runs(&slow_copy), Some(1), "the released copy's run did not complete");
+        assert_eq!(plan.state(), PlanState::Done, "the plan did not end Done");
+    }
+
+    /// T003 §12, whole-slot join (R1) and R3. A copy's two runs are four
+    /// megabytes apart, and the second is held. A use that needs only the first
+    /// must still wait for the second: a claim of a prefix would come back here
+    /// while a run of the same copy was in the air, which is run27's shape. No
+    /// two `Shadow::update`s of one copy were ever in the air at once.
+    #[test]
+    fn a_use_joins_the_whole_slot_of_its_copy() {
+        const FAR: usize = 4 << 20;
+        let len = FAR + 4 * PAGE;
+        let region = title(len, false);
+        let copy = Shadow::unbacked(region as u64, memory(len), len as u64, false);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, PAGE), (FAR, FAR + PAGE)]))]);
+        let held = super::plan::gate::hold_at(&copy, 1, super::plan::gate::Hold::Block);
+        let (ended, end) = std::sync::mpsc::channel::<()>();
+        let running = plan.clone();
+        let worker = std::thread::Builder::new()
+            .name("test: a plan of two runs".into())
+            .spawn(move || {
+                running.run();
+                let _ = ended.send(());
+            })
+            .expect("a test thread");
+        assert!(wait_at_gate(&held, &end), "the plan never reached its second run's gate");
+        assert_eq!(plan.done_runs(&copy), Some(1), "the first run is not over, or the slot's runs are not one job");
+        let (send, wait) = std::sync::mpsc::channel();
+        let (using, used) = (plan.clone(), copy.clone());
+        let user = std::thread::Builder::new()
+            .name("test: a use of one run".into())
+            .spawn(move || {
+                let _ = send.send(using.resolve(&used));
+            })
+            .expect("a test thread");
+        let early = wait.recv_timeout(std::time::Duration::from_millis(300));
+        let waited = match early {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+            _ => false,
+        };
+        assert!(
+            waited,
+            "a use of the first run came back while the second was in the air: the claim was a prefix, not the copy's whole slot"
+        );
+        held.release();
+        match wait.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(resolved) => assert_eq!(resolved, Resolved::Claimed, "the slot's runs are over and its declared set did not move"),
+            Err(e) => panic!("the use did not come back after the slot's last run: {e:?}"),
+        }
+        user.join().expect("the use's thread");
+        worker.join().expect("the plan's thread");
+        assert_eq!(plan.done_runs(&copy), Some(2), "the slot's runs are not both over");
+        assert!(crate::shadow::overlap::most() <= 1, "two `Shadow::update`s of one copy were in the air at once (R3)");
+    }
+
+    /// T003 §12, R2: a declared range leaves its copy between the plan and the
+    /// use. The plan's run skipped it, and by the time of the use the live set
+    /// no longer holds it, so `stale_under_writes` answers "not stale" — a
+    /// design that validated the live set would claim a copy that lacks the
+    /// landed bytes. The seat is repaired instead: the claim is refused, and
+    /// the caller's plain `update` copies the bytes the landing left. The same
+    /// shape with the declared set where the plan found it must claim.
+    #[test]
+    fn a_departure_refuses_the_claim_and_a_plain_update_repairs_the_bytes() {
+        const LEN: usize = 4 * PAGE;
+        let region = title(LEN, false);
+        let data = memory(LEN);
+        let copy = Shadow::unbacked(region as u64, data, LEN as u64, false);
+        // The copy holds the title's bytes, as one used before does.
+        copy.update(region, LEN);
+        let (from, n) = (PAGE + 512, 1024);
+        copy.writing(region + from, n);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, LEN)]))]);
+        // The plan's run leaves the declared range alone (T003 §5, fact 3).
+        plan.run();
+        assert_eq!(plan.state(), PlanState::Done, "the plan did not end Done");
+        // The flight lands: its bytes are in title memory, and its range is done
+        // with.
+        let landed: Vec<u8> = (0..n).map(|i| 0xA5 ^ (i as u8)).collect();
+        // SAFETY: the test's own title memory, written by nothing else.
+        unsafe { std::ptr::copy_nonoverlapping(landed.as_ptr(), (region + from) as *mut u8, n) };
+        copy.copy_back_done(&[(region + from, region + from + n)]);
+        // (The witness a validation-based design would ask: the live set says
+        // the range is no flight's any more.)
+        assert!(!copy.stale_under_writes(region + from, n), "the range is still declared");
+        assert_ne!(
+            plan.slot(&copy).expect("a slot of the copy").pending_epoch(),
+            copy.pending_epoch(),
+            "the copy's declared set did not move: the refusal below would be for another reason"
+        );
+        assert_eq!(plan.resolve(&copy), Resolved::Refused, "a claim survived a departure from the copy's declared set");
+        // The repair: the ordinary update, whose busy set is the live one.
+        copy.update(region, LEN);
+        let held = unsafe { std::slice::from_raw_parts(data, LEN) };
+        let there = unsafe { std::slice::from_raw_parts(region as *const u8, LEN) };
+        let first = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
+        assert_eq!(first(held, there), None, "the copy does not hold the bytes the landing left in title memory");
+        assert_eq!(&held[from..from + n], &landed[..], "the landed range is not the copy's");
+        // And the fast path does not over-refuse: a declared set where the plan
+        // found it claims.
+        let region2 = title(LEN, false);
+        let copy2 = Shadow::unbacked(region2 as u64, memory(LEN), LEN as u64, false);
+        copy2.update(region2, LEN);
+        let plan2 = Plan::of(vec![(copy2.clone(), super::Runs(vec![(0, LEN)]))]);
+        plan2.run();
+        assert_eq!(plan2.resolve(&copy2), Resolved::Claimed, "an unchanged declared set was refused");
+    }
+
+    /// T003 §10 R2 at a **second** point of use. The first use joins the copy's
+    /// slot, claims it, and drops from the submission's `refreshes` the runs the
+    /// claim covers. A departure then moves the copy's declared set —
+    /// `copy_back_done` clears the range, and the copy's bytes are the landing's,
+    /// not the plan's run's — and the walk queues a refresh for a span inside the
+    /// claim. The plan's recorded `Claimed` is not "these bytes are current" a
+    /// second time: the epoch the claim was made against has moved, so the claim
+    /// no longer describes the copy, and the second use's own run must stay
+    /// queued and be refreshed. A second use that re-applies the claim's
+    /// `drop_claimed` reads the copy stale, silently, with nothing to see.
+    ///
+    /// (The inline path needs no such rule: `flush_one` drops the copy's `ahead`
+    /// memo at its first use — `host.rs`, "What is in front of all the steps was,
+    /// up to here" — so a run queued after it can never be answered from what the
+    /// spread did before it. The plan's claim had no equivalent.)
+    ///
+    /// The landing lies **inside** the run the plan is given and the second use
+    /// asks for, and both of those name the copy's own title addresses:
+    /// `run = (region, region + PAGE)`. A `Runs` holds **title** addresses and
+    /// every ask is clamped to `[self.start, self.start + len)`
+    /// (`Shadow::asks`; `Shadow::update` clamps the same way), so a run written
+    /// `(0, PAGE)` is outside the copy and refreshes nothing at all: `asks`
+    /// answers `None`, `nothing_new_fast` returns `true` on its first line, and
+    /// the flush drops the run without ever looking at the copy. Those spans were
+    /// symbolic here for two revisions of this fixture, and that short-circuit is
+    /// what the `judged_runs` witness counted — a run taken and judged nothing.
+    /// (The landing must also lie inside the span the second use refreshes, or no
+    /// refresh of it could ever copy the landing: the `const` assertion below
+    /// holds it there.)
+    ///
+    /// The copy's **bytes** are the first witness. The title memory behind this
+    /// copy is not one the write watch was ever told of (`Shadow::unbacked`
+    /// leaves `watched` 0, neither `1` nor `GUARDED`), so a refresh of a span in
+    /// it cannot be answered "nothing new": `Shadow::nothing_new` and
+    /// `nothing_new_fast` both answer `false` at their watch test, before the
+    /// journal is consulted, and `Shadow::update` copies every page of the span —
+    /// this copy holds a note for none of them (`Shadow::walk_stale`,
+    /// `taken == 0`) — so the span whole, whichever of its paths the write watch
+    /// takes it down. That is the shape the runtime has for memory that is not
+    /// write-watched, which is copied whole at every refresh (`Shadow::asks`, its
+    /// doc), and it is what makes the fixture honest: `copy_back_done` is the end
+    /// of a flight and copies nothing, and the fixture calls no landing note, so
+    /// nothing but the refresh can put the landed bytes in the copy.
+    ///
+    /// Two assertions witness the finding, in this order: the copy holds the
+    /// landing after the flush (and not before), and the flush **took** the
+    /// second use's run and judged it (`Shadow::judged_runs`) — consumed, not
+    /// merely absent, which a batch emptied by anything else would look like as
+    /// well. The second one no longer has to carry the finding alone: with the
+    /// spans in the copy's space it stands behind a witness about bytes.
+    #[test]
+    fn a_second_use_after_a_landing_keeps_its_own_refresh() {
+        const LEN: usize = 4 * PAGE;
+        const FROM: usize = PAGE / 4;
+        const N: usize = 1024;
+        // (The repaired range must lie inside the span the second use asks for,
+        // or no refresh of it can ever copy the landing: the assertion below
+        // would be unable to pass.)
+        const _: () = assert!(FROM + N <= PAGE, "the landing lies outside the span the second use refreshes");
+        let region = title(LEN, false);
+        let data = memory(LEN);
+        let copy = Shadow::unbacked(region as u64, data, LEN as u64, false);
+        // The run the plan is given and the second use asks for, in the copy's
+        // own address space (`Runs` hold title addresses).
+        let run = (region, region + PAGE);
+        // A range the copy's shaders write, declared before the plan: the plan
+        // records the copy's declared set as holding it. It lies inside the run
+        // the plan is given, so that run leaves it alone (T003 §5, fact 3) and
+        // the copy's bytes there are the landing's to change, not the plan's.
+        copy.writing(region + FROM, N);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![run]))]);
+        plan.run();
+        assert_eq!(plan.state(), PlanState::Done, "the plan did not end Done");
+        let mut batch = Batch::default();
+        batch.plan = Some(plan.clone());
+        // The first use of the copy: its span is inside the plan's run, so the
+        // run is dropped as done ahead of the steps.
+        batch.add(&copy, run.0, run.1 - run.0);
+        assert_eq!(batch.resolve(&copy), Resolved::Claimed, "the plan's own answer was not a claim");
+        assert!(
+            !batch.refreshes.iter().any(|(s, runs)| Arc::ptr_eq(s, &copy) && runs.holds(run.0, run.1)),
+            "the first use did not drop the run the plan covered"
+        );
+        // The flight lands: its bytes are in title memory, and its range is done
+        // with — the copy's declared set has moved since the plan was made.
+        let landed: Vec<u8> = (0..N).map(|i| 0x5A ^ (i as u8)).collect();
+        // SAFETY: the test's own title memory, written by nothing else.
+        unsafe { std::ptr::copy_nonoverlapping(landed.as_ptr(), (region + FROM) as *mut u8, N) };
+        copy.copy_back_done(&[(region + FROM, region + FROM + N)]);
+        assert_ne!(
+            plan.slot(&copy).expect("a slot of the copy").pending_epoch(),
+            copy.pending_epoch(),
+            "the copy's declared set did not move: the second use's run would be dropped for another reason"
+        );
+        // The second use, after the landing, asks for a span inside the claim.
+        batch.add(&copy, run.0, run.1 - run.0);
+        // (The plan joins and decides a copy once: the first use's answer is the
+        // plan's, and it stands.)
+        assert_eq!(batch.resolve(&copy), Resolved::Claimed, "the plan's recorded claim was re-decided");
+        assert!(
+            batch.refreshes.iter().any(|(s, runs)| Arc::ptr_eq(s, &copy) && runs.holds(run.0, run.1)),
+            "a run queued after the copy's first use was dropped: the landing moved the copy's declared set, so the claim \
+             no longer describes its bytes and the second use's own refresh must stay"
+        );
+        // The flush runs with the run queued. The copy is stale here, and it is
+        // the landing that made it so: nothing has copied title memory since.
+        // SAFETY: the test's own buffer, read only.
+        let stale: Vec<u8> = unsafe { std::slice::from_raw_parts(data.add(FROM), N) }.to_vec();
+        assert_ne!(stale, landed, "the copy already holds the landing: the fixture is not the shape the finding describes");
+        // (Nothing has judged a run of the copy yet, so what the flush counts is
+        // this run's and not an earlier flush's.)
+        assert_eq!(
+            copy.judged_runs(),
+            0,
+            "a flush judged the copy before this one: the witness below would be another flush's work"
+        );
+        batch.flush();
+        // SAFETY: the test's own buffer, read only.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts((region + FROM) as *const u8, N) },
+            &landed[..],
+            "the test's own title memory did not take the landing"
+        );
+        // The first witness: the copy holds the landing the flush's refresh
+        // copied. It did not before the flush (above), and nothing else in this
+        // fixture copies title memory into it — `copy_back_done` copies nothing,
+        // and the plan's run is the first use's, dropped as done.
+        // SAFETY: the test's own buffer, read only.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(data.add(FROM), N) },
+            &landed[..],
+            "the copy does not hold the landing after the flush: the second use's run was not refreshed, \
+             and with it queued in the copy's own span nothing else can have put the landing's bytes in the copy"
+        );
+        // And the second witness: the flush took the second use's run out of its
+        // batch and judged it. A run a re-applied claim drops leaves a batch
+        // exactly like one of a run that was never queued, and this is what tells
+        // the two apart — the queue assertion above, on its own, does not.
+        assert_ne!(
+            copy.judged_runs(),
+            0,
+            "the second use's run was not in the batch the flush judged: it was dropped before the flush saw it"
+        );
+    }
+
+    /// T003 §10 R1's journal row and §11.2 step 8: a flush resolves the planned
+    /// copies **before** it takes the journal's read guard. `JOURNAL` is one
+    /// `RwLock`, and a resolution's `Shadow::update` asks it for the write lock
+    /// (`watch::writes`), so a resolution inside the guard waits for a lock the
+    /// same thread holds. The flush is given a deadline: the wrong order never
+    /// comes back, and today's code comes back with the plan unresolved.
+    ///
+    /// (This fixture's spans are `(0, 2 * PAGE)` — outside the copy — so
+    /// `Shadow::update` returns before it asks the journal: the deadline arms
+    /// the hazard but does not exercise it, and only the resolve call site is
+    /// pinned (its `plan.state() == Done` assertion kills removing
+    /// `resolve_planned`). The spans move with the bed-realism follow-up.)
+    #[test]
+    fn a_flush_resolves_planned_copies_before_it_reads_the_journal() {
+        let region = title(4 * PAGE, true);
+        let copy = Shadow::unbacked(region as u64, memory(4 * PAGE), (4 * PAGE) as u64, false);
+        // Queued, not run: §9 runs a plan nobody began where it is joined, so
+        // the flush has both to join it and to leave in `refreshes` only what
+        // the claim does not cover.
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, 2 * PAGE)]))]);
+        let mut batch = Batch::default();
+        batch.add(&copy, 0, 2 * PAGE);
+        batch.plan = Some(plan.clone());
+        let (send, wait) = std::sync::mpsc::channel::<()>();
+        let flusher = std::thread::Builder::new()
+            .name("test: a flush of a planned copy".into())
+            .spawn(move || {
+                batch.flush();
+                let _ = send.send(());
+            })
+            .expect("a test thread");
+        wait.recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the flush did not come back: a copy was resolved while the journal's read guard was held");
+        flusher.join().expect("the flush's thread");
+        assert_eq!(plan.state(), PlanState::Done, "the flush left the plan's copies unresolved");
+    }
+
+    /// T003 §9 and §12: a run panics on a pool thread. `wide` decrements its
+    /// outstanding count *after* `job()` and the joiner waits on that count, so
+    /// a panic on a kept thread never gives its number back and hangs the
+    /// joiner for ever — which is why the per-run guard is a prerequisite. The
+    /// plan publishes `Failed`, refuses the slot's claim, and wakes every
+    /// waiter.
+    ///
+    /// **Two slots, and the run that panics is a kept thread's.** `wide_each`
+    /// gives a job each slot and `wide` runs fewer than two jobs inline on its
+    /// caller (`jobs.len() < 2`): with one slot the panic would unwind into
+    /// `Plan::run`'s own `catch_unwind`, which fails the plan and wakes its
+    /// waiters by itself — the per-run guard would be asked to do nothing, and
+    /// a plan that lost it would still pass. Two slots make two jobs and take
+    /// `wide`'s pooled path, but *which* thread takes which slot is a race: the
+    /// caller of `wide` drains the queue in its own loop after the push, so it
+    /// can take either, and a panic it takes is the outer catch again. So both
+    /// runs are held at the gate first, and only the run parked on a kept
+    /// thread is let go — panicking — while the plan's own run stays held until
+    /// the waiter has been answered.
+    #[test]
+    fn a_panicking_run_fails_its_slot_and_wakes_the_waiters() {
+        let (first_at, second_at) = (title(2 * PAGE, true), title(2 * PAGE, true));
+        let first = Shadow::unbacked(first_at as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let second = Shadow::unbacked(second_at as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        // The second copy is an ordinary run of a second copy: what makes the
+        // plan two slots, and so its slots two jobs of `wide`.
+        let plan = Plan::of(vec![
+            (first.clone(), super::Runs(vec![(0, PAGE)])),
+            (second.clone(), super::Runs(vec![(0, PAGE)])),
+        ]);
+        let held = [
+            (first.clone(), super::plan::gate::hold_at(&first, 0, super::plan::gate::Hold::Panic)),
+            (second.clone(), super::plan::gate::hold_at(&second, 0, super::plan::gate::Hold::Panic)),
+        ];
+        // (Which thread the plan's own is: it says so before it starts, and it
+        // is the only one whose panic the plan's outer `catch_unwind` could
+        // see.)
+        let (about, who) = std::sync::mpsc::channel();
+        let running = plan.clone();
+        let worker = std::thread::Builder::new()
+            .name("test: a plan whose run panics".into())
+            .spawn(move || {
+                let _ = about.send(std::thread::current().id());
+                running.run();
+            })
+            .expect("a test thread");
+        let mine = who.recv_timeout(std::time::Duration::from_secs(120)).expect("the plan's thread did not start");
+        assert!(
+            within(|| held[0].1.reached() && held[1].1.reached()),
+            "both slots were never in the air at once: the plan did not run its slots as two jobs of `wide`"
+        );
+        // The kept thread's run, never the plan's own — or, if the plan's
+        // thread took neither job, the first of two kept threads'.
+        let theirs = if held[0].1.reached_by() == Some(mine) { 1 } else { 0 };
+        // The waiter comes after both runs are in the air: a plan nobody began
+        // is run where it is joined (§9), and this one is already running.
+        let (send, wait) = std::sync::mpsc::channel();
+        let waiting = plan.clone();
+        let waited = held[theirs].0.clone();
+        let waiter = std::thread::Builder::new()
+            .name("test: a waiter of a failed plan".into())
+            .spawn(move || {
+                let _ = send.send(waiting.resolve(&waited));
+            })
+            .expect("a test thread");
+        // The kept thread's run panics where it stands: only the per-run guard
+        // stops that from taking `wide`'s outstanding count with it.
+        held[theirs].1.release();
+        match wait.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(resolved) => assert_eq!(resolved, Resolved::Refused, "a failed slot was claimed"),
+            Err(e) => panic!("the waiter was not woken by the failed plan: {e:?}"),
+        }
+        // And the run the plan's own thread holds, so its job returns and
+        // `run` comes back to publish what the kept thread's run did.
+        held[1 - theirs].1.release();
+        worker.join().expect("the plan's thread");
+        waiter.join().expect("the waiter's thread");
+        assert_eq!(plan.state(), PlanState::Failed, "a panicking run did not fail the plan");
+    }
+
+    /// T003 §11.2 step 9: `resolve_all` is the net that keeps a plan from
+    /// outliving its submission. The copy the walk reached is resolved at its
+    /// point of use; the net joins the rest, counts them, and leaves nothing
+    /// planned and unresolved — and joining a resolved copy again is not a join.
+    #[test]
+    fn resolve_all_joins_every_copy_no_point_of_use_reached() {
+        let (first_at, second_at) = (title(2 * PAGE, true), title(2 * PAGE, true));
+        let first = Shadow::unbacked(first_at as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let second = Shadow::unbacked(second_at as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let plan = Plan::of(vec![
+            (first.clone(), super::Runs(vec![(0, PAGE)])),
+            (second.clone(), super::Runs(vec![(0, PAGE)])),
+        ]);
+        plan.run();
+        assert_eq!(plan.resolve(&first), Resolved::Claimed, "the first copy's own run was refused");
+        assert_eq!(plan.resolve_all(), 1, "the net did not count the copy no point of use reached");
+        assert_eq!(plan.resolve_all(), 0, "a copy already resolved was joined twice");
+        assert_eq!(plan.state(), PlanState::Done, "the net left the plan unfinished");
+    }
+
+    /// T003 §10 R1 and §11.2 steps 4 and 6: a void is paired with a join. A plan
+    /// whose run is in the air is not `Voided` until that run is over — a void
+    /// cannot cancel work already running, and a copy left half-refreshed is
+    /// exactly what the join is for — while a plan nobody began is voided at
+    /// once and never runs.
+    ///
+    /// (What this does **not** cover: the callers of `Plan::void_and_join` —
+    /// `Batch::title_written` and `Host::submit`'s `again` — need a live `Host`
+    /// and its lists; the lane log records that gap.)
+    #[test]
+    fn a_void_joins_the_run_it_cannot_cancel() {
+        let region = title(2 * PAGE, true);
+        let copy = Shadow::unbacked(region as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, PAGE)]))]);
+        let held = super::plan::gate::hold_at(&copy, 0, super::plan::gate::Hold::Block);
+        let (ended, end) = std::sync::mpsc::channel::<()>();
+        let running = plan.clone();
+        let worker = std::thread::Builder::new()
+            .name("test: a plan to be voided".into())
+            .spawn(move || {
+                running.run();
+                let _ = ended.send(());
+            })
+            .expect("a test thread");
+        assert!(wait_at_gate(&held, &end), "the plan never reached the gate: does `Plan::run` consult `gate::at`?");
+        let (send, wait) = std::sync::mpsc::channel();
+        let voiding = plan.clone();
+        let voider = std::thread::Builder::new()
+            .name("test: a void of a plan in the air".into())
+            .spawn(move || {
+                voiding.void_and_join();
+                let _ = send.send(());
+            })
+            .expect("a test thread");
+        assert!(
+            wait.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "the void came back while a run of the plan was in the air: it was not joined"
+        );
+        held.release();
+        wait.recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the void did not come back after the plan's run: it never joined it");
+        worker.join().expect("the plan's thread");
+        voider.join().expect("the void's thread");
+        assert_eq!(plan.done_runs(&copy), Some(1), "the void came back before the run was done");
+        assert_eq!(plan.state(), PlanState::Voided, "a joined plan that was voided is not Voided");
+        // A plan nobody began: nothing in the air, so nothing to wait for — and
+        // its run never happens, not even one asked for afterwards.
+        let region2 = title(2 * PAGE, true);
+        let copy2 = Shadow::unbacked(region2 as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let unrun = Plan::of(vec![(copy2.clone(), super::Runs(vec![(0, PAGE)]))]);
+        unrun.void_and_join();
+        assert_eq!(unrun.state(), PlanState::Voided, "a plan nobody began was not voided");
+        unrun.run();
+        assert_eq!(unrun.done_runs(&copy2), Some(0), "a voided plan's run happened");
+        assert_eq!(unrun.state(), PlanState::Voided, "a voided plan was run anyway");
     }
 }
 

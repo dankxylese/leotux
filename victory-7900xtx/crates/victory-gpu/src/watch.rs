@@ -11177,26 +11177,133 @@ mod tests {
         info.Protect
     }
 
+    /// One view of `bytes` at a [`PIECE`]-aligned start, or `None` where no
+    /// placeholder could be reserved.
+    ///
+    /// The start is the point. [`one_view`] asks for a view at a null base and
+    /// gets the granularity-aligned start the allocator has free; a view is one
+    /// region's only from a start as aligned as its own size, and nothing
+    /// finer than a granularity is promised. A piece-aligned start serves every
+    /// view this suite asks for at once, the region being sixteen pieces. So
+    /// the start is chosen here instead of hoped for — a placeholder of two
+    /// pieces is reserved, cut down to the one piece inside it that is
+    /// piece-aligned, and the section mapped into that, the idiom of
+    /// [`two_views_in_different_shards`] for the other reason.
+    fn one_view_at_piece(bytes: usize) -> Option<(usize, usize)> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+            MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        assert!(bytes <= PIECE, "a {bytes}-byte view is more than one piece");
+        // SAFETY: a placeholder and a section of ours; the piece kept is the
+        // view's, and its placeholder goes with it ([`Views`] unmaps the view).
+        unsafe {
+            let hole = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * PIECE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            if hole == 0 {
+                return None;
+            }
+            let at = hole.div_ceil(PIECE) * PIECE;
+            let end = hole + 2 * PIECE;
+            // (What is not the piece kept is given back where it is — a
+            // placeholder of its own once cut, and released rather than held
+            // open — so `bytes` at `at` is all that is left of the
+            // reservation.)
+            if at > hole {
+                assert_ne!(
+                    VirtualFree(hole as *mut _, at - hole, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                    0,
+                    "the range before the piece kept"
+                );
+                assert_ne!(VirtualFree(hole as *mut _, 0, MEM_RELEASE), 0, "the range before it, given back");
+            }
+            if end > at + bytes {
+                assert_ne!(
+                    VirtualFree((at + bytes) as *mut _, end - (at + bytes), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                    0,
+                    "the range after it"
+                );
+                assert_ne!(VirtualFree((at + bytes) as *mut _, 0, MEM_RELEASE), 0, "the range after it, given back");
+            }
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, bytes as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                at as *const _,
+                0,
+                bytes,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+            .Value as usize;
+            assert_eq!(view, at, "the view where its placeholder was");
+            forget_test_range(view, bytes);
+            crate::inplace::title_memory_view(view, bytes, section as usize, 0);
+            Some((section as usize, view))
+        }
+    }
+
     /// [`one_view`], with its blocks one shard's: the window's plan and its gap
     /// are one asking's, or the gap is a plan of its own and no call spans it.
-    /// (A two-block view straddles a shard's 64 MiB region once in five
-    /// hundred; a fresh one is taken then.)
+    ///
+    /// The start is what makes that hold, and it is not left to the allocator.
+    /// A null-base view used to be retried while it straddled, which assumes a
+    /// retry gets a different start: it does not. A retry is placed in the
+    /// address space the failed attempt has just restored, so the same search
+    /// gives the same start, eight times over. That stayed harmless only while
+    /// the allocator happened to place these fixtures on a piece; a title view
+    /// of a size that is not a piece's multiple (T004's 2 MiB one) moves every
+    /// later start off it, and a straddle is then one draw the retry cannot
+    /// change. [`one_view_at_piece`] places the view instead, so the blocks are
+    /// one region's whatever the address space has been handed.
     fn one_view_one_shard(bytes: usize) -> (usize, usize) {
+        assert!(PIECE % bytes == 0, "a {bytes}-byte view: a piece is not a whole number of them");
+        seams::disarm();
         for _ in 0..8 {
-            let (section, view) = one_view(bytes);
-            if shard_of(view / BLOCK) == shard_of(view / BLOCK + bytes / BLOCK - 1) {
+            if let Some((section, view)) = one_view_at_piece(bytes) {
+                debug_assert_eq!(
+                    shard_of(view / BLOCK),
+                    shard_of(view / BLOCK + bytes / BLOCK - 1),
+                    "a piece of a view's own is one region's"
+                );
                 return (section, view);
             }
-            let _ = Views::take(section, &[(view, bytes)]);
         }
-        panic!("no {bytes}-byte view in one shard");
+        panic!("no {bytes}-byte view at a {PIECE}-byte-aligned start");
     }
 
     /// A section of two blocks: `one`, a view of both, and `two`, a view of
     /// the second block alone — the page of `one`'s block 1 shown at two
     /// addresses, and `one`'s block 0 shown at one (the off-lock call's, and
-    /// the plan's when the aliased block is clean). `one`'s blocks are one
-    /// shard's, as in [`one_view_one_shard`].
+    /// the plan's when the aliased block is clean).
+    ///
+    /// Both views are plain null-base mappings, and that is the whole contract:
+    /// under this Wine a view placed in a placeholder does **not** alias a plain
+    /// view of the same section — a protection taken at one is not seen at the
+    /// other, and the guards' cover of the page is what makes it read-only
+    /// everywhere (the lane log's probe: `whole` placed, `view = whole + BLOCK`
+    /// stayed `PAGE_READWRITE` while the plain `other` was made
+    /// `PAGE_READONLY`). So a fixture that needs the page at two addresses maps
+    /// both without a placeholder and takes the start the allocator gives.
+    ///
+    /// Nothing here chooses a start, and nothing promises the two blocks are one
+    /// region's: they are wherever the draw put them, and a two-block view is
+    /// two regions' one draw in 1024. A fixture whose calls must be one asking's
+    /// plan (one region, one shard's lock) asks for that separately —
+    /// [`one_view_one_shard`] for one view, [`two_views_of_one_page_one_region`]
+    /// for this shape at a chosen pair of blocks.
     ///
     /// (`two_views` shows every page twice, and a page shown twice is
     /// protected under the lock — `class 2` in `apply_runs` — so no off-lock
@@ -11205,36 +11312,135 @@ mod tests {
     fn two_views_of_one_page() -> (usize, usize, usize) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
-        for _ in 0..8 {
-            // SAFETY: a fresh pagefile section of two blocks, mapped twice:
-            // both blocks, and the second alone; the views keep the section
-            // alive and the handle is closed when the views go.
-            let (section, one, two) = unsafe {
-                let section = CreateFileMappingW(
-                    INVALID_HANDLE_VALUE,
-                    std::ptr::null(),
-                    PAGE_READWRITE,
-                    0,
-                    (2 * BLOCK) as u32,
-                    std::ptr::null(),
-                );
-                assert!(!section.is_null());
-                let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize;
-                let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize;
-                (section as usize, one, two)
-            };
+        // (Mapped here rather than through `one_view`: that helper disarms the
+        // test seams, and the callers of this one arm a seam before they call
+        // it — measured: `a_write_through_an_alias_not_in_the_guard_set_is_opened`
+        // failed with "the configured view mode was not preserved".)
+        // SAFETY: a fresh pagefile section, mapped twice; the views keep the
+        // section alive and the handle is closed when the views go.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (2 * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize;
+            let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize;
             assert_ne!(one, 0);
-            assert_ne!(two, 0);
+            assert_ne!(two, 0, "the section's second block at an address of its own");
+            assert_ne!(two, one, "the two views of the page, two addresses");
             forget_test_range(one, 2 * BLOCK);
             forget_test_range(two, BLOCK);
-            crate::inplace::title_memory_view(one, 2 * BLOCK, section, 0);
-            crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
-            if shard_of(one / BLOCK) == shard_of(one / BLOCK + 1) {
-                return (section, one, two);
-            }
-            let _ = Views::take(section, &[(one, 2 * BLOCK), (two, BLOCK)]);
+            crate::inplace::title_memory_view(one, 2 * BLOCK, section as usize, 0);
+            crate::inplace::title_memory_view(two, BLOCK, section as usize, BLOCK as u64);
+            (section as usize, one, two)
         }
-        panic!("no two-block view in one shard");
+    }
+
+    /// The blocks [`two_views_of_one_page_one_region`] maps: nine, so that a
+    /// pair of its blocks is inside one region whatever the draw — the view
+    /// crosses a region boundary at most once, and eight pairs are its.
+    const PAIR_BLOCKS: usize = 9;
+
+    /// [`two_views_of_one_page`], with a pair of its blocks inside one region:
+    /// one asking's plan, for the fixtures whose call must not be split by a
+    /// shard's lock ([`segments`]).
+    ///
+    /// The pair is chosen, the start is not. Both views are plain null-base
+    /// mappings, because that is what makes them one page under this Wine — a
+    /// view placed in a placeholder does not alias a plain view of the same
+    /// section (the lane log's probe) — and a plain view lands where the
+    /// allocator puts it. So the view is taken [`PAIR_BLOCKS`] wide and a pair
+    /// of its blocks that shares a region is picked from the address it got.
+    ///
+    /// Returns the views ([`Views`], dropped by the fixture), then the pair's
+    /// first block's address and the pair's second block at an address of its
+    /// own.
+    fn two_views_of_one_page_one_region() -> (Views, usize, usize) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        // (Mapped here rather than through `one_view`: that helper disarms the
+        // test seams, and the fixtures call this one with a seam armed — the
+        // same reason `two_views_of_one_page` maps its own.)
+        // SAFETY: a fresh pagefile section, mapped once; the views keep the
+        // section alive and the handle is closed with them.
+        let (section, base) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (PAIR_BLOCKS * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let base = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAIR_BLOCKS * BLOCK).Value as usize;
+            assert_ne!(base, 0);
+            forget_test_range(base, PAIR_BLOCKS * BLOCK);
+            crate::inplace::title_memory_view(base, PAIR_BLOCKS * BLOCK, section as usize, 0);
+            (section as usize, base)
+        };
+        let first = base / BLOCK;
+        // (The draw's second block opens the next region only where the first
+        // is a region's last: the pair moves one on, and the seven after it are
+        // inside the region it lands in either way.)
+        let piece = if first % SHARD_REGION_BLOCKS == SHARD_REGION_BLOCKS - 1 { first + 1 } else { first };
+        let offset = (piece + 1 - first) * BLOCK;
+        // SAFETY: the same section, the pair's second block alone, at an
+        // address of its own; the views keep the section alive and the handle
+        // is closed when the views go.
+        let two = unsafe {
+            MapViewOfFile(section as *mut std::ffi::c_void, FILE_MAP_WRITE, 0, offset as u32, BLOCK).Value as usize
+        };
+        assert_ne!(two, 0, "the pair's second block at an address of its own");
+        assert_ne!(two, (piece + 1) * BLOCK, "the pair, at two addresses");
+        forget_test_range(two, BLOCK);
+        crate::inplace::title_memory_view(two, BLOCK, section, offset as u64);
+        debug_assert_eq!(
+            shard_of(piece),
+            shard_of(piece + 1),
+            "the pair the fixture is built on is one asking's"
+        );
+        let views = Views::take(section, &[(base, PAIR_BLOCKS * BLOCK), (two, BLOCK)]);
+        (views, piece * BLOCK, two)
+    }
+
+    /// A view [`one_view_one_shard`] places is one shard's however the address
+    /// space sits around it: each round shifts the start a null base would get
+    /// — a view of a size that is not a piece's multiple, kept mapped — and the
+    /// fixture still comes back with a start of the piece's and its blocks one
+    /// region's.
+    ///
+    /// (This is the state T004's 2 MiB title view left the suite in: a start
+    /// moved half a piece off, and a retry — placed in the address space it has
+    /// just restored — answering with that same start eight times. The
+    /// alignment is what a null base never promises: one start in sixty-four
+    /// is a piece's, so the first round's shift of three blocks already leaves
+    /// a start that fails it.)
+    ///
+    /// One helper is tested here, not two: a chosen start is a *placed* view's
+    /// property, and it is [`one_view_one_shard`]'s alone.
+    /// [`two_views_of_one_page`] promises the page at two addresses instead,
+    /// and its start is the allocator's — under this Wine a view placed in a
+    /// placeholder does not share its pages with a plain view of the section,
+    /// so the aliasing it is for cannot come from a chosen start (the lane log's
+    /// probe). A fixture that needs both asks
+    /// [`two_views_of_one_page_one_region`], which chooses a pair of blocks
+    /// inside a plain view rather than the view's start.
+    #[test]
+    fn a_view_is_one_shard_however_the_address_space_is_shifted() {
+        let mut kept = Vec::new();
+        for blocks in 3..=10usize {
+            // A view of three blocks, four, …: never a piece's multiple, and
+            // kept mapped, so the start the next null-base view would get is
+            // moved by an offset that is not the piece's.
+            let bytes = blocks * BLOCK;
+            let (section, view) = one_view(bytes);
+            kept.push(Views::take(section, &[(view, bytes)]));
+            let (section, view) = one_view_one_shard(PIECE);
+            assert_eq!(
+                view % PIECE,
+                0,
+                "a 4 MiB view at {view:#x} after a {bytes}-byte shift: its start is not one piece's"
+            );
+            assert_eq!(
+                shard_of(view / BLOCK),
+                shard_of(view / BLOCK + PIECE / BLOCK - 1),
+                "a 4 MiB view at {view:#x}: its first and last block are two regions'"
+            );
+            let _ = Views::take(section, &[(view, PIECE)]);
+        }
+        assert_eq!(kept.len(), 8, "eight shifts, all kept mapped");
     }
 
     /// Two views of one page of a pagefile section, in **different shards**:
@@ -13225,8 +13431,11 @@ mod tests {
     fn a_merged_call_does_not_cross_a_block_shown_at_another_view() {
         const SIZE: usize = 2 * BLOCK;
         let _seams = seams::armed();
-        let (section, one, two) = two_views_of_one_page();
-        let _views = Views::take(section, &[(one, SIZE), (two, BLOCK)]);
+        // (The piece and the gap are one region's — one asking's plan, which a
+        // plain two-block view does not promise: the pair is chosen inside the
+        // view instead, [`two_views_of_one_page_one_region`]. Both views are
+        // plain, so the gap is one page at two addresses.)
+        let (_views, one, two) = two_views_of_one_page_one_region();
         let (piece, gap) = (one / BLOCK, one / BLOCK + 1);
         assert!(guard(one, one + SIZE).is_some(), "a view");
         assert!(guard(two, two + BLOCK).is_some(), "the page at its other view");
