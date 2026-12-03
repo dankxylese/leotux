@@ -1449,7 +1449,11 @@ mod tests {
         // The same extent declared with a class and without one, in both
         // orders: `NONE` is the identity of `or`, so a union that let it be
         // swallowed would book bytes nothing named as covered by the class
-        // beside it.
+        // beside it. What is asserted is the symmetric answer — the same
+        // joined class whichever way the two arrived — not the order the
+        // merge walked them in (`sort_unstable_by_key` may reorder equal
+        // keys, and today's small slices happen to keep it; the absorb is
+        // what makes the order not matter).
         for (first, second) in [
             (StoreClass::DWORD, StoreClass::NONE),
             (StoreClass::NONE, StoreClass::DWORD),
@@ -5382,6 +5386,9 @@ impl Host {
             // size at all) or a whole-buffer view of it declares.
             let (copy_start, copy_len) = shadow.span();
             let end = (copy_start + copy_len) as usize;
+            // (The class and the stage are the census's: a build without it
+            // carries them unread.)
+            #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
             for (from, to, class, compute) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
@@ -5429,7 +5436,8 @@ impl Host {
                 && u64::from(at + span.pieces) * 4 <= work.differs.2
             {
                 // Looked at, not declared: no view named it, so no class and
-                // no stage a journal could go by.
+                // no stage a journal could go by. (Read only by the census.)
+                #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
                 let class = StoreClass::NONE;
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),

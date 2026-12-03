@@ -28,9 +28,13 @@ merge). Commits, pushed to `origin`:
 - `98f7823f`, `209837bd` — the verifier's S1 (the list's dedupe key now carries
   the class and the stage), C1-C6, and two host tests that drive the seam; then
   the monotonicity correction the second verdict asked for.
-- this commit — V1: `StoreClass::NONE` absorbing in the join, the
+- `86639ea1` — V1: `StoreClass::NONE` absorbing in the join, the
   identical-extent test in both orders, the `D` consequence in the module doc
-  and here, and N1-N5. `production-ready`, awaiting the verdict gate.
+  and here, and N1-N5.
+- this commit — V2: `picked::with` tests the whole range, not the extent, so a
+  picked look is added beside a classed declaration instead of vanishing; the
+  non-feature warnings silenced; the measured serial and the latent `NONE`
+  identities recorded. `production-ready`, awaiting the verdict gate.
 
 The tests commit touches one file, `victory-7900xtx/crates/victory-gpu/src/
 cardcensus.rs`; the drain commit adds `host.rs` and takes no hunk in `draw.rs` or
@@ -236,10 +240,11 @@ are what a build without the feature can hold: no `cardcensus` item is
 reachable outside a `#[cfg(feature = "diagnostics")]` line, so the module, its
 `Stage` and its call sites compile out exactly as T008b left them.
 `State::sites` and `Deferred::declared` are `cfg`-gated fields (`#[derive(Default)]`
-takes them with the feature, as `State::user` already does); `CardRange`'s two
-census fields cannot be gated — a struct literal cannot carry `cfg` — so they
-are inert in production and carry `#[cfg_attr(not(feature = "diagnostics"),
-allow(dead_code))]` rather than a warning.
+takes them with the feature, as `State::user` already does). `CardRange` needed
+no field at all: the census reads the class and the stage from the locals beside
+the push, and the two fields this round first added were dropped at the first
+verdict (C1, below) — they had no reader, and a build without the feature would
+have carried them dead.
 
 **The one test-side edit.** `arguments()` counted the trailing comma a
 rustfmt-shaped multi-line call carries as an empty argument (9 where the call
@@ -270,10 +275,12 @@ the range, not what wrote it.
 
 **What it does not bound.** A stage whose stores the translator could not name
 contributes no sites, so that command's ceiling is a *floor*; a dispatch whose
-shader states no group size counts one thread a group; the looked and
-picked-written ranges are `NONE`/`None` by construction, so they land in
-`unknown view`. The line's `marks at most` is therefore an upper bound only
-where every bound stage named its stores.
+shader states no group size counts one thread a group; a looked range is
+`NONE`/`None` by construction and a picked-written one likewise (and, since the
+third verdict, it is added beside a classed declaration of the same extent
+rather than merged into it), so both land in `unknown view` — the *extent*
+does, not only the range. The line's `marks at most` is therefore an upper bound
+only where every bound stage named its stores.
 
 ## Gate at `bf606f62`: ten call sites, fixed
 
@@ -457,6 +464,36 @@ card's bullets now describe the file-wide, structural push count (C6); the
 identical-extent case added (N4); the `D` consequence recorded in the module doc
 and here (N5).
 
+## Third verdict at `86639ea1`: V2, one layer earlier
+
+**V2, fixed.** `picked::with` merged a range found written through an unnamed
+view into the copy's declared ranges and skipped it if the *extent* was already
+there — so a picked look over a whole-buffer dword declaration of the same
+64 KiB vanished, the join kept `DWORD`/`Some(true)`, and `covered` was true for
+bytes nothing named (reachable with `VICTORY_PICKED_WRITES=2`). The merge now
+tests the whole range — extent, class and stage — through `add_range`, so the
+picked entry is added beside the classed one and the join's absorbing `NONE`
+(V1) makes the extent `unknown view`. An identical picked range still collapses.
+
+**The test.** `picked::tests::a_picked_range_is_never_swallowed_by_a_classed_one`
+drives `add_range`, the merge `with` delegates to (a `Range` needs an
+`Arc<Shadow>`, so `with` itself cannot be driven without a card; `add_range` is
+the same seam `new_step` is for `defer_gpu_write`). Both orders: classed first,
+and the picked look first. **Before the fix the first assertion fails** — the
+extent-only predicate kept `[classed]` and dropped the picked range; the
+second order passed even then, which is the asymmetry the item is about.
+
+**Two-order result after the fix:** `[classed, picked]` and `[picked, classed]`
+respectively; the join gives one `NONE` range either way (the host join test's
+both-orders case asserts the *symmetric* result, not the order).
+
+**Latent, recorded.** `merge_views` (`victory-shader/src/emit/store.rs`) and
+`declares`'s `.reduce(StoreClass::or)` (`draw.rs`) also treat `NONE` as the
+identity of `or`. No producer yields a `NONE` stored view today (an unnamed
+store is `OTHER`, and the cache's format bump leaves no pre-class entry), so
+neither can be reached with `NONE` in hand — but if one ever is, it is the same
+shape as V1 and needs the same absorbing rule at that layer.
+
 ## Not pinned, and why
 
 - **`DYNAMIC_AT`.** A computed descriptor index needs a flag argument `planned`
@@ -552,11 +589,17 @@ the four previously-failing cards finds:
 `host.rs:11371` in the closure at 11344-11621, before the `if !five` at 11452,
 and `fn late_line` is 4367-4500.)
 
-The non-feature full serial is unchanged from `3bb4f956`: every `cardcensus`
-reference is inside a `#[cfg(feature = "diagnostics")]` statement or block;
-`State::sites` and `Deferred::declared` are `cfg`-gated fields (both types
-derive `Default`, as `State::user` already relies on); and what a production
-build carries without them is inert — `Step::GpuWrite` and `Declared` hold a
-`StoreClass` (T008a's) and an `Option<bool>`, `State::stage` is read by the
-declaration path, and `CardRange` carries neither of the two census fields
-(C1 dropped them).
+**The non-feature build, measured.** Every `cardcensus` reference is inside a
+`#[cfg(feature = "diagnostics")]` statement or block; `State::sites` and
+`Deferred::declared` are `cfg`-gated fields (both types derive `Default`, as
+`State::user` already relies on); and `Step::GpuWrite`/`Declared` carry a
+`StoreClass` (T008a's) and an `Option<bool>` **functionally, in every build** —
+`new_step` keys the list's dedupe on them, and that key is what keeps a second
+declaration of one extent through another class a step of its own. The
+orchestrator's full serial at `86639ea1` measured **601 passed, 2 failed, 43
+ignored** (the two established descriptor exposure failures), in the T008c gate
+logs under `run-dirs/review-gates/t008c/`; the three unused-variable warnings
+the `cfg`-gated `class`/`compute` bindings produced there (`host.rs` around the
+join and the looked loop) are silenced with the crate's own
+`#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]`, so the
+non-feature build's warnings are the pre-existing three again.
