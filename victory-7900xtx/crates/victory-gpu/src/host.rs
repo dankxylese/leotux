@@ -3237,6 +3237,12 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
+/// The ends of a copy's declared ranges, without the census's class and stage:
+/// what the landing path takes them as ([`Shadow::copy_back_done`]).
+fn ends(ranges: &[(usize, usize, StoreClass, Option<bool>)]) -> Vec<(usize, usize)> {
+    ranges.iter().map(|r| (r.0, r.1)).collect()
+}
+
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
@@ -3768,7 +3774,11 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
+    let mut written: Vec<(usize, usize)> = declared_writes(&ahead)
+        .into_iter()
+        .flat_map(|(_, ranges)| ranges)
+        .map(|r| (r.0, r.1))
+        .collect();
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
@@ -4201,7 +4211,7 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
-        join_ranges(&mut spans, declared.iter().copied());
+        join_ranges(&mut spans, declared.iter().map(|r| (r.0, r.1)));
         for &(from, to) in &spans {
             shadow.relay_compared(from, to - from);
         }
@@ -4653,9 +4663,9 @@ fn hand_back(back: &[Declared]) {
                 continue;
             }
             let mut sorted = declared.clone();
-            sorted.sort_unstable();
+            sorted.sort_unstable_by_key(|r| (r.0, r.1));
             let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
+            for (from, to, ..) in sorted {
                 match spans.last_mut() {
                     Some(last) if from <= last.1 => last.1 = last.1.max(to),
                     _ => spans.push((from, to)),
@@ -4676,14 +4686,14 @@ fn hand_back(back: &[Declared]) {
             crate::copystat::compared(*from, to - from, written);
         }
         for (shadow, declared) in back {
-            shadow.copy_back_done(declared);
+            shadow.copy_back_done(&ends(declared));
         }
         return;
     }
     for (shadow, declared) in back {
         if shadow.carded() {
             // Done before (`Host::card_back`).
-            shadow.copy_back_done(declared);
+            shadow.copy_back_done(&ends(declared));
             continue;
         }
         // Each byte compared once: the world declares dozens of views
@@ -4693,9 +4703,9 @@ fn hand_back(back: &[Declared]) {
         // joined: what lies between two was not given to shaders (the
         // snapshot does not hold it).
         let mut sorted = declared.clone();
-        sorted.sort_unstable();
+        sorted.sort_unstable_by_key(|r| (r.0, r.1));
         let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in sorted {
+        for (from, to, ..) in sorted {
             match spans.last_mut() {
                 Some(last) if from <= last.1 => last.1 = last.1.max(to),
                 _ => spans.push((from, to)),
@@ -4708,7 +4718,7 @@ fn hand_back(back: &[Declared]) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
         }
-        shadow.copy_back_done(declared);
+        shadow.copy_back_done(&ends(declared));
     }
 }
 
@@ -5889,7 +5899,7 @@ impl Host {
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        shadow.copy_back_done(ranges);
+                        shadow.copy_back_done(&ends(ranges));
                     }
                 }
                 crate::land::spent(crate::land::stat::DONE, finishing);
@@ -5972,7 +5982,7 @@ impl Host {
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().map(|e| (e.0, e.1))));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
                 }
             }
@@ -6192,7 +6202,7 @@ impl Host {
                 written,
                 sent.back
                     .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
+                    .flat_map(|(_, ranges)| ranges.iter().map(|r| (r.0, r.1)))
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
             *flying += order.len();
@@ -6251,7 +6261,7 @@ impl Host {
                 written,
                 sent.back
                     .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
+                    .flat_map(|(_, ranges)| ranges.iter().map(|r| (r.0, r.1)))
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
             *flying += 1;

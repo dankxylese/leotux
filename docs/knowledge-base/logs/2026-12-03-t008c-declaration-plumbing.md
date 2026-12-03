@@ -158,10 +158,10 @@ without its production change, which is what the tests-only commit was for.
 
 ## Production 1: the drain call (done)
 
-`host.rs:11272` (all line numbers from here on are at this round's head,
-`f349f808`) — one statement, in the `meter_lines` closure's own body
-(11245-11522), immediately after `late_line(frames);` and before the `if !five`
-at 11353:
+`host.rs:11282` (every line number in this log is the head of this round — the
+commit that carries it) — one statement, in the `meter_lines` closure's own body
+(11255-11532), immediately after `late_line(frames);` and before the `if !five`
+at 11363:
 
 ```rust
             late_line(frames);
@@ -181,9 +181,9 @@ The `#[ignore = "T008c …"]` on
 `the_drain_is_one_call_at_the_meter_lines_site` is deleted in the same commit,
 so the contract now runs instead of being skipped. Checked by hand against the
 source text before committing (no compiler): one `cardcensus::line(frames);`,
-one `cardcensus::line(`; not in `fn late_line` (4281-4414); the innermost brace
-pair around it is the meter closure's own (11245-11522); outside every
-five-region (11240-11242, 11244, and the early-out 11353-11522). Twelve lines
+one `cardcensus::line(`; not in `fn late_line` (4291-4424); the innermost brace
+pair around it is the meter closure's own (11255-11532); outside every
+five-region (11250-11252, 11254, and the early-out 11363-11532). Twelve lines
 later the five-second lines begin, as before.
 
 ## Production 2-4: the class, the plan and the pendings
@@ -246,6 +246,14 @@ by name as well, so nothing rests on a glob chain; `memory.rs` names the path
 once. The lane's history is
 compile-clean from this commit, not from 2: no compiler ran here to catch it,
 and the first focused gate will be the first to see the whole tree.
+
+**And the ranges' readers.** The same arity change broke the places that read
+a `Declared`'s ranges as `(address, end)` pairs: `joinable`, `relay_hand_back`,
+`hand_back` (twice), the in-flight `join_ranges` feeds, and the four
+`Shadow::copy_back_done` calls, which take `&[(usize, usize)]` for the landing
+path. They now map to the ends (`ends()`, one small helper) or destructure with
+`..`; `copy_back_done`'s own signature is unchanged, because what it keys is
+the range, not what wrote it.
 
 **What it does not bound.** A stage whose stores the translator could not name
 contributes no sites, so that command's ceiling is a *floor*; a dispatch whose
@@ -332,16 +340,16 @@ Next gate: the focused `cardcensus` filter on the Windows target — **18 passed
 now find:
 
 - `the_plan_counts_every_joined_range_with_its_own_class_and_stage` —
-  `host.rs:5267` (beside the declared ranges' push, 5277) and `host.rs:5316`
-  (beside the looked ranges' push, 5302), 8 arguments each, in each push's own
-  block;
-- `the_pre_join_side_is_declared_before_the_join` — `host.rs:5228`, in the zip
-  loop at 5221-5229, which holds no `shadow.card_span(`;
+  `host.rs:5277` (beside the declared ranges' push at 5287) and `host.rs:5326`
+  (beside the looked ranges' push at 5312), 8 arguments each, in each push's
+  own block;
+- `the_pre_join_side_is_declared_before_the_join` — `host.rs:5238`, in the zip
+  loop at 5231-5239, which holds no `shadow.card_span(`;
 - `a_draw_and_a_dispatch_each_count_their_pendings_once` —
   `draw.rs:3261` (`fn dispatch`, `Some(invocations)`) and `draw.rs:4414`
   (`fn drew`, `None`), with `bind` summing the sites;
 - `the_census_key_is_the_span_traffic_records` — `planned` and `declaration`
-  keyed `shadow.span()`, and traffic's two sites (`host.rs:5127`, `5597`)
+  keyed `shadow.span()`, and traffic's two sites (`host.rs:5137`, `5607`)
   unchanged on the same span.
 
 The non-feature full serial is unchanged from `3bb4f956`: every `cardcensus`
