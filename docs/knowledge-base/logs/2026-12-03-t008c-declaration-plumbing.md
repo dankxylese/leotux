@@ -13,8 +13,11 @@ merge). Commits, pushed to `origin`:
   stage carried to the joined range.
 - `fc75fddf` — production 3: `declaration` per pre-join range, `planned` beside
   both pushes (and the trailing-comma fix in the tests' argument splitter).
-- this commit — production 4: `State::sites` in `bind`, `pending` from
-  `dispatch` and `drew` (`production-ready`, awaiting the gate).
+- `5714520c` — production 4: `State::sites` in `bind`, `pending` from
+  `dispatch` and `drew`.
+- this commit — the callers of `gpu_writes` outside `draw.rs` (the compile
+  break commit 2 left in four submodules), and the log. `production-ready`,
+  awaiting the gate.
 
 The tests commit touches one file, `victory-7900xtx/crates/victory-gpu/src/
 cardcensus.rs`; the drain commit adds `host.rs` and takes no hunk in `draw.rs` or
@@ -228,6 +231,17 @@ rustfmt-shaped multi-line call carries as an empty argument (9 where the call
 takes 8). It now drops empty trailing arguments, so `planned(...)` written over
 several lines has its eight. No pin changed — the arity assertions are still 8
 and 4, and the drain's own scanner never used the helper.
+
+**The callers a grep missed.** Changing `gpu_writes`'s signature in 2 left
+eleven calls in `host/card_steps.rs` (2), `host/upcheck.rs` (9),
+`host/place.rs` (1) and `memory.rs` (1) — thirteen in all — on the old arity.
+They are writers no view named (a card-side copy, a placed copy, a page brought
+up to date), so they now pass `StoreClass::NONE, None`: nothing says a dword
+journal would cover them, which is the census's `unknown view`. `host.rs`
+re-exports the class (`pub(crate) use`) so its three submodules see it through
+`use super::*`; `memory.rs` names the path once. The lane's history is
+compile-clean from this commit, not from 2: no compiler ran here to catch it,
+and the first focused gate will be the first to see the whole tree.
 
 **What it does not bound.** A stage whose stores the translator could not name
 contributes no sites, so that command's ceiling is a *floor*; a dispatch whose

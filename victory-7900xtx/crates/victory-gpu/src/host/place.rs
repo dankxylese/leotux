@@ -291,7 +291,7 @@ impl HostList {
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        to.gpu_writes(self, dst as u64, len as u64);
+        to.gpu_writes(self, dst as u64, len as u64, StoreClass::NONE, None);
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,

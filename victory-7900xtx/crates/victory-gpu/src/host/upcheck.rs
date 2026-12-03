@@ -781,11 +781,11 @@ mod tests {
             let between = vec![0u8; 256];
             let a = host.new_list().unwrap();
             shadow.refresh(&a, start as u64, LEN as u64);
-            shadow.gpu_writes(&a, start as u64, LEN as u64);
+            shadow.gpu_writes(&a, start as u64, LEN as u64, StoreClass::NONE, None);
             write(host, &a, &shadow, 1024, &result);
             a.close();
             let b = host.new_list().unwrap();
-            shadow.gpu_writes(&b, start as u64, LEN as u64);
+            shadow.gpu_writes(&b, start as u64, LEN as u64, StoreClass::NONE, None);
             write(host, &b, &shadow, 1024, &between);
             slow.record(&b, 60);
             write(host, &b, &shadow, 1024, &result);
@@ -843,7 +843,7 @@ mod tests {
         let result: Vec<u8> = (0..256).map(|i| (i + 1) as u8).collect();
         let a = host.new_list().unwrap();
         shadow.refresh(&a, start as u64, ODD as u64);
-        shadow.gpu_writes(&a, start as u64, ODD as u64);
+        shadow.gpu_writes(&a, start as u64, ODD as u64, StoreClass::NONE, None);
         write(host, &a, &shadow, ODD - 256, &result);
         a.close();
         host.execute_own(&a);
@@ -870,7 +870,7 @@ mod tests {
         let (title, start, shadow) = title(0x4444, false);
         let a = host.new_list().unwrap();
         shadow.refresh(&a, start as u64, LEN as u64);
-        shadow.gpu_writes(&a, start as u64, 1 << 16);
+        shadow.gpu_writes(&a, start as u64, 1 << 16, StoreClass::NONE, None);
         write(host, &a, &shadow, (5 << 16) + 512, &[0x77; 64]);
         a.close();
         host.execute_own(&a);
@@ -1102,7 +1102,13 @@ mod tests {
                             let value = next(255) as u8 + 1;
                             let (start, shadow) = &made[b];
                             shadow.refresh(&list, (*start + at) as u64, n as u64);
-                            shadow.gpu_writes(&list, (*start + at) as u64, n as u64);
+                            shadow.gpu_writes(
+                                &list,
+                                (*start + at) as u64,
+                                n as u64,
+                                StoreClass::NONE,
+                                None,
+                            );
                             write(host, &list, shadow, at, &vec![value; n]);
                             model[b][at..at + n].fill(value);
                             told += &format!("\n  s{submission} op{op}: shader {b}+{at:#x} {n:#x} = {value:#x}");
@@ -1206,19 +1212,19 @@ mod tests {
         assert!(list.place_copy(start + D, start + 64, 64));
         read_out(&list, &shadow, D, 64, (&out, 64));
         // A shader writes S, and it is copied on.
-        shadow.gpu_writes(&list, (start + S) as u64, 64);
+        shadow.gpu_writes(&list, (start + S) as u64, 64, StoreClass::NONE, None);
         write(host, &list, &shadow, S, &[7; 64]);
         assert!(list.place_copy(start + D + 64, start + S, 64));
         read_out(&list, &shadow, D + 64, 64, (&out, 128));
         // Zero, counted up, taken away.
         assert!(list.place_copy(start + D + 128, start + 128, 64));
-        shadow.gpu_writes(&list, (start + D + 128) as u64, 64);
+        shadow.gpu_writes(&list, (start + D + 128) as u64, 64, StoreClass::NONE, None);
         write(host, &list, &shadow, D + 128, &[5; 64]);
         assert!(list.place_copy(start + D + 192, start + D + 128, 64));
         read_out(&list, &shadow, D + 192, 64, (&out, 192));
         // What a copy into a texture takes of S here.
         let between = list.place_source(start + S, 64).expect("shaders write it");
-        shadow.gpu_writes(&list, (start + S) as u64, 64);
+        shadow.gpu_writes(&list, (start + S) as u64, 64, StoreClass::NONE, None);
         write(host, &list, &shadow, S, &[9; 64]);
         // SAFETY: an open list; live buffers.
         unsafe { list.list.CopyBufferRegion(&out, 256, &between, 0, 64) };
@@ -1300,7 +1306,13 @@ mod tests {
             };
             shadow.refresh(&list, (start + from) as u64, (to - from) as u64);
             if next(5) > 0 {
-                shadow.gpu_writes(&list, (start + from) as u64, (to - from) as u64);
+                shadow.gpu_writes(
+                    &list,
+                    (start + from) as u64,
+                    (to - from) as u64,
+                    StoreClass::NONE,
+                    None,
+                );
                 if next(3) == 0 {
                     slow.record(&list, 1 + next(3));
                 }

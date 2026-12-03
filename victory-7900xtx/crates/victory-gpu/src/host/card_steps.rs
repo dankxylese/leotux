@@ -1020,7 +1020,7 @@ impl Host {
         let mut copied = Vec::new();
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
-                to.gpu_writes(&own.list, *dst as u64, op.len as u64);
+                to.gpu_writes(&own.list, *dst as u64, op.len as u64, StoreClass::NONE, None);
                 copied.push((to.clone(), *dst, *dst + op.len));
             }
         }
@@ -1579,7 +1579,7 @@ mod tests {
             }
             let a = host.new_list().unwrap();
             first.refresh(&a, start as u64, HALF as u64);
-            first.gpu_writes(&a, start as u64, HALF as u64);
+            first.gpu_writes(&a, start as u64, HALF as u64, StoreClass::NONE, None);
             // SAFETY: an open list; live buffers.
             unsafe {
                 for _ in 0..24 {
