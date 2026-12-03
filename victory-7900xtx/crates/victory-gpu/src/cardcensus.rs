@@ -52,7 +52,7 @@
 //! Printing, one line per tick and only when the map held something:
 //!
 //! ```text
-//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB), 300 fetched whole; journal-covered 97.9% (78400 pieces), fallback 2.1% (unknown view 1.2%, unknown stage 0.0%, other class 0.5%, not compared 0.4%); marks at most 353 (compute 353, pixel unbounded 1); the most:
+//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB), 300 fetched whole; journal-covered 97.9% (78400 pieces), fallback 2.1% (1700 pieces: unknown view 1000, unknown stage 0, other class 400, not compared 300); marks at most 353 (compute 353, pixel unbounded 1); the most:
 //!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered (cs 78300/ps 0), marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1)
 //!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 100% covered (cs 0/ps 100), marks<=0+gfx, stages gfx, pre-join 0 (VICTORY_CARD_CENSUS)
 //! ```
@@ -68,8 +68,10 @@
 //! what classes, an `unknown stage` fallback bucket, a `not compared` one, and
 //! `+gfx` on a copy whose marks no ceiling covers — so the four fallback
 //! buckets and the covered share partition the declared pieces exactly. The
-//! rates are of the declared pieces; the counts are per frame, divided by the
-//! tick's own frame count.
+//! fallback's pieces are printed, not only its rate: four rounded percentages
+//! need not add up to the rounded whole, and the counts do. The rates are of
+//! the declared pieces; the counts are per frame, divided by the tick's own
+//! frame count.
 //!
 //! What is not here yet: the `DYNAMIC_AT`/`NO_TWIN` flags and the stage of a
 //! table view are T008c's (they travel out of `draw.rs` and the submission
@@ -99,7 +101,7 @@ const TOP: usize = 8;
 /// The most copies one tick keeps. A tick that names more than this is not a
 /// scene (a bad address would make one), and the map is drained once a tick
 /// anyway: this is the bound on a single tick, not on the run.
-const SPANS: usize = 4096;
+const MAX_SPANS: usize = 4096;
 
 /// The stage of the pipeline whose declarations a copy's pieces come from:
 /// what decides whether a marks ceiling can be computed at all. A draw's
@@ -275,7 +277,7 @@ pub(crate) fn planned(
     let why = why(compared, covered, class, stage);
     let mut all = spans().lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
-    if all.len() >= SPANS && !all.contains_key(&span) {
+    if all.len() >= MAX_SPANS && !all.contains_key(&span) {
         return;
     }
     let copy = &mut all.entry(span).or_default().copy;
@@ -311,7 +313,7 @@ pub(crate) fn pending(span: (u64, u64), sites: u32, invocations: Option<u64>) {
     let sites = u64::from(sites);
     let mut all = spans().lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
-    if all.len() >= SPANS && !all.contains_key(&span) {
+    if all.len() >= MAX_SPANS && !all.contains_key(&span) {
         return;
     }
     let pending = &mut all.entry(span).or_default().pending;
@@ -336,7 +338,7 @@ pub(crate) fn pending(span: (u64, u64), sites: u32, invocations: Option<u64>) {
 pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: Stage, pieces: u64) {
     let mut all = spans().lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
-    if all.len() >= SPANS && !all.contains_key(&span) {
+    if all.len() >= MAX_SPANS && !all.contains_key(&span) {
         return;
     }
     let declared = &mut all.entry(span).or_default().declared;
@@ -413,12 +415,26 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
         "declaration",
         "declarations",
     );
+    // The fallback is the four buckets added up, not `declared - covered`: the
+    // buckets are the counted thing, and a print that summed them wrongly is
+    // what `fallback_reasons_partition_declared_pieces` exists to catch. Their
+    // pieces are printed beside the rate because four rounded percentages need
+    // not add up to the rounded whole, while these counts do.
+    let fallback = why[Why::Whole.at()]
+        .saturating_add(why[Why::UnknownView.at()])
+        .saturating_add(why[Why::UnknownStage.at()])
+        .saturating_add(why[Why::Other.at()]);
+    debug_assert_eq!(
+        fallback,
+        declared.saturating_sub(covered),
+        "the four fallback buckets are the declared pieces minus the covered ones"
+    );
     let mut lines = Vec::with_capacity(TOP + 1);
     lines.push(format!(
         "card census per frame: {} {copies_text}, {:.0} {declarations_text}, {:.0} pieces declared ({:.1} MB), \
          {:.0} compared ({:.1} MB), {:.0} fetched whole; journal-covered {:.1}% ({:.0} pieces), \
-         fallback {:.1}% (unknown view {:.1}%, unknown stage {:.1}%, other class {:.1}%, \
-         not compared {:.1}%); marks at most {:.0} (compute {:.0}, pixel unbounded {}); the most:",
+         fallback {:.1}% ({:.0} pieces: unknown view {:.0}, unknown stage {:.0}, other class {:.0}, \
+         not compared {:.0}); marks at most {:.0} (compute {:.0}, pixel unbounded {}); the most:",
         copies.len(),
         per_frame(declarations),
         per_frame(declared),
@@ -428,11 +444,12 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
         per_frame(why[Why::Whole.at()]),
         percent(covered, declared),
         per_frame(covered),
-        percent(declared.saturating_sub(covered), declared),
-        percent(why[Why::UnknownView.at()], declared),
-        percent(why[Why::UnknownStage.at()], declared),
-        percent(why[Why::Other.at()], declared),
-        percent(why[Why::Whole.at()], declared),
+        percent(fallback, declared),
+        per_frame(fallback),
+        per_frame(why[Why::UnknownView.at()]),
+        per_frame(why[Why::UnknownStage.at()]),
+        per_frame(why[Why::Other.at()]),
+        per_frame(why[Why::Whole.at()]),
         per_frame(marks).ceil(),
         per_frame(marks).ceil(),
         unbounded,
@@ -1122,7 +1139,8 @@ mod tests {
         assert!(head.contains("journal-covered 0.0% (0 pieces)"), "{head}");
         assert!(
             head.contains(
-                "(unknown view 20.0%, unknown stage 0.0%, other class 80.0%, not compared 0.0%)"
+                "fallback 100.0% (100 pieces: unknown view 20, unknown stage 0, other class 80, \
+                 not compared 0)"
             ),
             "{head}"
         );
@@ -1186,7 +1204,8 @@ mod tests {
         assert!(head.contains("journal-covered 51.5% (53 pieces)"), "{head}");
         assert!(
             head.contains(
-                "(unknown view 24.3%, unknown stage 11.7%, other class 7.8%, not compared 4.9%)"
+                "fallback 48.5% (50 pieces: unknown view 25, unknown stage 12, other class 8, \
+                 not compared 5)"
             ),
             "{head}"
         );
