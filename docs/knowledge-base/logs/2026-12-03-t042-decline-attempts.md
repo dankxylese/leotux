@@ -1,0 +1,218 @@
+# T042 — the give-back attempts at the tail: contract, tests, and the RED each is for
+
+Lane state: **tests-ready** — the inert contract, the deterministic tests, and this log.
+No capture is implemented: `Terminal.came` is `Tail::NotRun` on every record, so the seven tail
+tests fail by assertion, not by a missing type. Worktree
+`worktrees/t042-decline-attempts`, branch `leotux-t042-decline-attempts`, base `803450d9` (the
+run100 candidate). Nothing is merged. **This lane ran no `cargo test`, no Wine, no game**; the
+RED is the orchestrator's to measure.
+
+Inputs read: `leonida-reviews/run100-guard-decline-dig.md` §0, §2, §10 (the capture, its fields,
+its print, and what it deliberately cannot settle); the T041 lane log and its production section
+(the five gates, the record's constraints, the established diag/Windows commands); `watch.rs`'s
+`came_back`, `again_after_change`, `open`/`open_fault`, `on_write`'s tail, `Marks`/`Terminal`,
+and the test machinery (`seams`, `DecliningProbe`, `window_left_read_only`, `one_view`,
+`set_read_only`).
+
+## 1. What the ticket is
+
+At `gate=tail` the dispatch's last act is `came_back(at, true)` (`watch.rs:8005`), which makes
+**one to five** opens (`:7143`, then `again_after_change`'s four, `:7057`) and keeps none of
+their answers: `open` returns `open_fault`'s `here` and drops `refused_any` (`:6474`), so which
+attempt held the block's entry, which one was refused, and which one found the refusal's
+`desynced` record are all lost. run100's record therefore says `gate=tail` and nothing about the
+antecedent (dig §0, §5-§6). The two post-loop give-backs — the off-lock rescue (`:7921`) and the
+`desynced` fallback (`:7969`) — throw their answers away the same way (`:6254` clears the bit
+whatever Windows said).
+
+T042 is observation only: record each attempt as the decision made it, in fields the record can
+carry, and decide nothing.
+
+## 2. The design (as contracted)
+
+`watch.rs`, beside `Terminal`, all inert in `8a7773fa`:
+
+| type | is | holds |
+|---|---|---|
+| `Attempt` | one `open` of `came_back`'s, `at..at+1`, one block | `entry` (`g.protected`), `desynced` (`g.desynced`), `opened` (`open_fault`'s `here`, 0 or 1), `refused` (`refused_any`, which `open` discards) |
+| `Snapshot` | the last attempt's read | `Marks`, plus `watched` and `in_flight` — the two predicates `desynced_block` reads that `Marks` lacks |
+| `ATTEMPTS` | `5` | 1 + `again_after_change`'s four |
+| `Ended` | why the wait stopped | `NoChange` (`:7059`) or `Four` (`:7067`) |
+| `Tail` | what `came_back` answered | `NotRun` (a gate before it), `NotOpened` (`CHANGING`, `:7130`: no read, so no marks), `Opened { made, ended, attempts, marks_at }` |
+| `GiveBack` | one post-loop give-back | `None`, `Back`, `Refused` — `Terminal.offlock` and `.fallback` |
+
+`Terminal` gains `came`, `offlock`, `fallback`; its line gains
+`came_back=<made>/5 ended=<…> attempts=[k:refused entry=1 desynced=0]… came_opened=0,0 marks_at=k{…}
+offlock=none fallback=none`, or `came_back=n/a(gate)` / `came_back=not-opened(changing)`.
+
+The constraints the production commit must keep (they are what the tests' expected values are):
+
+* **Read under the shard lock `open_fault` already holds, before `clean`/`protected` are
+  removed and before a refusal records `desynced`** (`:6543-6553` vs `:6569-6578`, `:6619`,
+  `:6664`). So a slot is what the attempt **found**: the attempt that refuses shows
+  `entry=1, refused` with `clean=true, desynced=false` still in its snapshot, and the record it
+  makes appears in the **next** attempt's read (tests 3a/3b).
+* **Fixed size, no allocation, no new lock, no wait, no state, no counter, no protection, no
+  refresh, no resume decision.** The buffer is one `Tail` in `on_write`'s frame, filled in place
+  and copied into `Terminal` (which is `Copy`); the copy is what outlives the frame, through
+  `keep_terminal`.
+* **Only the tail pays.** 8005 is the sole `came_back(at, true)`; 7762 is the read path and
+  never opens. `open`'s signature does not change (it forwards `None`), so none of its call
+  sites change; `open_fault` gains one `Option<&mut Seen>` and the fixture call sites inside
+  `mod tests` (the dig's §10.2 list: the four `open` callers and the two `open_fault` ones) pass
+  `None`. `came_back` gains the out-parameter and both of its call sites are edited.
+* **No print for `Back`.** A `Back` resumes the store, so only `None`/`Refused` reach a record;
+  the word exists so a capture that ever printed `back` shows as the defect it is.
+
+**One-view, this run.** `open_one_view()` is on unless `VICTORY_OPEN_ONE_VIEW=0`, so
+`open == mine` and `refused` is the block's own give-back. Under alias mode `refused_any` can be
+an **alias's** refusal with `entry=0`, which must not be read as the block's. No test drives that
+shape (a two-view placeholder cannot be guarded, T041 §4): instead the one-view tests pin the
+entailment that holds in this run — an attempt that refused has `entry=1` (test 3a/3b) — and the
+log states the reading rule the dig gives (§10.4).
+
+## 3. The tests (all at the end of `watch::tests`, `watch.rs:14175-14707`)
+
+Seven drive a real tail decline through `on_write`; three are controls.
+
+| # | test | fixture | what it must show | state |
+|---|---|---|---|---|
+| 1 | `a_tail_decline_with_no_change_records_the_one_attempt_it_made` | `one_view` + `set_read_only`, no bit/entry/record, no change armed | `Opened{made:1, ended:NoChange}`, `attempts[0] = Attempt::default()` (`entry=0 desynced=0 opened=0 refused=0`), `marks_at = {known}` and nothing else, `offlock=fallback=None` | **RED** |
+| 2 | `a_tail_decline_after_four_changes_records_five_attempts_and_why_it_stopped` | same, one finished change between every two attempts | `made:5`, `ended:Four`, all five slots default, `marks_at` unchanged, and no bit/entry/record written by the reading | **RED** |
+| 3a | `a_reguard_between_attempts_is_the_attempt_that_holds_the_entry_and_refuses` | same, then a change + `guard()` (a refresh re-guards the block) + one refused give-back | `made:2`, `ended:NoChange`, `attempts[1] = {entry:1, desynced:0, refused:1}`; `marks_at` = `protected+clean`, `desynced=false` (pre-open); `record.marks` after = `!protected !clean desynced` | **RED** |
+| 3b | `the_refusal_of_one_attempt_is_the_record_the_next_attempt_reads` | 3a, then a second change and no re-guard | `made:3`; `attempts[2] = {entry:0, desynced:1}` — the refusal took the entry and its record is what the next read finds | **RED** |
+| 4 | `a_record_the_fallback_skips_is_read_by_the_attempt_and_nothing_is_asked` (E2) | `window_left_read_only` (`desynced` made by a refused call's give-back) + the journal's block armed (`watched`), which `desynced_block` refuses | `made:1`, `ended:NoChange`, `attempts[0] = {entry:0, desynced:1}`, `marks_at = {desynced, watched}`, `offlock=fallback=None` | **RED** |
+| 5 | `both_post_loop_give_backs_refused_are_named_beside_the_attempts` (E5) | the off-lock fixture (bit set, shard entry dropped, page read-only) + two refused give-backs | `offlock=Refused`, `fallback=Refused`; `made:1`, `attempts[0] = {entry:0, desynced:1}` | **RED** |
+| 6 | `a_tail_decline_on_the_thread_changing_the_mapping_reads_no_attempt` | the unbookmarked page, with `title_memory_remapping()` held by the faulting thread | `came == Tail::NotOpened` (no read, no marks) | **RED** |
+| 7 | `a_decline_before_the_tail_carries_no_capture` | every-view-refused fixture | `came == Tail::NotRun`, `offlock=fallback=None` | GREEN (control) |
+| 8 | `a_write_the_fallback_takes_leaves_no_tail_capture` | `window_left_read_only`, fallback opens | no record at all, `terminals_in_test() == 0` | GREEN (control) |
+| 9 | `a_tail_capture_names_its_attempts_and_what_each_saw` | none — a `Tail` built by hand | the line's words (`came_back=2/5`, `ended=no-change`, `attempts=[1:none …][2:refused entry=1 …]`, `came_opened=0,0`, `marks_at=2{…watched=true…}`, `offlock=none fallback=none`), `Ended`'s two words, `n/a(gate)`, `not-opened(changing)` | GREEN (control) |
+
+Every fixture assertion (the premises: no bit, no entry, no record, read-only, `desynced`
+present, the re-guard took) comes **before** the record is read, so a fixture defect fails at the
+premise and not at the capture.
+
+### 3.1 Predicted RED, exactly
+
+`Terminal.came` is `Tail::NotRun` until the call site lands, so each of the seven fails at its
+first capture assertion and at nothing before it:
+
+| test | line | failure |
+|---|---|---|
+| 1 | `watch.rs:14274` | `assertion failed: matches!(record.came, Tail::Opened { .. }): a tail decline must carry the attempts `came_back` made (T042); got NotRun` |
+| 2 | `:14335` | same, `got NotRun` |
+| 3a | `:14406` | same |
+| 3b | `:14478` | same |
+| 4 | `:14530` | same |
+| 5 | `:14596` | `assertion `left == right` failed: both post-loop give-backs were tried and refused (T042): the sites the attempts cannot name` — `left: (None, None)`, `right: (Refused, Refused)` |
+| 6 | `:14643` | `assertion `left == right` failed: a thread inside a change of mapping is not made to wait for it, and its attempt is not read (T042)` — `left: NotRun`, `right: NotOpened` |
+
+## 4. The commands
+
+From `victory-7900xtx/`, the serial diag Windows-target environment T039/T040/T041 used, with
+`PATH="$HOME/.cargo/bin:$PATH"` (the tree pins `1.98.1`; the system `cargo 1.99.1` has no
+`x86_64-pc-windows-msvc` `core`):
+
+    for t in a_tail_decline_with_no_change_records_the_one_attempt_it_made \
+             a_tail_decline_after_four_changes_records_five_attempts_and_why_it_stopped \
+             a_reguard_between_attempts_is_the_attempt_that_holds_the_entry_and_refuses \
+             the_refusal_of_one_attempt_is_the_record_the_next_attempt_reads \
+             a_record_the_fallback_skips_is_read_by_the_attempt_and_nothing_is_asked \
+             both_post_loop_give_backs_refused_are_named_beside_the_attempts \
+             a_tail_decline_on_the_thread_changing_the_mapping_reads_no_attempt \
+             a_tail_capture_names_its_attempts_and_what_each_saw \
+             a_decline_before_the_tail_carries_no_capture \
+             a_write_the_fallback_takes_leaves_no_tail_capture ; do
+      cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc \
+        -- --test-threads=1 --exact watch::tests::$t || echo "FAILED $t"
+    done
+
+or one test:
+
+    cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1 --exact watch::tests::a_tail_decline_with_no_change_records_the_one_attempt_it_made
+
+`--test-threads=1` is required: `DecliningProbe` serializes itself but the guard statics are
+process-wide and the fixtures hold global state.
+
+## 5. Controls that must stay green, unchanged
+
+None of these is edited, and none may change verdict when the capture lands:
+
+* `watch::tests::a_terminal_record_names_its_gate_and_carries_its_state` — its `Terminal`
+  literal gained the three new fields (`came: Tail::default()`, `offlock/fallback: GiveBack::None`)
+  in the contract commit; **every assertion in it is unchanged**, and it is the check that the
+  line still names every T041 field.
+* `watch::tests::a_taken_write_leaves_no_terminal_record`
+* `watch::tests::every_view_refused_decline_leaves_one_terminal_record`
+* `watch::tests::an_unbookmarked_read_only_view_decline_leaves_one_terminal_record`
+* `watch::tests::a_failed_give_back_declines_instead_of_faulting_again`
+* `watch::tests::a_write_to_a_view_page_the_window_left_read_only_is_taken`
+* `watch::tests::a_write_to_a_view_page_read_only_with_no_open_before_it_is_still_declined`
+* `watch::tests::a_write_to_a_read_only_page_that_is_no_view_is_still_declined`
+* `watch::tests::a_page_the_title_made_read_only_after_an_old_open_is_still_declined`
+* `watch::tests::a_write_is_declined_on_a_thread_that_holds_the_guards`
+* `watch::tests::a_block_a_protection_is_asking_for_is_opened`
+* `watch::tests::a_refused_give_back_in_the_off_lock_branch_records_the_block`
+* `watch::tests::a_refused_give_back_in_the_unguard_records_the_block`
+* `watch::tests::the_off_lock_branch_opening_a_block_leaves_no_record_behind`
+* the whole serial gate at its established baseline, with **only** the seven named REDs.
+
+## 6. Caveats
+
+1. **One test-only seam.** A deterministic multi-attempt fixture needs a change of mapping
+   between two attempts, and nothing on a single test thread makes one. `seams::between_attempts`
+   (a closure run at the top of each of `again_after_change`'s four tries) and
+   `seams::note_change` (a finished change's two `CHANGES` increments, so the count stays even)
+   are that, `#[cfg(test)]`, in the module's established style (`seams::give_back_fails` is
+   called from `make_writable_with` the same way). Nothing is armed in a run and the line
+   compiles out; the only edit to a production function is that one `#[cfg(test)]` call.
+   `seams::Armed` clears it however a test ends.
+2. **`ended=four-tries` is this lane's word.** The dig names `no-change` only; `Four` had to be
+   called something. The contract test pins it, so a production implementer reads it here.
+3. **Nothing inside the seam closure may assert.** It runs inside `on_write`, an
+   `extern "system"` function: a panic there aborts the process instead of failing the test. The
+   re-guard's answer is recorded in an `Rc<Cell<bool>>` and asserted after the store, before the
+   record is read.
+4. **`E5` needs both switches on.** It returns early with a printed note if
+   `VICTORY_PROTECT_OFFLOCK` or `VICTORY_PROTECT_FALLBACK` is `0` — the established pattern of
+   `a_refused_give_back_in_the_off_lock_branch_records_the_block`. A run with either off makes
+   this test a silent pass, which is not evidence.
+5. **E2 is driven by the journal's block, not by a fabricated set.** `desynced_block` refuses
+   `watched` blocks (`:8531`), so `seams::arm_watched(gap)` skips the fallback with the state
+   `window_left_read_only` really made. That is one of the dig's E2 shapes ("a
+   `desynced_block`/`desynced_alias_block` clause false"); the "record predates the dispatch"
+   reading of the same row is *not* distinguishable and is not claimed.
+6. **Test 1 and 2 assert the whole snapshot.** Their premises pin `held`, `absent`, `foreign`,
+   `aliased` and `left_alone` false before the store, so a fixture that drifts fails at the
+   premise with a named message rather than at the snapshot.
+7. **Alias mode is not driven** (no guardable two-view fixture). Under
+   `VICTORY_OPEN_ONE_VIEW=0` an `entry=0` + `refused` attempt is an alias's refusal; the one-view
+   tests pin `entry=1` whenever an attempt refused, which is the entailment this run's reads rely
+   on.
+8. **Compile evidence, honestly.** `cargo check -p victory-gpu --lib --tests --locked --target
+   x86_64-pc-windows-msvc --profile diag --features diagnostics` finished clean at both commits
+   (`CARGO_BUILD_JOBS=2 nice -n 19`, no `gta6*` unit active): one `victory-shader` `unused_mut`,
+   one `draw.rs` dead-code warning, and the lib-test `host/card_steps.rs::forget` — all
+   pre-existing, **none from `watch.rs`**. Not run, deliberately: `cargo test`, Wine, the game,
+   the container suite.
+9. **The theory the tests encode is run100's, not mine.** They are RED against a capture that does
+   not exist; that they are RED proves nothing about the capture's correctness — the GREEN and the
+   two controls are what will.
+
+## 7. Not in this lane
+
+No capture, no call site, no print change beyond the contract's own line, no new lock, wait,
+state, counter, protection, refresh or resume decision, no `Seen` plumbing (that struct is the
+production commit's, since no test reads it), no alias-mode fixture, no test under Wine, no game
+launch, no edit to the shared `TODO.md`.
+
+## 8. Commits and files
+
+| commit | what |
+|---|---|
+| `8a7773fa` | the inert contract: `Attempt`, `Snapshot`, `ATTEMPTS`, `Ended`, `Tail`, `GiveBack`, `Terminal.came/offlock/fallback`, the line's words; `terminal_at` defaults them; T041's contract literal gains the three fields |
+| `ba3f739a` | the seam and the ten tests |
+| this commit | this log |
+
+Both are on `origin/leotux-t042-decline-attempts`. `victory-7900xtx/crates/victory-gpu/src/watch.rs`
+and this log only.
