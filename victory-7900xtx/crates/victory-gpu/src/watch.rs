@@ -10036,19 +10036,28 @@ mod tests {
     /// call ever spans one. A page shown once *beside* one shown twice is the
     /// shape a coalesced span could reach over an aliased block.)
     fn two_views_of_one_page() -> (usize, usize, usize) {
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
-        let (section, one) = one_view(2 * BLOCK);
-        // SAFETY: the same section, its second block alone, at an address of
-        // its own; the views keep the section alive and the handle is closed
-        // when the views go.
-        let two = unsafe {
-            MapViewOfFile(section as *mut std::ffi::c_void, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize
-        };
-        assert_ne!(two, 0, "the section's second block at an address of its own");
-        assert_ne!(two, one, "the two views of the page, two addresses");
-        forget_test_range(two, BLOCK);
-        crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
-        (section, one, two)
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        // (Mapped here rather than through `one_view`: that helper disarms the
+        // test seams, and the callers of this one arm a seam before they call
+        // it — measured: `a_write_through_an_alias_not_in_the_guard_set_is_opened`
+        // failed with "the configured view mode was not preserved".)
+        // SAFETY: a fresh pagefile section, mapped twice; the views keep the
+        // section alive and the handle is closed when the views go.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (2 * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize;
+            let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize;
+            assert_ne!(one, 0);
+            assert_ne!(two, 0, "the section's second block at an address of its own");
+            assert_ne!(two, one, "the two views of the page, two addresses");
+            forget_test_range(one, 2 * BLOCK);
+            forget_test_range(two, BLOCK);
+            crate::inplace::title_memory_view(one, 2 * BLOCK, section as usize, 0);
+            crate::inplace::title_memory_view(two, BLOCK, section as usize, BLOCK as u64);
+            (section as usize, one, two)
+        }
     }
 
     /// The blocks [`two_views_of_one_page_one_region`] maps: nine, so that a

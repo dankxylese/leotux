@@ -762,3 +762,15 @@ verdict remain the orchestrator's. No runtime candidate, no merge and no FPS
 claim follows from these deterministic results. The shared
 `docs/knowledge-base/TODO.md`, `strategy.md` and `closed-paths.md` were not
 edited.
+
+## Orchestrator fix: the helper must not disarm the seams (measured)
+
+`two_views_of_one_page` mapped its first view through `one_view`, which calls
+`seams::disarm()`; callers arm a seam before they call the helper, so
+`a_write_through_an_alias_not_in_the_guard_set_is_opened` failed with "the
+configured view mode was not preserved" (left false, right true). The
+orchestrator restored the helper's own non-disarming mapping — a fresh section,
+both views via plain `MapViewOfFile`, exactly the shape that aliased at
+`48f544fc` — as a test-only one-function fix (the small-fix exception; no
+production line, no public behaviour). The aliasing rule stands: a placeholder
+view does not alias a plain view under this Wine.
