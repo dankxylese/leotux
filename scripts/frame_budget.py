@@ -11,11 +11,19 @@ The card census ("card census per frame: ...") is the third source and the only
 per-key, per-frame view of what the compare pays for. A census print is one
 meter tick's drain, and the trace proves it by cadence -- one card-clock line
 between consecutive prints -- so it is stored as `card.census.*` with
-`"per_frame": true`; a print that is not one tick's drain is refused and
-counted, never rescaled (T036). `--journal-gate` turns those lines into
-run-dirs/fleet/t008-findings.md section 5's GO/STOP, term by term. It is
-opt-in because it answers a question about one run and one key, and it refuses
-(exit 2) rather than defaulting an input the text cannot settle.
+`"per_frame": true`. A print that is not one tick's drain is refused and
+counted, never rescaled (T036): the capture's first print has no previous print
+to fix its divisor, two prints in one tick cover no tick of their own, and two
+or more clocks means a print moved into the five-second block. A copy line the
+pattern cannot read refuses its whole print rather than making the tick look
+lighter than it was.
+
+`--journal-gate` turns those lines into run-dirs/fleet/t008-findings.md section
+5's GO/STOP: its eight numeric terms and its three special STOPs (a copy
+already joined, a workload with no declaration of a MiB, coverage from pixel
+stages only), all read from the window the report prints, each named in
+`failed`. It is opt-in because it answers a question about one run and one key,
+and it refuses (exit 2) rather than defaulting an input the text cannot settle.
 """
 
 import argparse
@@ -109,6 +117,12 @@ CENSUS_COPY_RE = re.compile(
 # The pre-join group is "79700 pieces: dword 27, atomic 1" or, for a copy with
 # no record, "no declarations recorded".
 PRE_JOIN_PIECES_RE = re.compile(r"(?P<pieces>[0-9]+) pieces:")
+# What a copy line looks like even when CENSUS_COPY_RE cannot read it: a copy
+# the pattern drops silently would make the tick look like less work than it
+# is, so the print it belongs to is refused instead.
+CENSUS_COPY_MAYBE_RE = re.compile(
+    r"0x[0-9a-f]+\+0x[0-9a-f]+: [^:]*\bcovered \(cs "
+)
 # The same key in traffic's line: bytes are per frame, the piece counts are
 # over the block's whole window, which is why F is read from the bytes.
 TRAFFIC_COPY_RE = re.compile(
@@ -189,7 +203,17 @@ GATE_TERMS = (
     ("m", "M <= P / 4"),
     ("m_compute", "compute share of covered >= 0.80 and pixel share <= 0.20"),
     ("d_p10", "D p10 >= 0.50"),
+    # Section 5's special STOPs: each is a reason the numeric terms cannot
+    # express, and each names itself in `failed` like any other term.
+    ("joined", "declarations > 1 (a joined copy has nothing to remove)"),
+    ("workload", "a printed copy declares >= 1 MiB per declaration"),
+    ("pixel_only", "covered pieces are not pixel-only (pixel marks are "
+                   "unbounded)"),
 )
+# The window every gate input is read from, the same one the report prints
+# (`per_frame.last30`): one population, so a run longer than the window cannot
+# answer from one population and print another.
+CENSUS_WINDOW = 30
 # The piece both `traffic` and the census count in: 64 KiB. Traffic divides
 # bytes by frames and prints its piece count over the whole window, so a key's
 # fetched pieces a frame is its fetched MB a frame over this.
@@ -294,11 +318,13 @@ def parse_trace(path, world_draws):
     card_pieces = []
     # The census: one print per meter tick in the healthy case, so a print is a
     # sample only when exactly one card-clock line separates it from the
-    # previous print. `ticks_since_census` counts those lines; anything but 1
-    # is a print that drained some other number of ticks and is refused.
+    # previous print. `ticks_since_census` counts those lines, starting at None
+    # because the first print of a capture has no previous print: nothing fixes
+    # its divisor, and a capture that begins inside a five-second block would
+    # otherwise be read as one tick's drain when it is five.
     census_prints = []
     meter_ticks = 0
-    ticks_since_census = 0
+    ticks_since_census = None
     last_census_print = None
     # Per key, the traffic block's (fetched MB a frame, fetched pieces over the
     # block's window): the gate's only source for F.
@@ -311,6 +337,7 @@ def parse_trace(path, world_draws):
                 "span": ticks_since_census,
                 "head": census_head_values(match),
                 "copies": [],
+                "broken": False,
             })
             ticks_since_census = 0
             last_census_print = census_prints[-1]
@@ -326,7 +353,7 @@ def parse_trace(path, world_draws):
                 # A copy line with no head line of its own: no print, so no
                 # tick either. Refused for that reason, like a print with none.
                 census_prints.append({"span": 0, "head": None,
-                                      "copies": [entry]})
+                                      "copies": [entry], "broken": False})
             last_census_print = census_prints[-1]
             continue
         match = FRAME_RE.search(line)
@@ -343,8 +370,11 @@ def parse_trace(path, world_draws):
         if match:
             meter_lines_since_drain += 1
             # The card clock prints on every meter tick: the census's divisor.
+            # Before the first census print there is no divisor to count from,
+            # so the count stays None rather than starting at 1.
             meter_ticks += 1
-            ticks_since_census += 1
+            if ticks_since_census is not None:
+                ticks_since_census += 1
             clock_samples += 1
             if latest_frame_ms is None:
                 dropped_before_first_fps += 1
@@ -391,6 +421,20 @@ def parse_trace(path, world_draws):
                  int(match.group("fetched_pieces")))
             )
             continue
+        if CENSUS_COPY_MAYBE_RE.search(line):
+            # A copy line the pattern cannot read. The whole print is refused
+            # rather than dropped: a copy silently missing from a tick would
+            # make that tick look like less work than it is, and the gate would
+            # answer for a lighter key.
+            previous = census_prints[-1] if census_prints else None
+            if (previous is not None and last_census_print is previous
+                    and previous["head"] is not None):
+                previous["broken"] = True
+            else:
+                census_prints.append({"span": None, "head": None,
+                                      "copies": [], "broken": True})
+            last_census_print = census_prints[-1]
+            continue
 
     # The census's prints, kept or refused on the cadence they were printed at.
     # One meter tick is a sample; anything else has no sound divisor and is
@@ -399,13 +443,19 @@ def parse_trace(path, world_draws):
     census_copy_series = {}
     census_keys = []
     census_accepted = 0
-    census_refused = {"no_divisor_tick": 0, "not_one_tick": 0}
+    census_refused = {"no_divisor_tick": 0, "not_one_tick": 0,
+                      "unreadable_copy": 0}
     for print_ in census_prints:
+        if print_["broken"]:
+            census_refused["unreadable_copy"] += 1
+            continue
         span = print_["span"]
         if span != 1:
-            # 0: the print has no meter tick of its own. 2 or more: it drained
-            # that many ticks and is divided by one tick's frames.
-            reason = "no_divisor_tick" if span == 0 else "not_one_tick"
+            # None: the capture's first print, with no previous print to fix its
+            # divisor. 0: two prints in one tick. 2 or more: a print that
+            # drained several ticks and is divided by one tick's frames.
+            reason = ("no_divisor_tick" if span is None or span == 0
+                      else "not_one_tick")
             census_refused[reason] += 1
             continue
         census_accepted += 1
@@ -419,12 +469,24 @@ def parse_trace(path, world_draws):
             for term in CENSUS_COPY_TERMS:
                 census_copy_series[key][term].append(entry[term])
 
+    # The window the report prints and the gate reads: one population, so a run
+    # longer than thirty ticks cannot answer from all of them and print thirty.
+    census_window = {"head": {}, "copies": {}, "keys": []}
+    for term in CENSUS_HEAD_TERMS:
+        census_window["head"][term] = census_head_series[term][-CENSUS_WINDOW:]
+    for key in census_keys:
+        series = census_copy_series[key]
+        census_window["copies"][key] = {
+            term: series[term][-CENSUS_WINDOW:] for term in CENSUS_COPY_TERMS
+        }
+        census_window["keys"].append(key)
+
     telemetry_samples = sum(
         len(values)
         for family in (submit, guard, workload, compare)
         for values in family.values()
     ) + len(card_pieces) + census_accepted
-    if not frames and not telemetry_samples:
+    if not frames and not telemetry_samples and not census_prints:
         raise ReportError("%s contains no complete FPS or telemetry samples" % path)
 
     world_scope = "world.draws>=%d" % world_draws
@@ -529,6 +591,7 @@ def parse_trace(path, world_draws):
             "keys": census_keys,
             "head": census_head_series,
             "copies": census_copy_series,
+            "window": census_window,
         },
         "traffic": traffic,
     }
@@ -583,27 +646,34 @@ def gate_term(name, value, threshold, ok):
 def journal_gate(analysis):
     """Section 5's journal decision, from one run's own printed lines.
 
-    Every input is named where it comes from, so a STOP can be traced to a
-    number rather than to a judgement, and an input the text cannot settle
-    raises ReportError (exit 2) instead of being defaulted into a pass.
+    Every input is read from the window the report prints -- the last
+    `CENSUS_WINDOW` accepted ticks, and the last `CENSUS_WINDOW` traffic
+    blocks -- so a run longer than the window cannot answer from one population
+    and print another. Every input is named where it comes from, so a STOP can
+    be traced to a number rather than to a judgement, and an input the text
+    cannot settle raises ReportError (exit 2) instead of being defaulted into a
+    pass. Section 5's three special STOPs are terms like any other, so each
+    names itself in `failed`.
     """
     census = analysis["census"]
     refused = census["refused"]
     if not census["accepted"]:
         raise ReportError(
             "no accepted card census samples: %d refused (no divisor tick %d, "
-            "not one meter tick %d); a census print must be one meter tick's "
-            "drain, and this trace has no such sample"
-            % (refused["no_divisor_tick"] + refused["not_one_tick"],
-               refused["no_divisor_tick"], refused["not_one_tick"])
+            "not one meter tick %d, unreadable copy %d); a census print must be "
+            "one meter tick's drain, and this trace has no such sample"
+            % (refused["no_divisor_tick"] + refused["not_one_tick"]
+               + refused["unreadable_copy"], refused["no_divisor_tick"],
+               refused["not_one_tick"], refused["unreadable_copy"])
         )
-    if not census["keys"]:
+    window = census["window"]
+    if not window["keys"]:
         raise ReportError(
             "the accepted card census samples name no copy: the gate is read "
             "from a copy line, and this trace printed none"
         )
-    key = census["keys"][0]
-    copies = census["copies"].get(key) or {}
+    key = window["keys"][0]
+    copies = window["copies"][key]
 
     metrics = analysis["report"]["metrics"]
     t_value = metric_median(metrics, "card.pieces_compared[%s]" % PER_FRAME_SCOPE)
@@ -620,7 +690,7 @@ def journal_gate(analysis):
             "heaviest copies, so the key's fetched pieces a frame (F) cannot "
             "be read from this trace" % key
         )
-    for fetched_mb, fetched_pieces in records:
+    for fetched_mb, fetched_pieces in records[-CENSUS_WINDOW:]:
         if fetched_pieces > 0 and fetched_mb <= 0.0:
             raise ReportError(
                 "the traffic line for %s prints %d fetched pieces with 0.00 MB "
@@ -629,7 +699,8 @@ def journal_gate(analysis):
             )
     # Traffic divides bytes by the window's frames, so its MB is a rate; its
     # piece count is over the whole window. A piece is 64 KiB either way.
-    f = statistics.median([mb * 1e6 / GATE_PIECE_BYTES for mb, _ in records])
+    f = statistics.median([mb * 1e6 / GATE_PIECE_BYTES
+                           for mb, _ in records[-CENSUS_WINDOW:]])
 
     pieces = copies["pieces"]
     covered = copies["covered"]
@@ -651,6 +722,17 @@ def journal_gate(analysis):
         sum(copies["covered_pixel"]) / covered_all if covered_all else 0.0
     )
     p_over_t = (p / t_value) if t_value else None
+    # Section 5's special STOPs, each from data the numeric terms never read.
+    declarations = statistics.median(copies["declarations"])
+    marks_unbounded = max(copies["marks_unbounded"])
+    per_declaration_mb = 0.0
+    for series in window["copies"].values():
+        for pieces_declared, count in zip(series["pieces"],
+                                          series["declarations"]):
+            if count:
+                per_declaration_mb = max(
+                    per_declaration_mb,
+                    pieces_declared * GATE_PIECE_BYTES / count / 1e6)
 
     terms = {}
     for term_id, name in GATE_TERMS:
@@ -670,9 +752,19 @@ def journal_gate(analysis):
         elif term_id == "m_compute":
             record = gate_term(name, compute_share, 0.80,
                                compute_share >= 0.80 and pixel_share <= 0.20)
-        else:
+        elif term_id == "d_p10":
             record = gate_term(name, d_p10, 0.50,
                                d_p10 is not None and d_p10 >= 0.50)
+        elif term_id == "joined":
+            record = gate_term(name, declarations, 1.0, declarations > 1)
+        elif term_id == "workload":
+            record = gate_term(name, per_declaration_mb, 1.0,
+                               per_declaration_mb >= 1.0)
+        else:
+            # Pixel-only coverage whose marks have no ceiling: the journal
+            # would remove pieces whose cost cannot be bounded (section 5).
+            record = gate_term(name, compute_share, 0.0,
+                               compute_share > 0.0 and marks_unbounded == 0)
         terms[term_id] = record
 
     failed = [term_id for term_id, _ in GATE_TERMS if not terms[term_id]["ok"]]
@@ -691,6 +783,10 @@ def journal_gate(analysis):
             "m": m,
             "compute_share": compute_share,
             "pixel_share": pixel_share,
+            "ticks": len(pieces),
+            "declarations": declarations,
+            "per_declaration_mb": per_declaration_mb,
+            "marks_unbounded": marks_unbounded,
         },
         "terms": terms,
     }
@@ -712,8 +808,12 @@ def journal_gate_text(gate):
                 ("p", "t", "f", "d", "d_p10", "u", "m")))
     lines.append("  failed: " + (", ".join(gate["failed"]) or "none"))
     lines.append(
-        "  GO only when every term holds; F = the traffic line's fetched MB a "
-        "frame over the 64 KiB piece, D and d_p10 over the accepted ticks")
+        "  all inputs are the last %d accepted ticks (T and F: their own last "
+        "%d); F = the traffic line's fetched MB a frame over the 64 KiB piece"
+        % (CENSUS_WINDOW, CENSUS_WINDOW))
+    lines.append(
+        "  F = 0 (no fetched piece on this key) makes p_f vacuous: it holds at "
+        "any P, so read P and P/T beside it")
     return lines
 
 
