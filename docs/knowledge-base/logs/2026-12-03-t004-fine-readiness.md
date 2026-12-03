@@ -1,11 +1,12 @@
-# T004 — fine-grained readiness for the refresh-ahead wait: production-ready
+# T004 — fine-grained readiness for the refresh-ahead wait: tests-ready (mutation gate)
 
-State: **`production-ready`** (`docs/knowledge-base/parallel-development.md`):
-tests RED-proven centrally at `1fa401fa`, production implemented (this commit),
-**GREEN not run here** — this stage built nothing and ran nothing by the owner's
-hold (no cargo, no build, no Wine test, no game launch; Run101 was active as
-`gta6-leotux-run101-t042-attempts.service`). The gates the orchestrator runs are
-listed at the end.
+State: **`tests-ready`** — `production-ready` at `2ea9f51d`, returned here by the
+central mutation gate: the catch-unwind mutation was not killed, the test that
+should pin it has been corrected (see the last three sections), and the GREEN,
+the mutation, its control and the full serial gate are the orchestrator's to
+measure again. History: tests RED-proven centrally at `1fa401fa`, production
+implemented at `2ea9f51d`; no stage of this lane ran a build, a Wine test or the
+game (owner's hold).
 
 Lane: branch `leotux-t004-fine-readiness`, worktree
 `/home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/t004-fine-readiness`,
@@ -258,3 +259,156 @@ left), "the net joined 0", and `BESIDE[8]` reduced to the snapshot wait.
   not a flaky test.
 - Runtime keep/revert remains T017's, on the user's separate green light.
 - The shared `docs/knowledge-base/TODO.md` was not edited.
+
+## Central production gates at `2ea9f51d`
+
+The first GREEN build found two worker-capture errors and one old-refresh borrow
+error. The orchestrator replaced the raw-plan-pointer capture with an Arc and
+moved plan void/settle after the old refresh join, committing and pushing
+`2ea9f51d`. `cargo fmt --check` could not run because the pinned toolchain has
+no rustfmt component; no component was installed. `git diff --check` passes.
+
+Measured after those fixes:
+
+- All six discriminating tests and all nine unchanged controls pass (15/15).
+- Full prefixed serial: **568 passed, 3 failed, 43 ignored**, with exactly the
+  established runner-exposure failures: descriptor host views beside the heap,
+  descriptor fresh-table half views, and titlewrite sites in the source tree.
+- Epoch removal, prefix-join and flush-resolution mutations each went RED with
+  the intended assertion. The interrupted flush mutation was restored and its
+  control passed again. Logs: `run-dirs/review-gates/t004/`.
+
+Still pending: catch-unwind and resolve_all mutations, the switch control, and
+an independent verdict. No runtime candidate, integration or FPS claim follows
+from these deterministic results.
+
+## Central gates at `2ea9f51d`, second pass — the catch-unwind test was not pinning its guard
+
+Measured by the orchestrator at `2ea9f51d`; logs in `run-dirs/review-gates/t004/`:
+
+- **Switch control 6/6** — all six discriminating tests pass with
+  `VICTORY_REFRESH_AHEAD=0 VICTORY_REFRESH_FRONT=1` (the plan path not taken), so
+  none of them depends on the switch.
+- **`resolve_all` removed → killed.** `resolve_all_joins_every_copy_no_point_of_use_reached`
+  went RED with `assertion left == right failed: the net did not count the copy
+  no point of use reached`, `left: 0`, `right: 1` at `host.rs:13431`; restored,
+  its control was GREEN again.
+- **Per-run `catch_unwind` removed → NOT killed.** The mutation took away the
+  `std::panic::catch_unwind` in `Plan::slot_runs` (`plan.rs:251`) together with
+  its `if ran.is_err()` block, and
+  `a_panicking_run_fails_its_slot_and_wakes_the_waiters` **stayed GREEN**
+  (`1 passed`, `finished in 0.00s`).
+
+Why it survived, from the code: the test built a plan of **one** slot.
+`shadow::wide_each(n = 1, ..)` computes `threads = (wide_active() + 1).min(1) = 1`,
+and `shadow::wide` runs fewer than two jobs **inline on its caller**
+(`if jobs.len() < 2 { for job in jobs { job(); } return; }`). The panic therefore
+unwound on the plan's own thread into `Plan::run`'s **outer** `catch_unwind`
+(`plan.rs:219`), which publishes `Failed` and wakes every waiter by itself. The
+per-run guard was never asked to do anything, so the RED table's row for this
+test described a shape the test did not have.
+
+## The test correction (tests and the `#[cfg(test)]` gate only)
+
+`host.rs::refresh_tests::a_panicking_run_fails_its_slot_and_wakes_the_waiters`
+now builds a plan of **two** slots — the panicking copy and a second copy with
+its own ordinary run — so `wide_each(2, ..)` makes two jobs and `wide` takes the
+pooled path (`jobs.len() >= 2`); a panic there never gives its number back to
+`wide`'s outstanding count, and only the per-run guard stops the joiner from
+waiting for ever.
+
+**Why not the plain two-slot shape the brief sketched.** Two slots do reach
+`wide`'s pooled path, but they do not make the panic a pool thread's: `wide`'s
+caller is one of its workers (it drains its own queue right after the push, and
+`VICTORY_WIDE_SPIN` is 0 by default, so the kept threads are still waking from
+the condvar). Whichever slot the caller fetches, its panic unwinds into
+`Plan::run`'s outer `catch_unwind` again — a coin flip that leaves the mutation
+alive on the runs it wins, which is the same hole one slot wide. So the test
+pins the thread instead of hoping for it:
+
+1. Both runs are armed at the gate (`Hold::Panic`), so neither panics on its own.
+2. The plan's thread says which `ThreadId` it is before it starts, and the test
+   waits (`within`) until **both** gates are reached. Two jobs and two parked
+   runs mean two distinct threads — a parked thread cannot fetch another slot —
+   and one of them is the plan's.
+3. `Held::reached_by()` says which run the plan's own thread holds. The other
+   run is a kept thread's, and that is the one let go — panicking — first.
+4. The waiter is spawned only now, so it joins a running plan (never one it
+   would have to run itself, `join`'s `Queued` branch), and the deadline
+   assertion is unchanged: `the waiter was not woken by the failed plan: …`,
+   `Resolved::Refused`, `PlanState::Failed`.
+5. The plan's own held run is let go only after the waiter has been answered, so
+   the outer catch can never be the thing that publishes `Failed`: with the
+   guard the waiter is woken by the panic the guard caught; without it nothing
+   publishes at all.
+   (If the plan's thread takes neither job — possible, since it drains a queue
+   two workers may already have emptied — both runs are kept threads' and the
+   first is the one that fails; the test is correct either way and does not
+   depend on the race going one way.)
+
+The only new wait is the bed's own `within` poll (50 ms, 600 tries) for the two
+gates to be reached — the helper `independent_copies_of_one_plan_do_not_wait_for_each_other`
+already uses, not a sleep standing in for a condition. Every wait on the property
+itself keeps its 120 s deadline, and the assertions are the same three as
+before.
+
+Test-harness changes, both in `host/plan.rs`'s `#[cfg(test)] mod gate`, no
+production line touched:
+
+- `Hold::Panic` now **parks** at the gate and panics when `Held::release` lets it
+  go — the enum's own doc already said "when the test lets it go"; a run that
+  panicked at reach could not be steered. `Hold::Block` is unchanged.
+- `Armed.by` / `Held::reached_by()`: which thread is standing at the gate.
+
+Both are compiled only into test builds; `Plan::run`, `Plan::slot_runs` and every
+other production line are byte-for-byte as at `2ea9f51d`. `cargo fmt --check`
+still cannot be used as a gate here: `rustfmt 1.9.0` is installed for the pinned
+toolchain but the tree is not rustfmt-clean (the same diffs appear in untouched
+files at `2ea9f51d`), so the new code follows the surrounding style instead.
+
+## Predicted RED of the corrected test under the same mutation
+
+Remove the per-run `catch_unwind` and its `if ran.is_err()` block from
+`Plan::slot_runs` (nothing else): the kept thread's `slot_runs` panics out of its
+`wide` job, whose wrapper never reaches its `left` decrement; the plan's own run
+is still held, so nothing publishes `Failed`, and the waiter's
+`Plan::resolve` → `join` waits on `ended` for ever. The test's own 120 s deadline
+trips and it fails with
+
+```
+thread 'test: a waiter of a failed plan' … panicked at crates/victory-gpu/src/host.rs:…:
+the waiter was not woken by the failed plan: Timeout
+```
+
+preceded by the kept thread's own hook line,
+`thread 'victory-wide-N' … panicked at crates/victory-gpu/src/host/plan.rs:…: a
+run of the plan panicked at the test's gate`. The run takes about two minutes to
+go RED — that is the deadline doing its job, not a deadlocked gate: nothing in
+the test waits without one. With the guard present the same test is GREEN in
+about a millisecond, because the waiter is answered by the panic the guard
+caught on the kept thread.
+
+## Commands for the orchestrator (Windows target, from `victory-7900xtx/`)
+
+```
+# 1. GREEN on the corrected test
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact host::refresh_tests::a_panicking_run_fails_its_slot_and_wakes_the_waiters
+# 2. the same mutation as at 2ea9f51d (drop the per-run catch_unwind + if ran.is_err())
+#    → expect the RED text above after ~120 s
+# 3. restore → command 1 GREEN again (control)
+# 4. the full prefixed serial gate
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1
+```
+
+Compile check run here (no execution of the Windows binary, no Wine, no game):
+`CARGO_BUILD_JOBS=2 nice -n 19 cargo test --no-run --profile diag -p victory-gpu
+--lib --locked --target x86_64-pc-windows-msvc` → `Finished diag profile in
+1m 12s`, `victory-gpu (lib test) generated 6 warnings` (the same six as at
+`2ea9f51d`), `Executable … target/x86_64-pc-windows-msvc/diag/deps/victory_gpu-8c29ef6a6745f80e.exe`.
+
+Lane state after this correction: **`tests-ready`** — the mutation gate returned
+the lane here (`parallel-development.md`: a failed gate returns to the prior
+state). Step 4's expected counts are unchanged from `2ea9f51d` (568 passed, 3
+failed, 43 ignored, the three established runner-exposure failures); no
+production change is proposed and none is needed.

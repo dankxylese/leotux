@@ -393,9 +393,12 @@ pub(crate) mod gate {
     /// What a held run does when the test lets it go.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum Hold {
-        /// Waits at the gate until `Held::release`.
+        /// Waits at the gate until `Held::release`, then goes on with its run.
         Block,
-        /// Panics where it stands: the plan's per-run guard fails the slot.
+        /// Waits at the gate until `Held::release`, then panics where it
+        /// stands: the thread that took the run dies out of `Plan::slot_runs`,
+        /// as one whose `Shadow::update` fails does. Only the plan's per-run
+        /// guard stops that from taking `wide`'s job count with it.
         Panic,
     }
 
@@ -405,6 +408,9 @@ pub(crate) mod gate {
         hold: Hold,
         reached: bool,
         released: bool,
+        /// The thread that took the run, once one is at the gate: what tells a
+        /// pooled job apart from the plan's own thread.
+        by: Option<std::thread::ThreadId>,
     }
 
     struct Gates {
@@ -432,6 +438,15 @@ pub(crate) mod gate {
             armed.iter().any(|a| a.copy == self.copy && a.run == self.run && (a.reached || a.released))
         }
 
+        /// The thread the run reached its gate on, once it has: a plan runs its
+        /// slots on `wide`'s kept threads and on the thread that called it, so a
+        /// test that must know which one holds a run asks this.
+        pub(crate) fn reached_by(&self) -> Option<std::thread::ThreadId> {
+            let gates = gates();
+            let armed = gates.armed.lock().unwrap_or_else(|e| e.into_inner());
+            armed.iter().find(|a| a.copy == self.copy && a.run == self.run).and_then(|a| a.by)
+        }
+
         /// Lets the run go; a run that has not reached the gate goes on when it
         /// gets there.
         pub(crate) fn release(&self) {
@@ -449,33 +464,34 @@ pub(crate) mod gate {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         let gates = gates();
         let mut armed = gates.armed.lock().unwrap_or_else(|e| e.into_inner());
-        armed.push(Armed { copy, run, hold, reached: false, released: false });
+        armed.push(Armed { copy, run, hold, reached: false, released: false, by: None });
         drop(armed);
         Held { copy, run }
     }
 
-    /// Before `run` of `slot`'s copy, in `Plan::slot_runs`: waits, or panics,
-    /// where a test armed this run; nothing otherwise.
+    /// Before `run` of `slot`'s copy, in `Plan::slot_runs`: waits where a test
+    /// armed this run, and panics where it armed a `Hold::Panic` and let it go;
+    /// nothing otherwise.
     pub(crate) fn at(slot: &Slot, run: usize) {
         let copy = std::sync::Arc::as_ptr(slot.shadow()) as usize;
         let gates = gates();
         let mut armed = gates.armed.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(hold) = armed.iter().find(|a| a.copy == copy && a.run == run).map(|a| a.hold) else {
+        let Some(i) = armed.iter().position(|a| a.copy == copy && a.run == run) else {
             return;
         };
-        if let Some(at) = armed.iter_mut().find(|a| a.copy == copy && a.run == run) {
-            at.reached = true;
-        }
+        let hold = armed[i].hold;
+        armed[i].reached = true;
+        armed[i].by = Some(std::thread::current().id());
         gates.moved.notify_all();
-        if hold == Hold::Panic {
-            drop(armed);
-            panic!("a run of the plan panicked at the test's gate");
-        }
-        loop {
-            if armed.iter().any(|a| a.copy == copy && a.run == run && a.released) {
-                return;
+        let held = loop {
+            if armed[i].released {
+                break hold;
             }
             armed = gates.moved.wait(armed).unwrap_or_else(|e| e.into_inner());
+        };
+        if held == Hold::Panic {
+            drop(armed);
+            panic!("a run of the plan panicked at the test's gate");
         }
     }
 }

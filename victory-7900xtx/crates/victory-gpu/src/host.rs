@@ -13382,33 +13382,80 @@ mod refresh_tests {
 
     /// T003 §9 and §12: a run panics on a pool thread. `wide` decrements its
     /// outstanding count *after* `job()` and the joiner waits on that count, so
-    /// today a panicking job hangs the joiner for ever — which is why the
-    /// per-run guard is a prerequisite. The plan publishes `Failed`, refuses the
-    /// slot's claim, and wakes every waiter.
+    /// a panic on a kept thread never gives its number back and hangs the
+    /// joiner for ever — which is why the per-run guard is a prerequisite. The
+    /// plan publishes `Failed`, refuses the slot's claim, and wakes every
+    /// waiter.
+    ///
+    /// **Two slots, and the run that panics is a kept thread's.** `wide_each`
+    /// gives a job each slot and `wide` runs fewer than two jobs inline on its
+    /// caller (`jobs.len() < 2`): with one slot the panic would unwind into
+    /// `Plan::run`'s own `catch_unwind`, which fails the plan and wakes its
+    /// waiters by itself — the per-run guard would be asked to do nothing, and
+    /// a plan that lost it would still pass. Two slots make two jobs and take
+    /// `wide`'s pooled path, but *which* thread takes which slot is a race: the
+    /// caller of `wide` drains the queue in its own loop after the push, so it
+    /// can take either, and a panic it takes is the outer catch again. So both
+    /// runs are held at the gate first, and only the run parked on a kept
+    /// thread is let go — panicking — while the plan's own run stays held until
+    /// the waiter has been answered.
     #[test]
     fn a_panicking_run_fails_its_slot_and_wakes_the_waiters() {
-        let region = title(2 * PAGE, true);
-        let copy = Shadow::unbacked(region as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
-        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, PAGE)]))]);
-        let _held = super::plan::gate::hold_at(&copy, 0, super::plan::gate::Hold::Panic);
+        let (first_at, second_at) = (title(2 * PAGE, true), title(2 * PAGE, true));
+        let first = Shadow::unbacked(first_at as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let second = Shadow::unbacked(second_at as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        // The second copy is an ordinary run of a second copy: what makes the
+        // plan two slots, and so its slots two jobs of `wide`.
+        let plan = Plan::of(vec![
+            (first.clone(), super::Runs(vec![(0, PAGE)])),
+            (second.clone(), super::Runs(vec![(0, PAGE)])),
+        ]);
+        let held = [
+            (first.clone(), super::plan::gate::hold_at(&first, 0, super::plan::gate::Hold::Panic)),
+            (second.clone(), super::plan::gate::hold_at(&second, 0, super::plan::gate::Hold::Panic)),
+        ];
+        // (Which thread the plan's own is: it says so before it starts, and it
+        // is the only one whose panic the plan's outer `catch_unwind` could
+        // see.)
+        let (about, who) = std::sync::mpsc::channel();
         let running = plan.clone();
         let worker = std::thread::Builder::new()
             .name("test: a plan whose run panics".into())
-            .spawn(move || running.run())
+            .spawn(move || {
+                let _ = about.send(std::thread::current().id());
+                running.run();
+            })
             .expect("a test thread");
+        let mine = who.recv_timeout(std::time::Duration::from_secs(120)).expect("the plan's thread did not start");
+        assert!(
+            within(|| held[0].1.reached() && held[1].1.reached()),
+            "both slots were never in the air at once: the plan did not run its slots as two jobs of `wide`"
+        );
+        // The kept thread's run, never the plan's own — or, if the plan's
+        // thread took neither job, the first of two kept threads'.
+        let theirs = if held[0].1.reached_by() == Some(mine) { 1 } else { 0 };
+        // The waiter comes after both runs are in the air: a plan nobody began
+        // is run where it is joined (§9), and this one is already running.
         let (send, wait) = std::sync::mpsc::channel();
-        let (waiting, waited) = (plan.clone(), copy.clone());
+        let waiting = plan.clone();
+        let waited = held[theirs].0.clone();
         let waiter = std::thread::Builder::new()
             .name("test: a waiter of a failed plan".into())
             .spawn(move || {
                 let _ = send.send(waiting.resolve(&waited));
             })
             .expect("a test thread");
+        // The kept thread's run panics where it stands: only the per-run guard
+        // stops that from taking `wide`'s outstanding count with it.
+        held[theirs].1.release();
         match wait.recv_timeout(std::time::Duration::from_secs(120)) {
             Ok(resolved) => assert_eq!(resolved, Resolved::Refused, "a failed slot was claimed"),
             Err(e) => panic!("the waiter was not woken by the failed plan: {e:?}"),
         }
-        let _ = worker.join();
+        // And the run the plan's own thread holds, so its job returns and
+        // `run` comes back to publish what the kept thread's run did.
+        held[1 - theirs].1.release();
+        worker.join().expect("the plan's thread");
         waiter.join().expect("the waiter's thread");
         assert_eq!(plan.state(), PlanState::Failed, "a panicking run did not fail the plan");
     }
