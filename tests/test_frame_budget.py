@@ -1384,6 +1384,49 @@ class FrameBudgetTests(unittest.TestCase):
             [], "a trace without a census line must not invent the series")
         self.assertNotIn("census", report["trace"])
 
+        # And no census line may move anything else: the same trace with a
+        # census print after each of its clock lines yields every other metric
+        # unchanged, the same trace block (bar its hash) and no new trace
+        # field on the side that has none. That is what "a census-free trace is
+        # byte-identical to before this parser" comes to, measured.
+        quiet = [clock_line("33.3", 50, "20.0", index=i) for i in range(2)]
+        quiet.append(frame_line("30.0", "33.3", 3000, index=2))
+        quiet.append(card_stats_line(CARD_STATS_PER_FRAME, index=2))
+        loud = []
+        for i in range(2):
+            loud.append(clock_line("33.3", 50, "20.0", index=i))
+            loud.extend(block(i, 2000))
+        loud.append(frame_line("30.0", "33.3", 3000, index=2))
+        loud.append(card_stats_line(CARD_STATS_PER_FRAME, index=2))
+        quiet_report = self.report(self.trace("census-quiet.log", quiet),
+                                  "--json")
+        loud_report = self.report(self.trace("census-loud.log", loud), "--json")
+        self.assertEqual(
+            {key: record for key, record in loud_report["metrics"].items()
+             if not key.startswith("card.census.")},
+            quiet_report["metrics"],
+            "a census line must move no other series")
+        self.assertEqual(
+            sorted(quiet_report["trace"]),
+            ["clock_samples", "dropped_before_first_fps", "fps_samples", "path",
+             "sha256"],
+            "a trace without a census line gets no census field at all")
+        quiet_trace = dict(quiet_report["trace"], sha256=None)
+        loud_trace = dict(loud_report["trace"], sha256=None)
+        quiet_trace.pop("path")
+        loud_trace.pop("path")
+        self.assertIn("census", loud_trace,
+                      "the trace that printed the census carries its block")
+        loud_trace.pop("census")
+        self.assertEqual(loud_trace, quiet_trace,
+                         "the census block is the only trace field it adds")
+        quiet_text = self.run_tool(
+            self.trace("census-quiet-text.log", quiet))
+        self.assertEqual(quiet_text.returncode, 0,
+                         quiet_text.stderr or quiet_text.stdout)
+        self.assertNotIn("census", quiet_text.stdout)
+        self.assertNotIn("journal gate", quiet_text.stdout)
+
     # ------------------------------------ 14: a drained census cannot pass
 
     def census_cadence_trace(self, name, meter_frames, drains, every_tick=False):

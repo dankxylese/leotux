@@ -6,6 +6,16 @@ the same meter line it divides by ("every second"); the declaration compare
 block ("card compare by declaration") is drained on the five-second line and
 divided by one second's frames, so it is reported as raw totals under
 `drained.last30`, marked `"per_frame": false`, and kept out of comparisons.
+
+The card census ("card census per frame: ...") is the third source and the only
+per-key, per-frame view of what the compare pays for. A census print is one
+meter tick's drain, and the trace proves it by cadence -- one card-clock line
+between consecutive prints -- so it is stored as `card.census.*` with
+`"per_frame": true`; a print that is not one tick's drain is refused and
+counted, never rescaled (T036). `--journal-gate` turns those lines into
+run-dirs/fleet/t008-findings.md section 5's GO/STOP, term by term. It is
+opt-in because it answers a question about one run and one key, and it refuses
+(exit 2) rather than defaulting an input the text cannot settle.
 """
 
 import argparse
@@ -64,6 +74,44 @@ CARD_COPIES_RE = re.compile(
     r"[0-9]+ ranges, (?P<pieces>[0-9]+) pieces compared on the card, "
     r"[0-9]+ of them fetched \(" + NUMBER + r" MB\)"
 )
+# The card census: one head line per meter tick, then one line per copy (the
+# heaviest by declared pieces). Every count is already divided by the tick's
+# own frames; the MB and the percentages are read only as a consistency check.
+CENSUS_HEAD_RE = re.compile(
+    r"card census per frame: (?P<copies>[0-9]+) cop(?:y|ies), "
+    r"(?P<declarations>[0-9]+) declarations?, "
+    r"(?P<declared>[0-9]+) pieces declared \((?P<declared_mb>" + NUMBER +
+    r") MB\), (?P<compared>[0-9]+) compared \((?P<compared_mb>" + NUMBER +
+    r") MB\); journal-covered " + NUMBER + r"% \((?P<covered>[0-9]+) "
+    r"pieces\), fallback " + NUMBER + r"% \((?P<fallback_pieces>[0-9]+) "
+    r"pieces: unknown view (?P<unknown_view>[0-9]+), unknown stage "
+    r"(?P<unknown_stage>[0-9]+), other class (?P<other_class>[0-9]+), "
+    r"not compared (?P<not_compared>[0-9]+)\); marks at most "
+    r"(?P<marks>[0-9]+) \(compute (?P<marks_compute>[0-9]+), pixel unbounded "
+    r"(?P<marks_unbounded>[0-9]+)\); the most:"
+)
+CENSUS_COPY_RE = re.compile(
+    r"(?P<key>0x[0-9a-f]+\+0x[0-9a-f]+): (?P<pieces>[0-9]+) pieces, "
+    r"(?P<declarations>[0-9]+) declarations?, (?P<compared>[0-9]+) compared, "
+    r"(?P<picked>[0-9]+) picked, [0-9]+% covered \(cs (?P<covered_compute>"
+    r"[0-9]+)/ps (?P<covered_pixel>[0-9]+)\), marks<=(?P<marks>[0-9]+)"
+    r"(?P<unbounded>\+gfx)?, stages (?P<stages>[a-z?|]+), pre-join "
+    r"(?P<pre_join>[0-9]+) \((?P<pre_join_group>[^)]*)\), fallback "
+    r"(?P<fallback>[0-9]+) \(view (?P<unknown_view>[0-9]+), stage "
+    r"(?P<unknown_stage>[0-9]+), class (?P<other_class>[0-9]+), not compared "
+    r"(?P<not_compared>[0-9]+)\)"
+)
+# The pre-join group is "79700 pieces: dword 27, atomic 1" or, for a copy with
+# no record, "no declarations recorded".
+PRE_JOIN_PIECES_RE = re.compile(r"(?P<pieces>[0-9]+) pieces:")
+# The same key in traffic's line: bytes are per frame, the piece counts are
+# over the block's whole window, which is why F is read from the bytes.
+TRAFFIC_COPY_RE = re.compile(
+    r"(?P<key>0x[0-9a-f]+\+0x[0-9a-f]+): " + NUMBER + r" MB up in "
+    r"(?P<up_pieces>[0-9]+) different pieces, (?P<fetched_mb>" + NUMBER +
+    r") MB fetched in (?P<fetched_pieces>[0-9]+), " + NUMBER +
+    r" of them both ways"
+)
 
 # A series the host prints with "per frame:" only because it divides by one
 # line's frames, while the counter behind it drained over several.
@@ -93,6 +141,54 @@ COMPARE_TERMS = (
     "precise_pieces",
     "precise_mb",
 )
+# The census's terms, in the order the report stores them: the head line totals
+# the tick, a copy line is one key's share of it.
+CENSUS_HEAD_TERMS = (
+    "copies",
+    "declarations",
+    "declared",
+    "compared",
+    "covered",
+    "marks",
+    "marks_compute",
+    "marks_pixel_unbounded",
+    "unknown_view",
+    "unknown_stage",
+    "other_class",
+    "not_compared",
+)
+CENSUS_COPY_TERMS = (
+    "pieces",
+    "declarations",
+    "compared",
+    "picked",
+    "covered",
+    "covered_compute",
+    "covered_pixel",
+    "marks",
+    "marks_unbounded",
+    "pre_join",
+    "pre_join_pieces",
+    "unknown_view",
+    "unknown_stage",
+    "other_class",
+    "not_compared",
+)
+# The journal gate's terms, by id and as the report names them.
+GATE_TERMS = (
+    ("d", "D >= 0.60"),
+    ("u", "U <= 0.25"),
+    ("p_f", "P >= 10 * F"),
+    ("p_floor", "P >= 1024"),
+    ("p_t", "P / T >= 0.25"),
+    ("m", "M <= P / 4"),
+    ("m_compute", "compute share of covered >= 0.80 and pixel share <= 0.20"),
+    ("d_p10", "D p10 >= 0.50"),
+)
+# The piece both `traffic` and the census count in: 64 KiB. Traffic divides
+# bytes by frames and prints its piece count over the whole window, so a key's
+# fetched pieces a frame is its fetched MB a frame over this.
+GATE_PIECE_BYTES = 65536.0
 
 
 class ReportError(Exception):
@@ -123,6 +219,42 @@ def summary(values, window=None, fps_values=None):
     return record
 
 
+def census_head_values(match):
+    """The head line's terms, keyed as the report stores them."""
+    return {term: int(match.group(term)) for term in CENSUS_HEAD_TERMS}
+
+
+def census_copy_values(match):
+    """One copy's terms, keyed as the report stores them.
+
+    The line prints no covered count, only the two halves of it -- which the
+    printer guarantees sum to it, because a covered piece is counted under the
+    stage that declared it and nothing else is counted covered -- so `covered`
+    is their sum here rather than a number read off the line.
+    """
+    covered_compute = int(match.group("covered_compute"))
+    covered_pixel = int(match.group("covered_pixel"))
+    pre_join = PRE_JOIN_PIECES_RE.search(match.group("pre_join_group"))
+    return {
+        "key": match.group("key"),
+        "pieces": int(match.group("pieces")),
+        "declarations": int(match.group("declarations")),
+        "compared": int(match.group("compared")),
+        "picked": int(match.group("picked")),
+        "covered": covered_compute + covered_pixel,
+        "covered_compute": covered_compute,
+        "covered_pixel": covered_pixel,
+        "marks": int(match.group("marks")),
+        "marks_unbounded": 1 if match.group("unbounded") else 0,
+        "pre_join": int(match.group("pre_join")),
+        "pre_join_pieces": int(pre_join.group("pieces")) if pre_join else 0,
+        "unknown_view": int(match.group("unknown_view")),
+        "unknown_stage": int(match.group("unknown_stage")),
+        "other_class": int(match.group("other_class")),
+        "not_compared": int(match.group("not_compared")),
+    }
+
+
 def parse_trace(path, world_draws):
     try:
         with open(path, "rb") as handle:
@@ -146,8 +278,43 @@ def parse_trace(path, world_draws):
     drain_frame_samples = []
     meter_lines_since_drain = 0
     card_pieces = []
+    # The census: one print per meter tick in the healthy case, so a print is a
+    # sample only when exactly one card-clock line separates it from the
+    # previous print. `ticks_since_census` counts those lines; anything but 1
+    # is a print that drained some other number of ticks and is refused.
+    census_prints = []
+    meter_ticks = 0
+    ticks_since_census = 0
+    last_census_print = None
+    # Per key, the traffic block's (fetched MB a frame, fetched pieces over the
+    # block's window): the gate's only source for F.
+    traffic = {}
 
     for line in text.splitlines():
+        match = CENSUS_HEAD_RE.search(line)
+        if match:
+            census_prints.append({
+                "span": ticks_since_census,
+                "head": census_head_values(match),
+                "copies": [],
+            })
+            ticks_since_census = 0
+            last_census_print = census_prints[-1]
+            continue
+        match = CENSUS_COPY_RE.search(line)
+        if match:
+            entry = census_copy_values(match)
+            previous = census_prints[-1] if census_prints else None
+            if (previous is not None and last_census_print is previous
+                    and previous["head"] is not None):
+                previous["copies"].append(entry)
+            else:
+                # A copy line with no head line of its own: no print, so no
+                # tick either. Refused for that reason, like a print with none.
+                census_prints.append({"span": 0, "head": None,
+                                      "copies": [entry]})
+            last_census_print = census_prints[-1]
+            continue
         match = FRAME_RE.search(line)
         if match:
             frame_ms = float(match.group("ms"))
@@ -161,6 +328,9 @@ def parse_trace(path, world_draws):
         match = CLOCK_RE.search(line)
         if match:
             meter_lines_since_drain += 1
+            # The card clock prints on every meter tick: the census's divisor.
+            meter_ticks += 1
+            ticks_since_census += 1
             clock_samples += 1
             if latest_frame_ms is None:
                 dropped_before_first_fps += 1
@@ -200,12 +370,46 @@ def parse_trace(path, world_draws):
         if match:
             card_pieces.append(int(match.group("pieces")))
             continue
+        match = TRAFFIC_COPY_RE.search(line)
+        if match:
+            traffic.setdefault(match.group("key"), []).append(
+                (float(match.group("fetched_mb")),
+                 int(match.group("fetched_pieces")))
+            )
+            continue
+
+    # The census's prints, kept or refused on the cadence they were printed at.
+    # One meter tick is a sample; anything else has no sound divisor and is
+    # counted, never divided into shape (T036's class of mistake).
+    census_head_series = {term: [] for term in CENSUS_HEAD_TERMS}
+    census_copy_series = {}
+    census_keys = []
+    census_accepted = 0
+    census_refused = {"no_divisor_tick": 0, "not_one_tick": 0}
+    for print_ in census_prints:
+        span = print_["span"]
+        if span != 1:
+            # 0: the print has no meter tick of its own. 2 or more: it drained
+            # that many ticks and is divided by one tick's frames.
+            reason = "no_divisor_tick" if span == 0 else "not_one_tick"
+            census_refused[reason] += 1
+            continue
+        census_accepted += 1
+        for term, value in print_["head"].items():
+            census_head_series[term].append(value)
+        for entry in print_["copies"]:
+            key = entry["key"]
+            if key not in census_copy_series:
+                census_copy_series[key] = {t: [] for t in CENSUS_COPY_TERMS}
+                census_keys.append(key)
+            for term in CENSUS_COPY_TERMS:
+                census_copy_series[key][term].append(entry[term])
 
     telemetry_samples = sum(
         len(values)
         for family in (submit, guard, workload, compare)
         for values in family.values()
-    ) + len(card_pieces)
+    ) + len(card_pieces) + census_accepted
     if not frames and not telemetry_samples:
         raise ReportError("%s contains no complete FPS or telemetry samples" % path)
 
@@ -255,6 +459,31 @@ def parse_trace(path, world_draws):
     metrics[scoped_key("card.pieces_compared", PER_FRAME_SCOPE,
                        len(selected), 30)] = record
 
+    # The census: the head line's terms under `per_frame.last30`, each copy's
+    # under `per_frame.last30.<key>`. Present when the trace printed one, even
+    # with nothing accepted, so a refused census reads as an empty series (n 0,
+    # median null) instead of a missing one.
+    if census_prints:
+        for term in CENSUS_HEAD_TERMS:
+            values = census_head_series[term]
+            record = summary(values, window=30)
+            record["per_frame"] = True
+            # Every accepted print is one meter tick's drain, so each sample's
+            # span is 1; the list says so beside the number rather than leaving
+            # a reader to assume it (T036).
+            record["tick_samples"] = [1] * len(values[-30:])
+            metrics[scoped_key("card.census." + term, PER_FRAME_SCOPE,
+                               len(values[-30:]), 30)] = record
+        for key in census_keys:
+            scope = PER_FRAME_SCOPE + "." + key
+            for term in CENSUS_COPY_TERMS:
+                values = census_copy_series[key][term]
+                record = summary(values, window=30)
+                record["per_frame"] = True
+                record["tick_samples"] = [1] * len(values[-30:])
+                metrics[scoped_key("card.census." + term, scope,
+                                   len(values[-30:]), 30)] = record
+
     report = {
         "trace": {
             "path": os.path.abspath(path),
@@ -265,11 +494,29 @@ def parse_trace(path, world_draws):
         },
         "metrics": metrics,
     }
+    # Only a trace that printed a census line gets the block: one that did not
+    # reports exactly what it did before this parser existed.
+    if census_prints:
+        report["trace"]["census"] = {
+            "ticks": meter_ticks,
+            "accepted": census_accepted,
+            "refused": census_refused,
+            "keys": census_keys,
+        }
     return {
         "report": report,
         "frames": frames,
         "world": world,
         "world_scope": world_scope,
+        "census": {
+            "ticks": meter_ticks,
+            "accepted": census_accepted,
+            "refused": census_refused,
+            "keys": census_keys,
+            "head": census_head_series,
+            "copies": census_copy_series,
+        },
+        "traffic": traffic,
     }
 
 
@@ -291,6 +538,164 @@ def record_basis(record):
     return "basis=drained, not per frame"
 
 
+def low_percentile(values, fraction=0.1):
+    """sorted[int(fraction*(n-1))]: the low twin of the report's p90."""
+    ordered = sorted(values)
+    return ordered[int(fraction * (len(ordered) - 1))] if ordered else None
+
+
+def metric_median(metrics, name):
+    """A series' median, found by its name and scope with the (n=K) suffix."""
+    exact = metrics.get(name)
+    if exact is not None:
+        return exact["median"]
+    for key, record in metrics.items():
+        if key.startswith(name + "("):
+            return record["median"]
+    return None
+
+
+def gate_term(name, value, threshold, ok):
+    return {"term": name, "value": value, "threshold": threshold, "ok": bool(ok)}
+
+
+def journal_gate(analysis):
+    """Section 5's journal decision, from one run's own printed lines.
+
+    Every input is named where it comes from, so a STOP can be traced to a
+    number rather than to a judgement, and an input the text cannot settle
+    raises ReportError (exit 2) instead of being defaulted into a pass.
+    """
+    census = analysis["census"]
+    refused = census["refused"]
+    if not census["accepted"]:
+        raise ReportError(
+            "no accepted card census samples: %d refused (no divisor tick %d, "
+            "not one meter tick %d); a census print must be one meter tick's "
+            "drain, and this trace has no such sample"
+            % (refused["no_divisor_tick"] + refused["not_one_tick"],
+               refused["no_divisor_tick"], refused["not_one_tick"])
+        )
+    if not census["keys"]:
+        raise ReportError(
+            "the accepted card census samples name no copy: the gate is read "
+            "from a copy line, and this trace printed none"
+        )
+    key = census["keys"][0]
+    copies = census["copies"].get(key) or {}
+
+    metrics = analysis["report"]["metrics"]
+    t_value = metric_median(metrics, "card.pieces_compared[%s]" % PER_FRAME_SCOPE)
+    if t_value is None:
+        raise ReportError(
+            "no card.pieces_compared samples: T is read from the CARD_STATS "
+            "line (\"host copies in the card's memory: ... per frame: ... "
+            "pieces compared on the card\"), and this trace printed none"
+        )
+    records = analysis["traffic"].get(key)
+    if not records:
+        raise ReportError(
+            "no traffic line for %s: the traffic block names only its eight "
+            "heaviest copies, so the key's fetched pieces a frame (F) cannot "
+            "be read from this trace" % key
+        )
+    for fetched_mb, fetched_pieces in records:
+        if fetched_pieces > 0 and fetched_mb <= 0.0:
+            raise ReportError(
+                "the traffic line for %s prints %d fetched pieces with 0.00 MB "
+                "fetched: the pieces a frame cannot be settled from the text"
+                % (key, fetched_pieces)
+            )
+    # Traffic divides bytes by the window's frames, so its MB is a rate; its
+    # piece count is over the whole window. A piece is 64 KiB either way.
+    f = statistics.median([mb * 1e6 / GATE_PIECE_BYTES for mb, _ in records])
+
+    pieces = copies["pieces"]
+    covered = copies["covered"]
+    declared = sum(pieces)
+    covered_all = sum(covered)
+    per_tick_d = [c / n if n else 0.0 for c, n in zip(covered, pieces)]
+    p = statistics.median(copies["compared"])
+    d = statistics.median(per_tick_d)
+    d_p10 = low_percentile(per_tick_d)
+    u = (
+        (sum(copies["unknown_view"]) + sum(copies["unknown_stage"])) / declared
+        if declared else 0.0
+    )
+    m = statistics.median(copies["marks"])
+    compute_share = (
+        sum(copies["covered_compute"]) / covered_all if covered_all else 0.0
+    )
+    pixel_share = (
+        sum(copies["covered_pixel"]) / covered_all if covered_all else 0.0
+    )
+    p_over_t = (p / t_value) if t_value else None
+
+    terms = {}
+    for term_id, name in GATE_TERMS:
+        if term_id == "d":
+            record = gate_term(name, d, 0.60, d >= 0.60)
+        elif term_id == "u":
+            record = gate_term(name, u, 0.25, u <= 0.25)
+        elif term_id == "p_f":
+            record = gate_term(name, p, 10.0 * f, p >= 10.0 * f)
+        elif term_id == "p_floor":
+            record = gate_term(name, p, 1024.0, p >= 1024.0)
+        elif term_id == "p_t":
+            record = gate_term(name, p_over_t, 0.25,
+                               p_over_t is not None and p_over_t >= 0.25)
+        elif term_id == "m":
+            record = gate_term(name, m, p / 4.0, m <= p / 4.0)
+        elif term_id == "m_compute":
+            record = gate_term(name, compute_share, 0.80,
+                               compute_share >= 0.80 and pixel_share <= 0.20)
+        else:
+            record = gate_term(name, d_p10, 0.50,
+                               d_p10 is not None and d_p10 >= 0.50)
+        terms[term_id] = record
+
+    failed = [term_id for term_id, _ in GATE_TERMS if not terms[term_id]["ok"]]
+    return {
+        "verdict": "STOP" if failed else "GO",
+        "key": key,
+        "failed": failed,
+        "samples": {
+            "p": p,
+            "t": t_value,
+            "f": f,
+            "f_pieces_window": statistics.median([n for _, n in records]),
+            "d": d,
+            "d_p10": d_p10,
+            "u": u,
+            "m": m,
+            "compute_share": compute_share,
+            "pixel_share": pixel_share,
+        },
+        "terms": terms,
+    }
+
+
+def journal_gate_text(gate):
+    lines = ["journal gate: %s (key %s)" % (gate["verdict"], gate["key"])]
+    for record in gate["terms"].values():
+        lines.append(
+            "  %s: value=%s threshold=%s %s"
+            % (record["term"], number_text(record["value"]),
+               number_text(record["threshold"]),
+               "holds" if record["ok"] else "FAILED")
+        )
+    samples = gate["samples"]
+    lines.append(
+        "  samples: p=%s t=%s f=%s d=%s d_p10=%s u=%s m=%s"
+        % tuple(number_text(samples[name]) for name in
+                ("p", "t", "f", "d", "d_p10", "u", "m")))
+    lines.append("  failed: " + (", ".join(gate["failed"]) or "none"))
+    lines.append(
+        "  GO only when every term holds; F = the traffic line's fetched MB a "
+        "frame over the 64 KiB piece, D and d_p10 over the accepted ticks")
+    return lines
+
+
 def text_report(report):
     trace = report["trace"]
     lines = [
@@ -309,6 +714,8 @@ def text_report(report):
         if basis:
             fields.append(basis)
         lines.append(key + ": " + " ".join(fields))
+    if "journal_gate" in report:
+        lines.extend(journal_gate_text(report["journal_gate"]))
     lines.extend((
         "p90 = sorted[int(0.9*(n-1))]",
         "busy_ms = frame_ms*busy_pct/100",
@@ -458,6 +865,11 @@ def build_parser():
     parser.add_argument("--json", action="store_true", dest="json_output")
     parser.add_argument("--world-draws", type=int, default=500, metavar="N")
     parser.add_argument("--require-world", action="store_true")
+    parser.add_argument(
+        "--journal-gate", action="store_true", dest="journal_gate",
+        help="one trace: section 5's journal GO/STOP for the heaviest copy, "
+             "term by term; refuses (exit 2) on an input it cannot read",
+    )
     return parser
 
 
@@ -466,12 +878,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if len(args.traces) not in (1, 2):
         parser.error("expected one trace or an old/new trace pair")
+    if args.journal_gate and len(args.traces) != 1:
+        parser.error("--journal-gate answers for one run: pass one trace")
     if args.world_draws < 0:
         parser.error("--world-draws must be non-negative")
 
     try:
         analyses = [parse_trace(path, args.world_draws) for path in args.traces]
         check_world(analyses, args.require_world)
+        if args.journal_gate:
+            analyses[0]["report"]["journal_gate"] = journal_gate(analyses[0])
         if len(analyses) == 2:
             result = comparison_report(analyses[0], analyses[1])
             plain_output = comparison_text(result)
