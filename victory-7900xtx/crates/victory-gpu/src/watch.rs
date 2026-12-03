@@ -487,6 +487,19 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// The asking counter as it stands: one relaxed load, no lock, no ordering of
+/// its own, and nothing decided from it.
+///
+/// [`Shadow::epoch_clean_at`](crate::shadow::Shadow) takes it **once, immediately
+/// after the clean answer**, and carries that value to [`epoch_compare`]: a load
+/// taken when the report is written would be after the verifier's own window
+/// work, and one taken before the answer would sometimes predate the range's
+/// take. What it adds to the line is the difference between it and `since` — the
+/// askings this reader let through, `window`.
+pub(crate) fn asking_now() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,
@@ -2437,15 +2450,26 @@ impl Bits {
 
     /// Whether a bit of `[first, last)` is set.
     fn any(&self, first: usize, last: usize) -> bool {
+        self.any_word(first, last).0
+    }
+
+    /// [`Bits::any`], with the word it read last (or the one that had a bit):
+    /// what a report names as the word the decision refused on. The reads and
+    /// their order are [`Bits::any`]'s — one piece is looked at only when the
+    /// span reaches it, and a piece that was never made is skipped.
+    fn any_word(&self, first: usize, last: usize) -> (bool, Option<Word>) {
         let mut block = first;
+        let mut read = None;
         while block < last {
             let word = block / 64;
             let until = ((word + 1) * 64).min(last);
             let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
             match self.piece(word) {
                 Some(piece) => {
-                    if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst) & mask != 0 {
-                        return true;
+                    let bits = piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst);
+                    read = Some(Word { index: word, bits });
+                    if bits & mask != 0 {
+                        return (true, read);
                     }
                     block = until;
                 }
@@ -2453,25 +2477,34 @@ impl Bits {
                 None => block = (word / Bits::WORDS + 1) * Bits::WORDS * 64,
             }
         }
-        false
+        (false, read)
     }
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
     fn all(&self, first: usize, last: usize) -> bool {
+        self.all_word(first, last).0
+    }
+
+    /// [`Bits::all`], with the word that was not all set (or, where no piece
+    /// was ever made for it, that word as zero): what a report names as the
+    /// word the decision refused on. The reads and their order are
+    /// [`Bits::all`]'s.
+    fn all_word(&self, first: usize, last: usize) -> (bool, Option<Word>) {
         let mut block = first;
         while block < last {
             let word = block / 64;
             let until = ((word + 1) * 64).min(last);
             let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
             let Some(piece) = self.piece(word) else {
-                return false;
+                return (false, Some(Word { index: word, bits: 0 }));
             };
-            if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire) & mask != mask {
-                return false;
+            let bits = piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire);
+            if bits & mask != mask {
+                return (false, Some(Word { index: word, bits }));
             }
             block = until;
         }
-        first < last
+        (first < last, None)
     }
 }
 
@@ -2494,6 +2527,159 @@ impl Bits {
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
+
+/// The site that cleared a block's [`PUBLISHED`] bit: what a report of a
+/// premise lapse names.
+///
+/// The guards' own record of a block (`Guards::protected`, `clean`, `opened`,
+/// `desynced`) is a non-atomic member of a shard's state, readable only under
+/// that shard's lock — which a refresh holding a copy's notes must not take
+/// (`docs/knowledge-base/t021-dirty-index-decision.md` 7.1, `shadow.rs`'s
+/// `epoch_clean_at`). So the site is named where the clear is made instead,
+/// by a store that takes no lock at all.
+///
+/// Each is a distinct *site*, never merely a distinct state: 5459 clears a
+/// block that 5436 cleared two lines earlier, for every block of a group whose
+/// give-back Windows then refused, so one reason for both would let a refusal
+/// read as an ordinary give-back. The numbers are the marker's, not an ABI.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Why {
+    /// `put_beside`: the title's bytes landed at our view of the block.
+    Beside = 1,
+    /// `publish`: the bit was just set and cleared again because `BESIDE` held it.
+    PublishBeside,
+    /// `title_memory_allocated`: the block was given up as a placeholder.
+    Allocated,
+    /// `look_at_holes`: a placeholder was found filled.
+    HoleFilled,
+    /// `Held::drop`: memory of our own turned foreign.
+    HeldDropped,
+    /// `apply_runs`: an off-lock protection call gave the block back.
+    ApplyRuns,
+    /// `unguard_blocks`: an ordinary give-back.
+    Unguard,
+    /// `unguard_blocks`: the give-back was refused and the block recorded.
+    UnguardRefused,
+    /// `open_fault`: the block and its aliases told written before the store.
+    FaultTold,
+    /// `open_fault`: the block opened for the title's store.
+    FaultOpened,
+    /// `open_fault`: the kernel's own write let in over a placeholder.
+    FaultKernel,
+    /// `title_memory_splitting`: the view was split, so no page of it is clean.
+    Splitting,
+    /// `title_memory_unmapping_with_census`: the view was unmapped.
+    Unmapping,
+    /// `title_memory_regrouped`: the view was mapped again in another extent.
+    Regrouped,
+    /// `title_memory_freed`: the title's memory was freed.
+    Freed,
+    /// `title_memory_changed_with_census`: the runtime changed the mapping.
+    Changed,
+    /// `install`: the off-lock fallback resumed the store.
+    OffLockResumed,
+    /// `install`: the off-lock fallback's give-back was refused.
+    OffLockRefused,
+    /// `install`: a `desynced` block opened through its fallback.
+    DesyncedFallback,
+    /// `open_every_view`: every view of the page was opened.
+    EveryView,
+}
+
+impl Why {
+    /// Every site, so that a test can require the marker's table is complete.
+    pub(crate) const ALL: [Why; 20] = [
+        Why::Beside,
+        Why::PublishBeside,
+        Why::Allocated,
+        Why::HoleFilled,
+        Why::HeldDropped,
+        Why::ApplyRuns,
+        Why::Unguard,
+        Why::UnguardRefused,
+        Why::FaultTold,
+        Why::FaultOpened,
+        Why::FaultKernel,
+        Why::Splitting,
+        Why::Unmapping,
+        Why::Regrouped,
+        Why::Freed,
+        Why::Changed,
+        Why::OffLockResumed,
+        Why::OffLockRefused,
+        Why::DesyncedFallback,
+        Why::EveryView,
+    ];
+
+    /// The site's name in a report (`clear=fault_opened`).
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Why::Beside => "beside",
+            Why::PublishBeside => "publish_beside",
+            Why::Allocated => "allocated",
+            Why::HoleFilled => "hole_filled",
+            Why::HeldDropped => "held_dropped",
+            Why::ApplyRuns => "apply_runs",
+            Why::Unguard => "unguard",
+            Why::UnguardRefused => "unguard_refused",
+            Why::FaultTold => "fault_told",
+            Why::FaultOpened => "fault_opened",
+            Why::FaultKernel => "fault_kernel",
+            Why::Splitting => "splitting",
+            Why::Unmapping => "unmapping",
+            Why::Regrouped => "regrouped",
+            Why::Freed => "freed",
+            Why::Changed => "changed",
+            Why::OffLockResumed => "off_lock_resumed",
+            Why::OffLockRefused => "off_lock_refused",
+            Why::DesyncedFallback => "desynced_fallback",
+            Why::EveryView => "every_view",
+        }
+    }
+
+    /// The site a marker's low byte names, if it names one: [`Why::ALL`] is
+    /// searched rather than the discriminants being written a second time, so
+    /// a site added to the table is a site the marker can read back.
+    fn from_u8(mark: u8) -> Option<Why> {
+        Why::ALL.into_iter().find(|why| *why as u8 == mark)
+    }
+}
+
+/// How many blocks' last clear a report can name, by
+/// `block % CLEARED_SLOTS`: 8,192 slots of one word — the shape [`PUT`] has,
+/// with a mark rather than a count in each.
+///
+/// One word a slot holds the block and the site, so a block that finds
+/// another's mark there is reported unknown and never with that block's
+/// reason: a count may alias, an attribution may not.
+pub(crate) const CLEARED_SLOTS: usize = 1 << 13;
+
+/// The last clear recorded at each block, by `block % CLEARED_SLOTS`:
+/// `(block << 8) | why`, one relaxed store from the clear site.
+///
+/// Read for the verifier's line only, with no lock: the guards' own record of
+/// a block is a non-atomic member of a shard's state, and taking that shard's
+/// lock under a copy's notes is the one thing a refresh holding them must not
+/// do (`docs/knowledge-base/t021-dirty-index-decision.md` 7.1). No ordering is
+/// derived from this store and none is needed — the block is in the word, so
+/// an old, delayed or overwritten mark is answered as another block's or as
+/// none rather than as a reason.
+static CLEARED: [std::sync::atomic::AtomicU64; CLEARED_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; CLEARED_SLOTS];
+
+/// [`PUBLISHED`]'s bit of `block` is cleared, at the site `why` names.
+///
+/// Every place that stops trusting a block's bit clears it through here — a
+/// give-back, a fault's open, a landing beside, a remap, a booking — so that a
+/// block's last lapse is attributed to the site that made it. The clear is
+/// [`Bits::clear`]'s, unchanged: the same `SeqCst` `fetch_and` on the same
+/// piece, in the same place in each site's own order, under the lock that site
+/// already holds (and, for [`put_beside`], none). The mark beside it is one
+/// relaxed store and takes no lock either.
+fn unpublish(block: usize, why: Why) {
+    PUBLISHED.clear(block);
+    CLEARED[block % CLEARED_SLOTS].store(((block as u64) << 8) | why as u64, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
@@ -2595,7 +2781,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
         BESIDE.set(view / BLOCK);
     }
     for view in shown.iter().filter(|&&view| view != 0) {
-        PUBLISHED.clear(view / BLOCK);
+        unpublish(view / BLOCK, Why::Beside);
     }
     Beside::Done
 }
@@ -2626,7 +2812,7 @@ fn publish(pages: &[usize]) {
                 // (Put there since: whoever did clears the bit after this is
                 // set, or its own bit is found here.)
                 if BESIDE.any(block, block + 1) {
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::PublishBeside);
                 }
             }
         }
@@ -2721,7 +2907,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         let blocks: Vec<usize> = g.held.range(from..to).collect();
         for block in blocks {
             g.held.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Allocated);
         }
     }
 }
@@ -2774,7 +2960,7 @@ pub(crate) fn look_at_holes() {
             let mut g = guards_at(block * BLOCK);
             if g.held.contains(block) && uncommitted_end(block) <= block {
                 g.held.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::HoleFilled);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::warn!(
@@ -2793,14 +2979,56 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// What [`published`] read for one span, on this thread: the words the
+/// verifier's decision used, kept so that the report written after the walk
+/// names them and not a read made then ([`EpochReport`]).
+///
+/// One [`published`] call overwrites it, and the walk's is the last before
+/// `epoch_compare` on the same thread — a thread-local because only that
+/// thread reads it, and no atomic is needed for a report of one span.
+#[derive(Clone, Copy)]
+struct Words {
+    first: usize,
+    last: usize,
+    light: bool,
+    /// The `PUBLISHED` word the read refused on (None: it did not refuse there).
+    published: Option<Word>,
+    /// The `BESIDE` word, where the read got that far.
+    beside: Option<Word>,
+}
+
+thread_local! {
+    static READ_WORDS: std::cell::Cell<Option<Words>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
+///
+/// The words it reads are kept ([`Words`]) for the report of a refusal: the
+/// same two loads, in the same order and with the same short-circuits as
+/// before, and no read is made again later — by the time a report is written
+/// the next asking may have published the span again.
 fn published(start: usize, end: usize) -> bool {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (In this order: who puts something in beside a guard sets the one bit,
     // then clears the other, which an asking that is publishing the block may
     // just be setting.)
-    light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last)
+    let light = light();
+    let mut published = None;
+    let mut beside = None;
+    let mut answer = false;
+    if light {
+        let (all, word) = PUBLISHED.all_word(first, last);
+        if all {
+            let (any, word) = BESIDE.any_word(first, last);
+            beside = word;
+            answer = !any;
+        } else {
+            published = word;
+        }
+    }
+    READ_WORDS.with(|words| words.set(Some(Words { first, last, light, published, beside })));
+    answer
 }
 
 /// Whether a refresh may answer "nothing new" for a span from the journal's
@@ -2949,12 +3177,16 @@ pub(crate) fn armed_verify(rate: usize, dropped: Option<usize>) -> ArmedVerify {
 
 /// Since the last line: spans an answer said nothing was written of, their
 /// bytes, verifications of whole spans and the bytes they walked, disagreements
-/// this line and since the start (an answer omitted a write the journal had: the
-/// summary against the walk, or the collector short of the journal's own notes),
-/// the misses (an answer said more was written than the journal had: no harm, no
-/// win), and — apart from the whole-span counts, so one span checked twice is
-/// not counted twice — the refreshes whose collection was verified and the bytes
-/// they covered.
+/// this line and since the start (an answer was withheld because the span
+/// stopped being provably clean between the two reads: a note the journal had —
+/// `class=note` on the line — or a lapse of the premise, the bits refusing with
+/// no note anywhere: a block that stopped being published, or one that landed
+/// beside its guard and is still published — `class=premise`; found by the
+/// whole-span verifier, or by the collection one short of the journal's own
+/// notes), the misses (an answer said more was written than the journal had: no
+/// harm, no win), and — apart from the whole-span counts, so one span checked
+/// twice is not counted twice — the refreshes whose collection was verified and
+/// the bytes they covered.
 static EPOCH: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// [`untouched_since`]'s answer for `[start, end)` at asking `since`: whether
@@ -3039,6 +3271,99 @@ pub(crate) fn window_note_in_test() {
     journal_mut().note(page, WHOLE, at);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A clear a test has the refresh make between its clean read and its
+    /// second opinion, once ([`arm_window_clear`], [`arm_window_beside`]): the
+    /// block, and the site — `None` for a landing beside, which sets
+    /// [`BESIDE`] and then clears the bit.
+    static WINDOW_CLEAR_IN_TEST: std::cell::Cell<Option<(usize, Option<Why>)>> = const { std::cell::Cell::new(None) };
+    /// A republish a test has made between the second opinion's walk and the
+    /// comparison that reports it, once ([`arm_window_republish`]).
+    static WINDOW_REPUBLISH_IN_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ArmedWindowClear(());
+
+#[cfg(test)]
+impl Drop for ArmedWindowClear {
+    fn drop(&mut self) {
+        WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(None));
+    }
+}
+
+/// Test only: a clear of `block` in `Shadow::epoch_clean_at`'s window, at the
+/// site `why` names, once — what a give-back, a fault's open or a booking does
+/// to a block's bit.
+///
+/// A `PUBLISHED.clear` takes no lock, so unlike [`arm_window_note`] this may be
+/// armed on the path that already holds the copy's notes (`held: Some`) — the
+/// path a refresh's own walk reads them on. It must not inherit that seam's
+/// `held.is_none()` guard, which exists only because a note takes the
+/// journal's write lock.
+#[cfg(test)]
+pub(crate) fn arm_window_clear(block: usize, why: Why) -> ArmedWindowClear {
+    WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(Some((block, Some(why)))));
+    ArmedWindowClear(())
+}
+
+/// Test only: [`BESIDE`] set at `block` in the same window, once, and nothing
+/// else — the state [`put_beside`] passes through between setting the bit and
+/// clearing `PUBLISHED` for the views, and the one `publish` can be caught in
+/// (its comment: whoever clears does so after the bit is set). It is the only
+/// state in which `published()`'s short-circuit reaches the `BESIDE` word, so
+/// it is the only way a test can see that leg refuse; an ordinary landing
+/// clears `PUBLISHED` too and refuses on that leg, which T2 already covers.
+#[cfg(test)]
+pub(crate) fn arm_window_beside(block: usize) -> ArmedWindowClear {
+    WINDOW_CLEAR_IN_TEST.with(|arm| arm.set(Some((block, None))));
+    ArmedWindowClear(())
+}
+
+/// Test only: the clear [`arm_window_clear`] or the landing [`arm_window_beside`]
+/// armed, made now and disarmed. No production path makes either here.
+#[cfg(test)]
+pub(crate) fn window_clear_in_test() {
+    let Some((block, why)) = WINDOW_CLEAR_IN_TEST.with(|arm| arm.take()) else {
+        return;
+    };
+    match why {
+        Some(why) => unpublish(block, why),
+        None => BESIDE.set(block),
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ArmedWindowRepublish(());
+
+#[cfg(test)]
+impl Drop for ArmedWindowRepublish {
+    fn drop(&mut self) {
+        WINDOW_REPUBLISH_IN_TEST.with(|arm| arm.set(None));
+    }
+}
+
+/// Test only: `PUBLISHED.set(block)` between the second opinion's walk and the
+/// comparison that follows it, once — what the next asking's [`publish`] does
+/// to a span. A report that reads the bits again instead of reporting the words
+/// its own decision read cannot survive this; one that keeps them is unaffected.
+#[cfg(test)]
+pub(crate) fn arm_window_republish(block: usize) -> ArmedWindowRepublish {
+    WINDOW_REPUBLISH_IN_TEST.with(|arm| arm.set(Some(block)));
+    ArmedWindowRepublish(())
+}
+
+/// Test only: the republish [`arm_window_republish`] armed, made now and
+/// disarmed.
+#[cfg(test)]
+pub(crate) fn window_republish_in_test() {
+    let Some(block) = WINDOW_REPUBLISH_IN_TEST.with(|arm| arm.take()) else {
+        return;
+    };
+    PUBLISHED.set(block);
+}
+
 /// Whether this span is one of the sampled ones ([`verify_rate`]): a hash of
 /// its address and length, so the sample is spread over the frame's spans
 /// and the same span is not always taken.
@@ -3050,10 +3375,247 @@ pub(crate) fn epoch_sample(start: usize, end: usize) -> bool {
     (n >> 24) as usize % verify_rate() == 0
 }
 
+/// Which of the two classes a refusal falls in: a note the journal made after
+/// the copy took the span (run92's), or a lapse of the answer's premise — the
+/// bits refused with no note anywhere: a block that stopped being published, or
+/// one that landed beside its guard and is still published (run96's). The leg
+/// is not in this name; the report's `published`/`beside`/`unpublished` fields
+/// say which it was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
+    Note,
+    Premise,
+}
+
+impl Class {
+    /// The class's name in a report (`class=premise`).
+    fn name(self) -> &'static str {
+        match self {
+            Class::Note => "note",
+            Class::Premise => "premise",
+        }
+    }
+}
+
+/// One [`Bits`] word as a read of it found it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Word {
+    /// Which word of the bits it is (`block / 64`).
+    pub index: usize,
+    pub bits: u64,
+}
+
+/// The last clear recorded at a block ([`CLEARED_SLOTS`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LastClear {
+    /// No clear has marked it.
+    None,
+    /// The slot holds another block's mark: this block's is unknown.
+    Unknown,
+    /// The site that last cleared it.
+    By(Why),
+}
+
+impl LastClear {
+    /// Its name in a report: the site's, or `unknown`, or `none`.
+    fn name(self) -> &'static str {
+        match self {
+            LastClear::None => "none",
+            LastClear::Unknown => "unknown",
+            LastClear::By(why) => why.name(),
+        }
+    }
+}
+
+/// The provenance of one `clean && !walk` refusal: what the loud line says
+/// beside `page` and `written_at`, and what a test of it reads.
+///
+/// The words are the ones the decision read (`nothing_new_in`'s `published()`),
+/// not a read made when the report is written. Between the walk and the report
+/// the next asking may publish the span again ([`publish`]), and a report that
+/// read the bits a second time would sometimes say nothing was wrong about a
+/// block that refused the walk. `beside` is `None` where the decision's
+/// short-circuit never reached it — `published()` asks `PUBLISHED` first and
+/// `BESIDE` only if that answered yes — and the report says so rather than
+/// pretending the word was read.
+///
+/// `read_at`/`window` are the note window's measure (T040): the asking counter
+/// as the clean answer was computed ([`asking_now`]), and the askings between
+/// that and the note — so a `class=note` line says whether it was the very next
+/// asking (`window=1`, the reader lost the journal's hand-off once) or a reader
+/// delayed across other threads' writing sections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EpochReport {
+    pub class: Class,
+    /// The span's blocks: `first..last`.
+    pub first: usize,
+    pub last: usize,
+    /// `light()` as the decision read it. False: neither word was read.
+    pub light: bool,
+    /// The `PUBLISHED` word the walk refused on (None: it did not refuse there,
+    /// or did not get that far).
+    pub published: Option<Word>,
+    /// The `BESIDE` word, when the decision reached it.
+    pub beside: Option<Word>,
+    /// The blocks of the word the walk refused on that have no `PUBLISHED` bit
+    /// (empty where the walk did not refuse there: there is no failing word to
+    /// read them from). For a span of more than one word, only that word's
+    /// blocks — the first word that was not all set.
+    pub unpublished: Vec<usize>,
+    /// The blocks of the `BESIDE` word it read that have a bit set (empty where
+    /// the decision's short-circuit never read it).
+    pub beside_blocks: Vec<usize>,
+    /// The one block to name, when exactly one block of the word it read failed
+    /// the predicate — on either leg: `unpublished` and `beside_blocks`
+    /// together. (A span wider than one word reports the first failing word
+    /// only, so a later word's blocks are not named.)
+    pub block: Option<usize>,
+    /// The last clear recorded at `block`, where one is named. It is the cause
+    /// only when the walk refused on `PUBLISHED`: a `BESIDE` leg refusal names
+    /// a block whose bit is still set, so its last clear is an older event and
+    /// the line says so by printing `beside_at_walk` beside it. (A clear of the
+    /// same block between the window and the line overwrites the slot, so this
+    /// is the last one recorded, not necessarily the one in the window.)
+    pub clear: LastClear,
+    /// The asking counter as it stood immediately after the clean answer was
+    /// computed ([`asking_now`], one relaxed load, taken there and carried here).
+    /// `Some` on every refusal this comparison reports: it is not the range's
+    /// take (`since`), which can be arbitrarily older than the answer.
+    pub read_at: Option<u64>,
+    /// How wide the two-read window was, in askings: the note's asking less
+    /// `read_at` ([`window_of`]). `Some` only where both are known — a named
+    /// note and a captured counter — so a `class=premise` line, which has no
+    /// note to measure from, carries `None` and prints `window=none`.
+    /// `window == 1` is the narrowest window there is: the note was the very
+    /// next asking, and the reader lost the journal's hand-off once; a larger
+    /// one is a reader delayed across other threads' writing sections
+    /// (run98 §6.2).
+    pub window: Option<u64>,
+}
+
+/// [`EpochReport::window`] from the note the comparison found and the asking
+/// counter it captured after the clean answer: `written_at - read_at`, or
+/// `None` where either is missing or the note's asking is not after the
+/// counter's (a note the read already held cannot make a window — it is the
+/// agreeing pair, not a refusal).
+fn window_of(note: Option<(usize, u64)>, read_at: Option<u64>) -> Option<u64> {
+    let (_, written_at) = note?;
+    written_at.checked_sub(read_at?)
+}
+
+/// The last site that cleared `block`'s [`PUBLISHED`] bit, as far as the marker
+/// can say: [`LastClear::None`] if no clear has marked the block,
+/// [`LastClear::Unknown`] if the slot holds another block's mark, and
+/// [`LastClear::By`] otherwise. Lock-free, and the caller's own thread may
+/// have written the mark it reads.
+pub(crate) fn last_clear(block: usize) -> LastClear {
+    let mark = CLEARED[block % CLEARED_SLOTS].load(std::sync::atomic::Ordering::Relaxed);
+    if mark == 0 {
+        return LastClear::None;
+    }
+    if (mark >> 8) as usize != block {
+        return LastClear::Unknown;
+    }
+    match Why::from_u8(mark as u8) {
+        Some(why) => LastClear::By(why),
+        // (A block in the word with no site of the table's in it: no clear of
+        // this process wrote that mark.)
+        None => LastClear::Unknown,
+    }
+}
+
+/// Test only: forget the marker at `block`'s slot, so that a fixture can read a
+/// block that no clear of *this test* has marked.
+///
+/// The table is process-global and every test that unguards real memory writes
+/// marks into it, so a fixture block's slot (`block % CLEARED_SLOTS`) may hold
+/// another test's mark by the time it is read. Zeroing the one slot the fixture
+/// uses changes nothing a production path reads: no clear makes a zero mark,
+/// and `last_clear` answers it as [`LastClear::None`] either way.
+#[cfg(test)]
+pub(crate) fn forget_clear(block: usize) {
+    CLEARED[block % CLEARED_SLOTS].store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The report the last refusal on this thread made ([`epoch_compare`]), for
+    /// a test of it.
+    static LAST_REPORT: std::cell::RefCell<Option<EpochReport>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test only: the [`EpochReport`] the last `clean && !walk` comparison on this
+/// thread made.
+#[cfg(test)]
+pub(crate) fn epoch_report_in_test() -> Option<EpochReport> {
+    LAST_REPORT.with(|report| report.borrow().clone())
+}
+
+/// The blocks of `[first, last)` that lie in `word` and whose bit is `set`.
+fn blocks_of(first: usize, last: usize, word: Word, set: bool) -> Vec<usize> {
+    let lo = first.max(word.index * 64);
+    let hi = last.min((word.index + 1) * 64);
+    let want = u64::from(set);
+    (lo..hi).filter(|&block| (word.bits >> (block % 64)) & 1 == want).collect()
+}
+
+/// The report of one `clean && !walk` refusal: the words its decision read
+/// (taken from [`Words`], and never read again), the blocks of the span those
+/// words say failed, the one block to name, the last clear recorded at it, the
+/// class the journal's own note — or its absence — gives the event, and the
+/// asking counter the clean answer was computed at (`read_at`) with the width of
+/// the window that follows from it.
+fn epoch_report(start: usize, end: usize, note: Option<(usize, u64)>, read_at: u64) -> EpochReport {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // (The capture of this span, or none: a capture of another span is not this
+    // report's evidence. `light` is the switch as it stands, which one
+    // `OnceLock` fixes for the run.)
+    let (light, published, beside) = match READ_WORDS.with(|words| words.take()) {
+        Some(words) if words.first == first && words.last == last => (words.light, words.published, words.beside),
+        _ => (light(), None, None),
+    };
+    let unpublished = published.map_or_else(Vec::new, |word| blocks_of(first, last, word, false));
+    let beside_blocks = beside.map_or_else(Vec::new, |word| blocks_of(first, last, word, true));
+    let block = match (unpublished.as_slice(), beside_blocks.as_slice()) {
+        ([one], []) | ([], [one]) => Some(*one),
+        _ => None,
+    };
+    // (The counter the clean answer was computed at, as `epoch_clean_at` took it:
+    // one relaxed load, before this comparison's own work. `window` is the one
+    // thing derived from it, and only where the journal gave a note to measure
+    // to.)
+    let read_at = Some(read_at);
+    EpochReport {
+        class: match note {
+            Some(_) => Class::Note,
+            None => Class::Premise,
+        },
+        first,
+        last,
+        light,
+        published,
+        beside,
+        unpublished,
+        beside_blocks,
+        block,
+        clear: block.map_or(LastClear::None, last_clear),
+        read_at,
+        window: window_of(note, read_at),
+    }
+}
+
 /// The span `[start, end)` of copy `id` was answered `clean` by the summary
-/// and `walk` by the full [`nothing_new`]: compared, counted, and said
-/// loudly if the summary answered clean and the walk did not.
-pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, walk: bool, id: u64) {
+/// and `walk` by the full [`nothing_new`]: compared, counted, and said loudly
+/// if the summary answered clean and the walk did not.
+///
+/// The line names the class of the refusal — a note in the journal
+/// (`class=note`) or a lapse of the premise with no note anywhere
+/// (`class=premise`) — the block that failed, the last clear the marker
+/// recorded there, and how wide the two-read window was (`read_at`, the counter
+/// the clean answer was computed at, and `window`, the note's asking less it);
+/// the words it names are the ones the walk read ([`epoch_report`]), never a
+/// read of its own.
+pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, read_at: u64, clean: bool, walk: bool, id: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     EPOCH[2].fetch_add(1, Relaxed);
     EPOCH[3].fetch_add((end - start) as u64, Relaxed);
@@ -3061,18 +3623,61 @@ pub(crate) fn epoch_compare(start: usize, end: usize, since: u64, clean: bool, w
         EPOCH[4].fetch_add(1, Relaxed);
         let all = EPOCH[6].fetch_add(1, Relaxed) + 1;
         // Loudly: every one of the first 64, then one in a power of two.
-        if all <= 64 || all.is_power_of_two() {
-            let (page, at) = journal()
-                .first_write_after(start, end, since)
-                .unwrap_or((0, 0));
+        // (Tests: every one, so a test's report does not depend on how many
+        // the suite has counted before it.)
+        if all <= 64 || all.is_power_of_two() || cfg!(test) {
+            // (One read of the journal, the one this line has always made: the
+            // note it finds, or none. `written_at = 0` is neither a page nor a
+            // time — askings start at 1 — so a report of `class=premise` says
+            // the span had no note at all.)
+            let note = journal().first_write_after(start, end, since);
+            let (page, at) = note.unwrap_or((0, 0));
+            let report = epoch_report(start, end, note, read_at);
+            let block = report
+                .block
+                .map_or_else(|| "none".to_string(), |block| format!("{:#x}", block * BLOCK));
+            let published_at_walk = match report.published {
+                Some(word) => format!("{:#x}@{:#x}", word.bits, word.index),
+                None => "none".to_string(),
+            };
+            let beside_at_walk = match report.beside {
+                Some(word) => format!("{:#x}@{:#x}", word.bits, word.index),
+                None => "not-read".to_string(),
+            };
+            // (The note's asking less the counter's: the askings the reader let
+            // through. `none` where there is no note to measure to — a premise
+            // lapse — because a zero would read as a window of no askings.)
+            let window = report
+                .window
+                .map_or_else(|| "none".to_string(), |askings| askings.to_string());
             tracing::error!(
                 id,
                 span = format_args!("{start:#x}..{end:#x}"),
                 since,
                 page = format_args!("{:#x}", page * PAGE),
                 written_at = at,
-                "a refresh's whole-span answer said nothing was written since the copy took it, and walking its pages found a write: the clean answer is withheld and the ordinary copy is taken (VICTORY_EPOCH_VERIFY=1)"
+                read_at,
+                window = window.as_str(),
+                class = report.class.name(),
+                block = block.as_str(),
+                blocks = report.last - report.first,
+                unpublished = report.unpublished.len(),
+                beside = report.beside_blocks.len(),
+                published_at_walk = published_at_walk.as_str(),
+                beside_at_walk = beside_at_walk.as_str(),
+                clear = report.clear.name(),
+                "a refresh's whole-span answer said nothing was written since the copy took it, and its own walk \
+                 disagreed: the clean answer is withheld and the ordinary copy is taken. `class=note` is a note the \
+                 journal had (`page`/`written_at`); `class=premise` is no note anywhere — a block that stopped being \
+                 published, or one that landed beside its guard and is still published (`published_at_walk` and \
+                 `beside_at_walk` say which), which no journal read can explain. The line names that block and the \
+                 last clear recorded there. `read_at` is the asking counter as the clean answer was computed and \
+                 `window` the askings to the note (`written_at - read_at`): 1 is the very next asking — the reader \
+                 lost the journal's hand-off once — and more is a reader delayed across other threads' sections \
+                 (VICTORY_EPOCH_VERIFY=1)"
             );
+            #[cfg(test)]
+            LAST_REPORT.with(|slot| *slot.borrow_mut() = Some(report));
         }
     } else if walk && !clean {
         EPOCH[5].fetch_add(1, Relaxed);
@@ -3136,8 +3741,8 @@ pub(crate) fn epoch_line(frames: f64) -> String {
     format!(
         "{:.0} spans answered clean ({:.1} MB), {:.1} whole-span verifications over {:.1} MB, {:.1} \
          collection verifications over {:.1} MB; disagreements {:.1} a frame, {} since the start (an \
-         answer omitted a write the journal had); misses {:.1} a frame, {} since the start (an answer \
-         said more was written than the journal had)",
+         answer withheld: the journal had a note, or a block stopped being published or became beside); \
+         misses {:.1} a frame, {} since the start (an answer said more was written than the journal had)",
         of(0),
         of(1) / 1e6,
         of(2),
@@ -4088,7 +4693,7 @@ impl Drop for Held {
             self.protected.remove(block);
             self.clean.remove(block);
             alias_forgotten(self, block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::HeldDropped);
             PROTECTED.clear(block);
         }
         let _ = GUARDS_HELD.try_with(|h| h.set(None));
@@ -5143,7 +5748,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     // change with no fault to tell the journal — a page it
                     // answered "nothing new" for would keep the bytes from
                     // before the write.)
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::ApplyRuns);
                     back.push(block);
                 }
             }
@@ -5433,7 +6038,7 @@ fn unguard_blocks(blocks: &[usize]) {
         for &block in &group {
             g.protected.remove(block);
             g.clean.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Unguard);
         }
         // ([`make_writable`] counts its own time, which the asks line prints
         // as changing protections.) Its answer is the group's — one bool for
@@ -5456,7 +6061,7 @@ fn unguard_blocks(blocks: &[usize]) {
                 // exact — read-only, no entry, no bit, the page shown once,
                 // which is the provenance [`desynced_block`] asks.)
                 g.clean.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::UnguardRefused);
                 g.desynced.insert(block);
             }
         }
@@ -5867,7 +6472,15 @@ fn writable_run(from: usize, to: usize) -> bool {
 /// clean no longer, whether they are opened as well ([`open_one_view`]) or
 /// not.
 fn open(at: usize, end: usize) -> usize {
-    open_fault(at, end, None, false).0
+    open_fault(at, end, None, false, None).0
+}
+
+/// [`open`] with one attempt's read recorded in `seen` — the capture of T042,
+/// asked for by [`came_back`]'s give-back alone. `seen` is filled at the locked
+/// read `open_fault` already takes ([`Attempt`], [`Snapshot`]) and with the two
+/// answers the `here` return drops.
+fn open_seen(at: usize, end: usize, seen: &mut Seen) -> usize {
+    open_fault(at, end, None, false, Some(seen)).0
 }
 
 /// [`open`]; `fault`: the block a write of the title's faulted on, noted
@@ -5888,6 +6501,12 @@ fn open(at: usize, end: usize) -> usize {
 /// back is taken again: the copy paths go on with the part of a range that is
 /// open (`read_sparse`, `read_pieces`).
 ///
+/// `seen`: one attempt's read and answers (T042), filled only for the
+/// one-block range [`came_back`] asks about, at the shard lock this function
+/// already takes and **before** the open below removes `clean`/`protected` or a
+/// refusal records `desynced` — so the memberships are what the attempt found.
+/// Every other caller passes `None`, and nothing about the open changes.
+///
 /// Two steps for each part of the range, one shard's lock at a time: every
 /// view of the pages opened there is told its bytes change (its `clean` taken
 /// from its own shard's state, whether that is this shard or another), and
@@ -5900,11 +6519,20 @@ fn open(at: usize, end: usize) -> usize {
 /// opened and not yet told does not rest, so the next asking guards it again
 /// and the title faults on it once more (run25's guard faults, +95 % on a
 /// +40 % workload).
-fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usize, bool, Vec<(usize, usize, usize)>, bool) {
+fn open_fault(
+    at: usize,
+    end: usize,
+    fault: Option<usize>,
+    kernel: bool,
+    mut seen: Option<&mut Seen>,
+) -> (usize, bool, Vec<(usize, usize, usize)>, bool) {
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return (0, false, Vec::new(), false);
     }
+    // (T042: the one block an attempt is of. `came_back` asks `open(at, at + 1)`
+    // with no `fault`, so the range — not the fault argument — is what fixes it.)
+    let captured = at / BLOCK;
     let one = open_one_view();
     // Only an unbookmarked title fault needs the alias census. Read its own
     // protection and recovery record in ONE shard-lock pass; a recorded fault
@@ -5938,6 +6566,20 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
         let (mine, mut told) = {
             let g = Guards::lock(shard);
             let mine: Vec<usize> = g.protected.range(from..to).collect();
+            // (T042: what this attempt's read found, in the same lock and
+            // before anything below takes the entry or `clean` out and before a
+            // refusal records `desynced`. `known` is true: the lock is held.)
+            if let Some(seen) = seen.as_deref_mut()
+                && (from..to).contains(&captured)
+            {
+                seen.attempt.entry = mine.contains(&captured);
+                seen.attempt.desynced = g.desynced.contains(&captured);
+                seen.snapshot = Snapshot {
+                    marks: Marks::of(&g, captured),
+                    watched: watched(captured),
+                    in_flight: IN_FLIGHT.any(captured, captured + 1),
+                };
+            }
             let mut told = mine.clone();
             for block in g.aliased.range(from..to) {
                 for other in crate::inplace::pages_of(block * BLOCK) {
@@ -5965,7 +6607,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             let mut g = Guards::lock(shard_of_block);
             for block in group {
                 g.clean.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::FaultTold);
                 if !one {
                     alias_forgotten(&mut g, block);
                 }
@@ -6014,7 +6656,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                 g.protected.remove(block);
                 g.clean.remove(block);
                 alias_forgotten(&mut g, block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::FaultOpened);
                 // (A title's write opening a block a protection call is over:
                 // when that call lands the block is read-only again with no
                 // bit or entry of ours, and the write after it is the
@@ -6075,7 +6717,7 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::FaultKernel);
                 }
             }
             g.kernel.push((from, to));
@@ -6101,6 +6743,12 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
                 faulted = true;
             }
         }
+    }
+    // (T042: what this attempt asked. `here` is 0 or 1 for the one-block range
+    // `came_back` asks about — a multi-block range is no attempt's.)
+    if let Some(seen) = seen.as_deref_mut() {
+        seen.attempt.opened = u8::from(here != 0);
+        seen.attempt.refused = refused_any;
     }
     (here, faulted, kernel_noted, refused_any)
 }
@@ -6139,7 +6787,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // ([`open_fault`] gives the range's write access back, takes the census'
     // guards off and notes the parts as the kernel's, one part at a time and
     // each in one step under its shard's lock.)
-    let (_, _, noted, _) = open_fault(at, at.saturating_add(len), None, len != 0);
+    let (_, _, noted, _) = open_fault(at, at.saturating_add(len), None, len != 0, None);
     crate::descriptor::host::remapped(at, len);
     KernelWrite(noted)
 }
@@ -6316,7 +6964,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         let mut g = Guards::lock(shard);
         for block in group {
             g.clean.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Splitting);
         }
     }
     open(at, at.saturating_add(len));
@@ -6450,6 +7098,11 @@ pub(crate) fn changes() -> u64 {
 pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> bool {
     let mut since = since;
     for _ in 0..4 {
+        // (Tests only: what another thread finished between two attempts — a
+        // change of mapping and, if the test asked, a re-guard of the block —
+        // [`seams::between_attempts`]. Nothing is armed in a run.)
+        #[cfg(test)]
+        seams::between_attempts();
         let now = change_done();
         if now == since {
             return false;
@@ -6519,23 +7172,53 @@ pub fn remap_retries() -> u64 {
 /// ("reserved, never committed", or read-only for the moment between our
 /// forgetting a guarded block and its unmapping). It waits here instead.
 /// Memory that is not there with no change under way is not waited for.
-fn came_back(at: usize, write: bool) -> bool {
+///
+/// `tail`: T042's capture of what the attempts answered, filled only when the
+/// answer is `false` and only for the tail's own call; the read path passes
+/// `None` and is unchanged.
+fn came_back(at: usize, write: bool, tail: Option<&mut Tail>) -> bool {
+    let mut tail = tail;
     // A fault of the thread that is changing the mapping is its own:
     // waiting for the change to be over would be waiting for itself.
     if CHANGING.try_with(|c| c.get().0).unwrap_or(true) {
+        // (T042: no read was made, so there are no marks to print — only why.)
+        if let Some(tail) = tail.as_deref_mut() {
+            *tail = Tail::NotOpened;
+        }
         return false;
     }
-    let there = || {
+    // (T042: one slot per attempt — this first open and the wait's four — and
+    // the last read's snapshot. Fixed size, no allocation, nothing appended.)
+    let mut attempts = [Attempt::default(); ATTEMPTS];
+    let mut made = 0u8;
+    let mut last = Snapshot::default();
+    let mut seen = Seen::default();
+    let mut there = || {
         if !write {
             return readable_view(at);
         }
         // (A refresh may have guarded the page that came back.)
-        open(at, at + 1) != 0 || writable(at)
+        seen.attempt = Attempt::default();
+        let opened = open_seen(at, at + 1, &mut seen);
+        last = seen.snapshot;
+        if let Some(slot) = attempts.get_mut(usize::from(made)) {
+            *slot = seen.attempt;
+        }
+        made = made.saturating_add(1);
+        opened != 0 || writable(at)
     };
     let before = changes();
-    if there() || again_after_change(before, there) {
+    if there() || again_after_change(before, &mut there) {
         MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
+    }
+    if let Some(tail) = tail.as_deref_mut() {
+        // (T042: the bound is the only way five attempts are made — one that
+        // came back would have returned above — so `Four` is exactly "the wait
+        // spent its four tries" and every shorter list stopped for want of a
+        // change.)
+        let ended = if usize::from(made) == ATTEMPTS { Ended::Four } else { Ended::NoChange };
+        *tail = Tail::Opened { made, ended, attempts, marks_at: last };
     }
     false
 }
@@ -6729,7 +7412,7 @@ fn title_memory_unmapping_with_census(at: usize, len: usize, forget_views: bool)
         for &block in whole.iter().filter(|block| (from..to).contains(*block)) {
             g.protected.remove(block);
             g.clean.remove(block);
-            PUBLISHED.clear(block);
+            unpublish(block, Why::Unmapping);
             PROTECTED.clear(block);
             g.desynced.remove(&block);
         }
@@ -6858,7 +7541,7 @@ pub fn title_memory_regrouped(at: usize, len: usize, section: usize, offset: u64
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::Regrouped);
                 }
             }
             let blocks: Vec<usize> = g.protected.range(first..last).collect();
@@ -6943,7 +7626,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         for block in absent {
             g.absent.remove(block);
             if g.held.remove(block) {
-                PUBLISHED.clear(block);
+                unpublish(block, Why::Freed);
             }
         }
         let foreign: Vec<usize> = g.foreign.range(from..to).copied().collect();
@@ -7079,7 +7762,7 @@ fn title_memory_changed_with_census(at: usize, len: usize, forget_views: bool) {
         for block in absent {
             g.absent.remove(block);
             if g.held.remove(block) {
-                PUBLISHED.clear(block);
+                unpublish(block, Why::Changed);
             }
         }
         let foreign: Vec<usize> = g.foreign.range(from..to).copied().collect();
@@ -7105,8 +7788,7 @@ pub(crate) fn install() {
     let _ = watched_range();
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-        EXCEPTION_POINTERS,
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
@@ -7150,11 +7832,16 @@ pub(crate) fn install() {
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                     && r.NumberParameters >= 2
                     && r.ExceptionInformation[0] == READ
-                    && came_back(r.ExceptionInformation[1], false) =>
+                    && came_back(r.ExceptionInformation[1], false, None) =>
                 {
                     EXCEPTION_CONTINUE_EXECUTION
                 }
-                None => EXCEPTION_CONTINUE_SEARCH,
+                None => {
+                    // (An exception that carried no address is recorded as `at = 0`: the gate
+                    // says what it was, and there is nothing else to say of where.)
+                    let at = if r.NumberParameters >= 2 { r.ExceptionInformation[1] } else { 0 };
+                    terminal_decline(at, at / BLOCK, Gate::NotWrite, 0, 0, false, Tail::NotRun, GiveBack::None, GiveBack::None)
+                }
             };
         }
         let at = r.ExceptionInformation[1];
@@ -7170,7 +7857,7 @@ pub(crate) fn install() {
             return match ours {
                 _ if !PROTECTED.any(block, block + 1) && writable(at) => EXCEPTION_CONTINUE_EXECUTION,
                 Some(exit) => fail(exit),
-                None => EXCEPTION_CONTINUE_SEARCH,
+                None => terminal_decline(at, block, Gate::UnderLock, 0, 0, false, Tail::NotRun, GiveBack::None, GiveBack::None),
             };
         }
         if ours.is_none()
@@ -7184,7 +7871,20 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
+        // (The pass a decline was decided on — 3 when all three ran and opened
+        // nothing, the pass it broke on otherwise — and what the last open of
+        // them brought back and refused. The record's, no decision's: nothing
+        // below reads either to choose.)
+        let mut passes = 0u8;
+        let (mut opened_last, mut refused_last) = (0usize, false);
+        // (T042: the tail's capture — filled by `came_back` and the two
+        // post-loop branches, read only by the record at the return. Nothing
+        // below reads either to choose.)
+        let mut came = Tail::default();
+        let mut offlock = GiveBack::None;
+        let mut fallback = GiveBack::None;
         for _ in 0..3 {
+            passes += 1;
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
@@ -7200,7 +7900,9 @@ pub(crate) fn install() {
             // guards to end a change. [`open`] holds a shard's lock only for
             // its lookups, and asks Windows with none held.)
             let mapping_before = changes();
-            let (opened, noted, _, refused) = open_fault(at, at + 1, Some(block), false);
+            let (opened, noted, _, refused) = open_fault(at, at + 1, Some(block), false, None);
+            opened_last = opened;
+            refused_last = refused;
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
             // (After the write access is back, and after the fault's own time
@@ -7225,7 +7927,19 @@ pub(crate) fn install() {
                     if moved && came_back_with_record(block) {
                         return EXCEPTION_CONTINUE_EXECUTION;
                     }
-                    return EXCEPTION_CONTINUE_SEARCH;
+                    return terminal_decline(
+                        at,
+                        block,
+                        Gate::EveryViewRefused,
+                        passes,
+                        opened,
+                        refused,
+                        // (T042: neither post-loop branch has run; the capture is
+                        // the tail's and this return is before it.)
+                        Tail::NotRun,
+                        GiveBack::None,
+                        GiveBack::None,
+                    );
                 }
                 if opened == 0 {
                     journal_write(at, journaled);
@@ -7301,8 +8015,12 @@ pub(crate) fn install() {
                 // did not get its write access back faults here again. Its
                 // success clears the bit, as before.)
                 if make_writable(&[block]) {
+                    // (T042: `offlock = GiveBack::Back` would be dead — the
+                    // store goes on and no record follows, which is why a
+                    // record that ever printed `back` is the capture being
+                    // wrong, not a run shape.)
                     g.clean.remove(block);
-                    PUBLISHED.clear(block);
+                    unpublish(block, Why::OffLockResumed);
                     g.desynced.remove(&block);
                     #[cfg(feature = "diagnostics")]
                     crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
@@ -7322,8 +8040,10 @@ pub(crate) fn install() {
                 // recovery refused. Nothing of the page is left clean or
                 // published for a copy to trust.)
                 g.clean.remove(block);
-                PUBLISHED.clear(block);
+                unpublish(block, Why::OffLockRefused);
                 g.desynced.insert(block);
+                // (T042: tried and refused — the bit went with the attempt.)
+                offlock = GiveBack::Refused;
             }
         }
         // (What an open in a protection call's window left, with no bit of ours
@@ -7348,14 +8068,21 @@ pub(crate) fn install() {
             if one_view || every_view {
                 // (The give-back first: the store goes on only onto a page that
                 // is writable, and nothing is noted as opened unless it is.)
-                if one_view && make_writable(&[block]) {
-                    g.clean.remove(block);
-                    PUBLISHED.clear(block);
-                    g.desynced.remove(&block);
-                    g.opened(block);
-                    #[cfg(feature = "diagnostics")]
-                    crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
-                    return EXCEPTION_CONTINUE_EXECUTION;
+                if one_view {
+                    if make_writable(&[block]) {
+                        // (As above: `fallback = GiveBack::Back` would be dead
+                        // — the store goes on and no record follows.)
+                        g.clean.remove(block);
+                        unpublish(block, Why::DesyncedFallback);
+                        g.desynced.remove(&block);
+                        g.opened(block);
+                        #[cfg(feature = "diagnostics")]
+                        crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    // (T042: tried and refused — the record it leaves is
+                    // `open_fault`'s, and the store below is declined.)
+                    fallback = GiveBack::Refused;
                 }
                 if every_view {
                     // (No shard's lock held while the step takes its own.)
@@ -7370,7 +8097,20 @@ pub(crate) fn install() {
                     // trusted; every view that did not come back is recorded,
                     // so its own next fault is this handler's, and none of them
                     // is left clean.)
-                    return EXCEPTION_CONTINUE_SEARCH;
+                    // (T042: the all-view repair's refusal is what the gate
+                    // names; `fallback` is the one-view give-back's word and
+                    // this return never made it — so it prints `none`.)
+                    return terminal_decline(
+                        at,
+                        block,
+                        Gate::FallbackRefused,
+                        passes,
+                        opened_last,
+                        refused_last,
+                        Tail::NotRun,
+                        offlock,
+                        fallback,
+                    );
                 }
             }
         }
@@ -7379,8 +8119,10 @@ pub(crate) fn install() {
         }
         match ours {
             Some(exit) => fail(exit),
-            None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
-            None => EXCEPTION_CONTINUE_SEARCH,
+            None if came_back(at, true, Some(&mut came)) => EXCEPTION_CONTINUE_EXECUTION,
+            // (After `came_back`'s answer: what the record reads is the state at the return, and a
+            // `came_back` that opened the block is no decline at all.)
+            None => terminal_decline(at, block, Gate::Tail, passes, opened_last, refused_last, came, offlock, fallback),
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -7400,6 +8142,509 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+// ---------------------------------------------------------------------------
+// T041 — the record of a write the guards decline.
+//
+// A `Fault` record exists only for a store the guards *took*: `on_write` notes
+// it inside `if opened != 0`, and a decline writes nothing at all
+// ([`crate::faultbook`], run99's dig §6). So a run that ends in one of
+// `on_write`'s `EXCEPTION_CONTINUE_SEARCH` returns ends with no record of which
+// return it was — run99's fatal store did, 2.5 s after the fault book's window
+// closed, and the book would have written nothing even with the window open.
+//
+// This is the contract for that record: one per declined write, taken at the
+// return site, naming the gate and the state the decision saw. **Nothing calls
+// it yet** — the call sites are the next commit — so a test that drives a
+// decline and reads the record fails on the missing record, not on a type.
+//
+// The shape holds the constraints the call sites must keep: no guard or journal
+// lock (the shard's sets are read with a `try_lock` and answer `known = false`
+// when it is held — a fault may be on a thread that holds it), no change to any
+// decision, counter or protection, no dependence on the fault book's window (a
+// decline ends the process, so the record is kept unconditionally), and no
+// allocation on the fault's path beyond the record itself.
+// ---------------------------------------------------------------------------
+
+/// Which of `on_write`'s `EXCEPTION_CONTINUE_SEARCH` returns ended a store.
+///
+/// The return site, not the cause: causes that end at the same site are told
+/// apart by [`Terminal`]'s fields. run99's three candidates map onto them as
+/// (*unbookmarked fault* → `Tail` with `marks.known`, `!marks.desynced`,
+/// `!refused`; *refused give-back* → `EveryViewRefused` with `refused`;
+/// *given back but not at the fault's address* → `Tail` with `opened > 0` and
+/// `!writable`). `dig`'s "broke on an unwritable page" is not a return site —
+/// that `break` falls through to `Tail` — so it is `Tail` with `loops < 3` and
+/// `opened > 0`, not a gate of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Gate {
+    /// The tail: the last look opened nothing, and `came_back` found no
+    /// mapping change to wait for either.
+    Tail = 0,
+    /// A give-back of the open was refused and `open_every_view` could not open
+    /// every view of the page.
+    EveryViewRefused = 1,
+    /// The `desynced` fallback's all-view open could not open every view.
+    FallbackRefused = 2,
+    /// A fault on a thread that holds a shard's lock: nothing is opened there
+    /// (waiting for it would be waiting for itself).
+    UnderLock = 3,
+    /// Not a write the guards take: not an access violation, a read, or a write
+    /// whose mapping-change wait refused it.
+    NotWrite = 4,
+}
+
+impl Gate {
+    /// The word the record's line names it by, one per gate.
+    fn id(self) -> &'static str {
+        match self {
+            Gate::Tail => "tail",
+            Gate::EveryViewRefused => "every-view-refused",
+            Gate::FallbackRefused => "fallback-refused",
+            Gate::UnderLock => "under-lock",
+            Gate::NotWrite => "not-write",
+        }
+    }
+}
+
+/// The shard's sets for the block the fault was in, as the record read them.
+///
+/// `known` is false when the shard's lock was held elsewhere (or poisoned) when
+/// the record was taken: the record never waits for it, so the memberships are
+/// then unknown rather than false. A gate the record names with `known` false is
+/// one decided on a shard another thread was in, which is itself worth reading.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Marks {
+    pub(crate) known: bool,
+    pub(crate) protected: bool,
+    pub(crate) clean: bool,
+    pub(crate) absent: bool,
+    pub(crate) held: bool,
+    pub(crate) desynced: bool,
+    pub(crate) foreign: bool,
+    pub(crate) left_alone: bool,
+    pub(crate) aliased: bool,
+}
+
+/// One write the guards declined: the address and block of the fault, the gate
+/// it was declined at, and the state the decision saw.
+///
+/// `regions_all` and `regions_any` are [`regions_of`]'s two answers with nothing
+/// given back: `any` is "the block has a committed region of ours at all", and
+/// `all` is "every one of them is writable now". A block of the guards' that is
+/// read-only therefore reads `any = true, all = false`; one with nothing of ours
+/// in it reads `any = false`. `elsewhere` is the census's count of the block's
+/// pages shown at other addresses (`VICTORY_VIEW_GUARD=0`: always 0, the census
+/// is not consulted). `loops` is the ordinal (1-based) of the retry loop's pass
+/// the decline was decided on, and 3 when all three passes ran and opened
+/// nothing; it is 0 for the gates before the loop (`UnderLock`, `NotWrite`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Terminal {
+    pub(crate) at: usize,
+    pub(crate) block: usize,
+    pub(crate) gate: Gate,
+    pub(crate) loops: u8,
+    pub(crate) opened: usize,
+    pub(crate) refused: bool,
+    pub(crate) writable: bool,
+    pub(crate) bit: bool,
+    pub(crate) in_flight: bool,
+    pub(crate) marks: Marks,
+    pub(crate) regions_all: bool,
+    pub(crate) regions_any: bool,
+    pub(crate) elsewhere: usize,
+    pub(crate) changes: u64,
+    pub(crate) thread: u32,
+    /// What `came_back` answered, per attempt (T042). `NotRun` on every gate
+    /// that does not reach the tail's `came_back`; the tail's own capture is
+    /// `Opened` (or `NotOpened` for the thread changing the mapping).
+    pub(crate) came: Tail,
+    /// The off-lock rescue's give-back (T042): `none` on a record — a `back`
+    /// resumes the store, so a record that prints one is the capture being
+    /// wrong, not a run shape.
+    pub(crate) offlock: GiveBack,
+    /// The `desynced` fallback's give-back (T042), read as `offlock` is.
+    pub(crate) fallback: GiveBack,
+}
+
+impl Terminal {
+    /// The line the record ends up in: the gate first, then every field the
+    /// decision saw, so one line answers which return it was and what was true there.
+    /// `page` and `off` are the 4 KiB [`KERNEL_PAGE`] the write landed in and the offset
+    /// within it; `block` is the 64 KiB block the guards book (run99: page + 0xfe8, block + 0xffe8).
+    fn line(&self) -> String {
+        let marks = &self.marks;
+        format!(
+            "gate={} at={:#x} page={:#x} block={:#x} off={:#x} loops={} opened={} refused={} writable={} bit={} \
+             in-flight={} regions={}/{} elsewhere={} changes={} thread={} marks={{known={} protected={} clean={} \
+             absent={} held={} desynced={} foreign={} left-alone={} aliased={}}} {} offlock={} fallback={}",
+            self.gate.id(),
+            self.at,
+            // (`PAGE` here is the 64 KiB block, and the block has a field of its own: the page is the 4 KiB one.)
+            self.at & !(KERNEL_PAGE - 1),
+            self.block,
+            self.at & (KERNEL_PAGE - 1),
+            self.loops,
+            self.opened,
+            self.refused,
+            self.writable,
+            self.bit,
+            self.in_flight,
+            self.regions_all,
+            self.regions_any,
+            self.elsewhere,
+            self.changes,
+            self.thread,
+            marks.known,
+            marks.protected,
+            marks.clean,
+            marks.absent,
+            marks.held,
+            marks.desynced,
+            marks.foreign,
+            marks.left_alone,
+            marks.aliased,
+            self.came.summary(),
+            self.offlock.id(),
+            self.fallback.id(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T042 — what `came_back` answered, one attempt at a time.
+//
+// At `gate=tail` the dispatch's last act is `came_back(at, true)`, and it makes
+// one to five opens (run100's dig §5, §10). Each of them throws its answer away:
+// `open` keeps `open_fault`'s `here` and drops `refused_any`, and nothing keeps
+// which attempt held the block's entry or which one found the refusal's record.
+// The record then says only `gate=tail`, so no antecedent family is excluded.
+//
+// This is the capture: fixed size, no allocation, no new lock, no wait, no
+// state, and no decision. The attempt is read inside the shard lock
+// `open_fault` already holds, **before** the open removes `clean`/`protected`
+// and before a refusal records `desynced` — so the memberships are what the
+// attempt *found*, not what it left. `open_fault` fills one [`Seen`] per call
+// (only where `came_back` asks, through [`open_seen`]), `came_back` copies it
+// into its `[Attempt; 5]`, and `terminal_decline` copies the whole thing into
+// the record — which writes no line unless the store was declined.
+// ---------------------------------------------------------------------------
+
+/// One `open` of `came_back`'s: `at..at + 1`, one block.
+///
+/// On a record an attempt is either `refused` (its own entry was there and the
+/// give-back Windows answered no to) or `none` (no entry, so nothing was asked):
+/// `entry` with neither is the entailment broken, and `opened` is printed beside
+/// them so a broken one shows as a contradiction rather than as a plausible line.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    /// `g.protected.contains(block)` at this attempt's locked read — the same
+    /// bit `Marks::protected` carries for that read, kept per attempt because
+    /// the marks themselves are kept for the last one only.
+    pub(crate) entry: bool,
+    /// `g.desynced.contains(&block)` at the same read.
+    pub(crate) desynced: bool,
+    /// `open_fault`'s `here`: 0 or 1 for a one-block range.
+    pub(crate) opened: u8,
+    /// `open_fault`'s `refused_any`, which `open` discards.
+    pub(crate) refused: bool,
+}
+
+/// `Marks`, plus the two predicates the desynced fallback reads that `Marks`
+/// lacks ([`desynced_block`]'s `watched` and `IN_FLIGHT`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub(crate) marks: Marks,
+    pub(crate) watched: bool,
+    pub(crate) in_flight: bool,
+}
+
+/// One attempt's own locked read and what it asked: [`open_fault`] fills it
+/// where it already holds the shard's lock, and [`came_back`] copies the slot
+/// out once the open has returned. Nothing else reads it, and no length is
+/// dynamic: it is the one slot `came_back` reuses for every attempt.
+#[derive(Clone, Copy, Default, Debug)]
+struct Seen {
+    attempt: Attempt,
+    snapshot: Snapshot,
+}
+
+/// `came_back`'s `open`, once per call: the first, and `again_after_change`'s four.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const ATTEMPTS: usize = 5;
+
+/// Why `again_after_change` stopped: no new change of mapping to wait for, or
+/// its four tries spent.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// `change_done() == since`: the pages were not away for a change.
+    #[default]
+    NoChange,
+    /// Four changes, four more attempts, and still nothing: the bound, not the
+    /// absence of a change, is what ended it.
+    Four,
+}
+
+impl Ended {
+    fn id(self) -> &'static str {
+        match self {
+            Ended::NoChange => "no-change",
+            Ended::Four => "four-tries",
+        }
+    }
+}
+
+/// What `came_back` answered: the attempts it made (or why it read none).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum Tail {
+    /// A gate that never reaches the tail's `came_back`: `n/a(gate)`.
+    #[default]
+    NotRun,
+    /// This thread is the one changing the mapping (`CHANGING`): `there()` never
+    /// ran, so there was no read and there are no marks.
+    NotOpened,
+    Opened {
+        /// The attempts made, 1 to [`ATTEMPTS`].
+        made: u8,
+        ended: Ended,
+        attempts: [Attempt; ATTEMPTS],
+        /// The last attempt's read, labelled with its ordinal: the marks, and
+        /// the two fallback predicates, of the state the last open found.
+        marks_at: Snapshot,
+    },
+}
+
+impl Tail {
+    /// The capture's words on the record's line. `n/a(gate)` where no
+    /// `came_back` ran, `not-opened(changing)` where none was read, and
+    /// otherwise the attempts over the bound, why the wait stopped, what each
+    /// attempt saw and asked, and the last read's state.
+    fn summary(&self) -> String {
+        let Tail::Opened { made, ended, attempts, marks_at } = self else {
+            return match self {
+                Tail::NotRun => "came_back=n/a(gate)".to_owned(),
+                _ => "came_back=not-opened(changing)".to_owned(),
+            };
+        };
+        let mut line = format!("came_back={made}/{ATTEMPTS} ended={}", ended.id());
+        line.push_str(" attempts=");
+        for (ordinal, attempt) in attempts.iter().take(usize::from(*made)).enumerate() {
+            line.push_str(&format!(
+                "[{}:{} entry={} desynced={}]",
+                ordinal + 1,
+                if attempt.refused { "refused" } else { "none" },
+                u8::from(attempt.entry),
+                u8::from(attempt.desynced),
+            ));
+        }
+        line.push_str(" came_opened=");
+        for (ordinal, attempt) in attempts.iter().take(usize::from(*made)).enumerate() {
+            if ordinal != 0 {
+                line.push(',');
+            }
+            line.push_str(&attempt.opened.to_string());
+        }
+        let marks = marks_at.marks;
+        line.push_str(&format!(
+            " marks_at={made}{{known={} protected={} clean={} absent={} held={} desynced={} foreign={} left-alone={} aliased={} \
+             watched={} in-flight={}}}",
+            marks.known,
+            marks.protected,
+            marks.clean,
+            marks.absent,
+            marks.held,
+            marks.desynced,
+            marks.foreign,
+            marks.left_alone,
+            marks.aliased,
+            marks_at.watched,
+            marks_at.in_flight,
+        ));
+        line
+    }
+}
+
+/// One post-loop give-back of the handler's: the off-lock rescue's or the
+/// `desynced` fallback's.
+///
+/// On a record only `None` and `Refused` are reachable — a `Back` resumes the
+/// store, so a line that prints one is the capture being wrong. `Back` is kept
+/// for that: the word exists so a broken capture shows as `back` rather than as
+/// a plausible `none`, and nothing constructs it.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum GiveBack {
+    /// Not tried, or the branch's condition was not met.
+    #[default]
+    None,
+    /// Tried and the write access came back: the store went on.
+    Back,
+    /// Tried and Windows refused: the bit is gone and `desynced` was recorded.
+    Refused,
+}
+
+impl GiveBack {
+    fn id(self) -> &'static str {
+        match self {
+            GiveBack::None => "none",
+            GiveBack::Back => "back",
+            GiveBack::Refused => "refused",
+        }
+    }
+}
+
+impl Marks {
+    /// The memberships of `block` in `g`, as every record reads them. `known` is
+    /// the caller's: false only where a shard could not be read at all
+    /// ([`marks_of`]), never for a shard whose lock it holds ([`Snapshot`] of an
+    /// attempt, T042).
+    fn of(g: &Guards, block: usize) -> Marks {
+        Marks {
+            known: true,
+            protected: g.protected.contains(block),
+            clean: g.clean.contains(block),
+            absent: g.absent.contains(block),
+            held: g.held.contains(block),
+            desynced: g.desynced.contains(&block),
+            foreign: g.foreign.contains(&block),
+            left_alone: g.left_alone(block),
+            aliased: g.aliased.contains(block),
+        }
+    }
+}
+
+/// The shard's sets for `block`, read without waiting: the lock is tried, and a
+/// shard another thread is in answers `known = false` rather than being waited
+/// for. Nothing is inserted, removed or noted, and no `Held` is made — its end
+/// does work of its own.
+fn marks_of(block: usize) -> Marks {
+    let Ok(g) = GUARDS[shard_of(block)].try_lock() else {
+        return Marks::default();
+    };
+    Marks::of(&g, block)
+}
+
+/// The record of a write at `at` (block `at / BLOCK`) that `on_write` declined
+/// at `gate`, after `loops` passes of its retry loop, with `opened` blocks of the
+/// last open brought back and `refused` whether it refused one of its range.
+///
+/// Reads the state and decides nothing: it takes no guard lock ([`marks_of`]
+/// tries and says so — and a fault on a thread *inside* the guards reads none of
+/// their sets at all, so `under-lock` records `known = false` by construction),
+/// no journal lock, and the census's read lock only where `open_fault`'s alias
+/// census already reads it on a fault (`pages_of`, `shown_elsewhere`). It changes
+/// no protection, no counter and no decision, and the record it keeps is kept for
+/// the thread to hand out, not for a window.
+fn terminal_at(
+    at: usize,
+    block: usize,
+    gate: Gate,
+    loops: u8,
+    opened: usize,
+    refused: bool,
+    came: Tail,
+    offlock: GiveBack,
+    fallback: GiveBack,
+) -> Terminal {
+    let regions = regions_of(block, false);
+    let terminal = Terminal {
+        at,
+        block,
+        gate,
+        loops,
+        opened,
+        refused,
+        writable: writable(at),
+        bit: PROTECTED.any(block, block + 1),
+        in_flight: IN_FLIGHT.any(block, block + 1),
+        marks: if gate == Gate::UnderLock { Marks::default() } else { marks_of(block) },
+        regions_all: regions.all,
+        regions_any: regions.any,
+        elsewhere: elsewhere(block * BLOCK, BLOCK).len(),
+        changes: changes(),
+        // SAFETY: a question about this thread.
+        thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+        // (T042: what the handler's own work answered, passed in as it stood at
+        // the return — `NotRun`/`None` on every gate that reached neither.)
+        came,
+        offlock,
+        fallback,
+    };
+    keep_terminal(&terminal);
+    terminal
+}
+
+/// [`terminal_at`], its line printed, and the handler's answer: a call site reads
+/// `return terminal_decline(...)` and nothing of the decision moves with it.
+///
+/// Unconditional, and outside every window: a decline is the one event that can
+/// end the process, so its line is printed where it happens and not kept for a
+/// forty-frame capture — which is why run99's fatal was not caught. A decline the
+/// title's own handler then answers (`skip_null_faults`) prints too: the handler
+/// cannot know whether this one is the last, and the line before the end names
+/// the one that was. Nothing is counted, nothing is stored, and no switch of the
+/// fault book's is read.
+///
+/// `at` is the exception's address where the system gave one
+/// (`NumberParameters >= 2`); a `not-write` record with `at = 0` may be an
+/// exception that carried no address at all.
+fn terminal_decline(
+    at: usize,
+    block: usize,
+    gate: Gate,
+    loops: u8,
+    opened: usize,
+    refused: bool,
+    came: Tail,
+    offlock: GiveBack,
+    fallback: GiveBack,
+) -> i32 {
+    let terminal = terminal_at(at, block, gate, loops, opened, refused, came, offlock, fallback);
+    tracing::warn!(terminal = %terminal.line(), "a write the guards declined (T041)");
+    windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH
+}
+
+thread_local! {
+    /// T041: the first terminal record this thread took, and how many it took. The first is kept whole,
+    /// so a second decline on the same thread cannot hide the record a test is reading.
+    static TERMINAL: std::cell::Cell<Option<Terminal>> = const { std::cell::Cell::new(None) };
+    static TERMINALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps `terminal` for this thread, if this thread has not kept one already.
+fn keep_terminal(terminal: &Terminal) {
+    let _ = TERMINAL.try_with(|slot| {
+        if slot.get().is_none() {
+            slot.set(Some(*terminal));
+        }
+    });
+    let _ = TERMINALS.try_with(|n| n.set(n.get() + 1));
+}
+
+/// The terminal record this thread's last declined write left, if any.
+#[cfg(test)]
+fn terminal_in_test() -> Option<Terminal> {
+    TERMINAL.try_with(|slot| slot.get()).ok().flatten()
+}
+
+/// How many declined writes this thread's handler made since [`forget_terminal`].
+#[cfg(test)]
+fn terminals_in_test() -> u32 {
+    TERMINALS.try_with(|n| n.get()).unwrap_or(0)
+}
+
+/// Clears what this thread's earlier declines left (there is one record a
+/// process, so nothing of production ever clears it).
+#[cfg(test)]
+fn forget_terminal() {
+    let _ = TERMINAL.try_with(|slot| slot.set(None));
+    let _ = TERMINALS.try_with(|n| n.set(0));
 }
 
 /// Whether a write fault to a block a protection call's open left read-only
@@ -7497,7 +8742,7 @@ fn open_every_view(block: usize) -> bool {
     for &each in &views {
         let mut g = Guards::lock(shard_of(each));
         g.clean.remove(each);
-        PUBLISHED.clear(each);
+        unpublish(each, Why::EveryView);
         alias_forgotten(&mut g, each);
     }
     // (Every one the guards hold read-only — the fault's own block included,
@@ -7950,6 +9195,10 @@ mod seams {
         /// `IN_FLIGHT` bits are cleared, before the note ([`after_call`]): the
         /// claim is held for the whole of it.
         static AFTER_CALL: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+        /// The closure run between the attempts of [`super::again_after_change`],
+        /// once per try and before the count is read ([`between_attempts`]):
+        /// what another thread does in that gap.
+        static BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
         /// The block whose protection call Windows is to refuse (0: none):
         /// the span's call answers "no", as a page it may not change does, and
         /// what the asking took is left for the give-back ([`call_refused`]).
@@ -8038,6 +9287,30 @@ mod seams {
         if let Some(mut f) = armed {
             f(from, to);
         }
+    }
+
+    /// A closure run between the attempts of [`super::again_after_change`], once
+    /// per try and before the count is read: what another thread did in that
+    /// gap — finish a change of mapping ([`note_change`]) and, if the test
+    /// likes, guard the block again. Armed for the rest of the test; [`Armed`]
+    /// clears it however the test ends.
+    pub(super) fn arm_between_attempts(f: impl FnMut() + 'static) {
+        BETWEEN.with(|armed| *armed.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn between_attempts() {
+        BETWEEN.with(|armed| {
+            if let Some(f) = armed.borrow_mut().as_mut() {
+                f();
+            }
+        });
+    }
+
+    /// A change of mapping finished: `CHANGES` as [`super::Remapping`]'s end
+    /// leaves it (a start and an end, so the count is even again), which is
+    /// what `again_after_change` reads and waits on.
+    pub(super) fn note_change() {
+        super::CHANGES.fetch_add(2, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A protection call Windows refuses, for the next span holding `block`:
@@ -8162,6 +9435,7 @@ mod seams {
         WATCHED.set(0);
         IN_WINDOW.with(|armed| *armed.borrow_mut() = None);
         AFTER_CALL.with(|armed| *armed.borrow_mut() = None);
+        BETWEEN.with(|armed| *armed.borrow_mut() = None);
         REFUSED.set(0);
         ONE_VIEW.set(None);
         CALLS.with(|calls| calls.borrow_mut().clear());
@@ -10263,6 +11537,7 @@ mod tests {
         const SIZE: usize = 2 * BLOCK;
         let _seams = seams::armed();
         let (_views, view, gap) = window_left_read_only();
+        forget_terminal();
         let at = gap * BLOCK + 48;
         let probe = DecliningProbe::arm(view, view + SIZE);
         seams::arm_failed_give_back(gap);
@@ -10276,6 +11551,13 @@ mod tests {
         // SAFETY: the store the probe's open let through.
         assert_eq!(unsafe { (at as *const u32).read() }, 0x3333_3333);
         assert!(writable(at), "and the probe made the page writable, once");
+        let record = terminal_in_test().expect("the refusal left a terminal record");
+        assert_eq!(record.gate, Gate::Tail, "the fallback's refusal falls through to the tail");
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::None, GiveBack::Refused),
+            "the fallback alone refused: the two post-loop sites cannot be swapped"
+        );
         drop(probe);
     }
 
@@ -10944,7 +12226,7 @@ mod tests {
             assert!(crate::inplace::pages_of(view).contains(&other), "the census lost the physical alias");
             assert!(Guards::lock(shard_of(other / BLOCK)).protected.contains(other / BLOCK));
             assert!(!Guards::lock(shard_of(block)).desynced.contains(&block));
-            let (opened, noted, _, refused) = open_fault(view, view + 1, Some(block), false);
+            let (opened, noted, _, refused) = open_fault(view, view + 1, Some(block), false, None);
             assert_eq!(opened, 1, "the in-range fault view is counted as opened");
             assert!(!refused, "the give-back was not refused");
             assert!(noted, "the protected alias did not bring the fault view back");
@@ -11168,7 +12450,7 @@ mod tests {
         );
         assert_eq!(protection_of(view), PAGE_READONLY, "the run's first page, read-only by our hand");
         assert_eq!(protection_of(tail), PAGE_NOACCESS, "its last page, the title's");
-        let (opened, _, _, refused) = open_fault(view, view + TWO, Some(second), false);
+        let (opened, _, _, refused) = open_fault(view, view + TWO, Some(second), false, None);
         assert!(
             refused,
             "the give-back over a split run was not refused: one call took both blocks' bits for one \
@@ -12817,6 +14099,779 @@ mod tests {
         assert_eq!(probe.declined(), 1, "no open before it: not the guards' to take");
         drop(probe);
     }
+
+    // -----------------------------------------------------------------------
+    // T041 — the terminal decline record (`on_write`'s `EXCEPTION_CONTINUE_SEARCH`
+    // returns). The contract is landed inert: `terminal_at` builds the record and
+    // keeps it for the thread, and nothing calls it yet, so the two decline tests
+    // here read `None` — a missing record at runtime, not a missing type. The
+    // call sites are the next commit; these assertions do not change with it.
+    // -----------------------------------------------------------------------
+
+    /// The contract itself: one word a gate, and a line that names every field a
+    /// record is read for. No fault, no handler, nothing of the guards' — the
+    /// shape the two decline tests below read back off a real one.
+    #[test]
+    fn a_terminal_record_names_its_gate_and_carries_its_state() {
+        let ids: Vec<&str> = [
+            Gate::Tail,
+            Gate::EveryViewRefused,
+            Gate::FallbackRefused,
+            Gate::UnderLock,
+            Gate::NotWrite,
+        ]
+        .iter()
+        .map(|gate| gate.id())
+        .collect();
+        assert_eq!(
+            ids,
+            vec!["tail", "every-view-refused", "fallback-refused", "under-lock", "not-write"],
+            "one word a gate, so a run's log names one thing and not two"
+        );
+        // A record built by hand: the fields a decline must leave, and what its
+        // line says of them. (`Marks::default()` is what an unread shard answers:
+        // unknown, never "nothing of the guards'".)
+        let record = Terminal {
+            at: 0x89fc_ffe8,
+            block: 0x89fc,
+            gate: Gate::Tail,
+            loops: 3,
+            opened: 0,
+            refused: false,
+            writable: false,
+            bit: false,
+            in_flight: false,
+            marks: Marks::default(),
+            regions_all: false,
+            regions_any: true,
+            elsewhere: 0,
+            changes: 4,
+            thread: 7,
+            // (T042's fields: nothing fills the capture yet — the tail's call
+            // site is a later commit — and a record that never reached
+            // `came_back` says so.)
+            came: Tail::default(),
+            offlock: GiveBack::None,
+            fallback: GiveBack::None,
+        };
+        let line = record.line();
+        for field in [
+            "gate=tail",
+            "at=0x89fcffe8",
+            "page=0x89fcf000",
+            "block=0x89fc",
+            "off=0xfe8",
+            "loops=3",
+            "opened=0",
+            "refused=false",
+            "writable=false",
+            "bit=false",
+            "in-flight=false",
+            "regions=false/true",
+            "elsewhere=0",
+            "changes=4",
+            "thread=7",
+            "marks={known=false",
+        ] {
+            assert!(line.contains(field), "the line does not say {field}: {line}");
+        }
+        assert!(!Marks::default().known, "an unread shard says so rather than saying nothing of the guards'");
+    }
+
+    /// T041, a give-back refused on a block a plan has guarded and its all-view
+    /// repair refusing too: the store ends at `on_write`'s every-view return
+    /// (`refused`, with nothing opened). The record must name that gate and the
+    /// two fields that tell it from the tail — `refused`, and a `desynced` record
+    /// left by the refusal. This is the run99 candidate no `Fault` record can
+    /// express: a give-back that was asked for and did not come back.
+    #[test]
+    fn every_view_refused_decline_leaves_one_terminal_record() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: guarded and read-only");
+        // (Every give-back of the block refused: the open's and the all-view
+        // repair's after it, so the decline is the every-view return and not the
+        // tail's.)
+        seams::arm_failed_give_back_always(block);
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view; the probe opens the page once the guards decline.
+        unsafe { (at as *mut u32).write(0x7411_0001) };
+        assert_eq!(
+            probe.declined(),
+            1,
+            "the store must be declined: one let through onto a page the repair could not open faults for ever"
+        );
+        // SAFETY: the store the probe's open let through.
+        assert_eq!(unsafe { (at as *const u32).read() }, 0x7411_0001);
+        let record = terminal_in_test();
+        assert_eq!(
+            record.map(|terminal| terminal.gate),
+            Some(Gate::EveryViewRefused),
+            "a write the guards declined must leave one terminal record naming the gate it declined at (T041)"
+        );
+        let record = record.expect("the gate assertion named the record's absence");
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        assert_eq!((record.block, record.at), (block, at), "the block and the address the record is of");
+        assert_eq!(record.loops, 1, "the decline was decided in the retry loop's first pass, on its refusal");
+        assert_eq!(
+            (record.opened, record.refused),
+            (0, true),
+            "nothing came back, and a give-back of the open was refused: the two fields that tell this gate from the tail's"
+        );
+        assert!(
+            !record.writable && !record.bit && !record.in_flight,
+            "the state it was decided on: read-only, no bit of ours, no call in flight"
+        );
+        assert!(record.marks.known, "the record read the shard it was decided in");
+        assert!(
+            !record.marks.protected && !record.marks.clean && record.marks.desynced,
+            "the open took the entry out and the refusal left its record: {:?}",
+            record.marks
+        );
+        assert!(
+            record.regions_any && !record.regions_all,
+            "an owned region of a view is there and read-only still: the give-back that did not come"
+        );
+        drop(probe);
+    }
+
+    /// T041, a page of a tracked view made read-only with no write of the title's
+    /// ever having opened it, and no bit, entry or record of the guards': the
+    /// state run99's dig calls the unbookmarked fault. It is declined — correctly;
+    /// a page read-only for a reason of its own is not the guards' to open — and
+    /// the record's job is to name *which* refusal it was, not to make it a bug.
+    /// Nothing `Fault` writes can say this: the store was never taken.
+    #[test]
+    fn an_unbookmarked_read_only_view_decline_leaves_one_terminal_record() {
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        assert_eq!(protection_of(view), PAGE_READONLY);
+        // (The premises, before the store: nothing of the guards' holds it.)
+        assert!(!PROTECTED.all(block, block + 1), "the premise: no bit of ours");
+        assert!(!guarded(block, |g| g.protected.contains(block)), "the premise: no entry");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "the premise: no refusal record");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards refuse it.
+        unsafe { (view as *mut u32).write(1) };
+        assert_eq!(probe.declined(), 1, "no open before it: not the guards' to take");
+        let record = terminal_in_test();
+        assert_eq!(
+            record.map(|terminal| terminal.gate),
+            Some(Gate::Tail),
+            "a write the guards declined must leave one terminal record naming the gate it declined at (T041)"
+        );
+        let record = record.expect("the gate assertion named the record's absence");
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        assert_eq!((record.block, record.at), (block, view), "the block and the address the record is of");
+        assert_eq!(record.loops, 3, "all three passes ran and opened nothing");
+        assert_eq!(
+            (record.opened, record.refused),
+            (0, false),
+            "nothing was opened and nothing was refused: the walk found nothing of the guards' to ask for"
+        );
+        assert!(
+            !record.writable && !record.bit && !record.in_flight,
+            "read-only, no bit of ours, no call in flight"
+        );
+        assert!(
+            record.marks.known
+                && !record.marks.protected
+                && !record.marks.clean
+                && !record.marks.desynced
+                && !record.marks.foreign
+                && !record.marks.absent
+                && !record.marks.aliased
+                && !record.marks.left_alone,
+            "nothing of the guards' holds the block: {:?}",
+            record.marks
+        );
+        assert!(
+            record.regions_any && !record.regions_all,
+            "an owned region of a view is there, read-only: the page was not someone else's"
+        );
+        assert_eq!(record.elsewhere, 0, "one view of these bytes: the census shows no second address");
+        drop(probe);
+    }
+
+    /// T041's control: a store the guards take leaves no terminal record. The
+    /// window's state, with its give-back coming back — the fallback opens the
+    /// block and the store goes on. A decline recorded here would be the run70/75
+    /// crash by another name, and a record kept here would make the record
+    /// useless (one a store, not one a decline).
+    #[test]
+    fn a_taken_write_leaves_no_terminal_record() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (_views, view, gap) = window_left_read_only();
+        forget_terminal();
+        let at = gap * BLOCK + 16;
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler's fallback.
+        unsafe { (at as *mut u32).write(0x7411_0003) };
+        assert_eq!(probe.declined(), 0, "the fallback takes the write: a decline here is the run70/75 crash");
+        assert!(writable(at), "opened");
+        assert_eq!(terminals_in_test(), 0, "a store the guards took is no terminal record");
+        assert!(terminal_in_test().is_none(), "nor a record's state");
+        drop(probe);
+    }
+
+    // -----------------------------------------------------------------------
+    // T042 — what `came_back` answered at the tail, one attempt at a time.
+    // The capture is filled by `open_fault` at the locked read it already takes
+    // (through `open_seen`) and reaches the record only from the tail's return;
+    // every assertion below was written and measured RED before that call site
+    // existed and is unchanged by it. The two controls (a gate before the tail,
+    // and a write the fallback takes) are green before and after it, and are
+    // what say the capture is only the tail's.
+    // -----------------------------------------------------------------------
+
+    /// T042's contract: the capture's shape, one word a gate and one a bound,
+    /// and the words a record's line carries of it. No fault and no handler —
+    /// a `Tail` built by hand, read back through [`Terminal::line`].
+    #[test]
+    fn a_tail_capture_names_its_attempts_and_what_each_saw() {
+        assert_eq!(ATTEMPTS, 5, "one open, and `again_after_change`'s four");
+        assert_eq!(Tail::default(), Tail::NotRun, "a gate that never reaches the tail says so");
+        assert_eq!(
+            Attempt::default(),
+            Attempt { entry: false, desynced: false, opened: 0, refused: false },
+            "an attempt is all-false before anything fills it, and `opened` is a count, not a flag"
+        );
+        let mut attempts = [Attempt::default(); ATTEMPTS];
+        attempts[1] = Attempt { entry: true, desynced: false, opened: 0, refused: true };
+        let record = Terminal {
+            at: 0x89fc_ffe8,
+            block: 0x89fc,
+            gate: Gate::Tail,
+            loops: 3,
+            opened: 0,
+            refused: false,
+            writable: false,
+            bit: false,
+            in_flight: false,
+            marks: Marks::default(),
+            regions_all: false,
+            regions_any: true,
+            elsewhere: 0,
+            changes: 4,
+            thread: 7,
+            came: Tail::Opened {
+                made: 2,
+                ended: Ended::NoChange,
+                attempts,
+                // (The read before the second attempt's open: the entry it
+                // consumed and `clean` are still there, and the record the
+                // refusal makes is not — the dig's first sample, §10.4.)
+                marks_at: Snapshot {
+                    marks: Marks { known: true, protected: true, clean: true, ..Marks::default() },
+                    watched: true,
+                    in_flight: false,
+                },
+            },
+            offlock: GiveBack::None,
+            fallback: GiveBack::None,
+        };
+        let line = record.line();
+        for word in [
+            "came_back=2/5",
+            "ended=no-change",
+            "attempts=[1:none entry=0 desynced=0][2:refused entry=1 desynced=0]",
+            "came_opened=0,0",
+            "marks_at=2{known=true protected=true clean=true",
+            "watched=true",
+            "in-flight=false}",
+            "offlock=none",
+            "fallback=none",
+        ] {
+            assert!(line.contains(word), "the line does not say {word}: {line}");
+        }
+        assert_eq!(Ended::NoChange.id(), "no-change", "one word for the wait that found no change");
+        assert_eq!(Ended::Four.id(), "four-tries", "and one for the wait that spent its four tries");
+        assert_eq!(Tail::NotOpened.summary(), "came_back=not-opened(changing)", "a thread changing the mapping says why it read nothing");
+        assert_eq!(Tail::NotRun.summary(), "came_back=n/a(gate)", "a gate before the tail says it has no capture");
+        assert!(
+            Terminal { came: Tail::default(), ..record }.line().contains("came_back=n/a(gate)"),
+            "and a record that carries the default prints it, not an empty capture"
+        );
+    }
+
+    /// T042, the plain tail: a page of a tracked view read-only with nothing of
+    /// the guards' ever having opened it, and no change of mapping to wait for.
+    /// `came_back` makes one `open`, which finds no entry and no record and is
+    /// refused nothing. Before the capture this test reads `NotRun`.
+    #[test]
+    fn a_tail_decline_with_no_change_records_the_one_attempt_it_made() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        assert_eq!(protection_of(view), PAGE_READONLY);
+        // (The premises, before the store: nothing of the guards' holds it, and
+        // no change of mapping is armed, so the wait has nothing to find.)
+        assert!(!PROTECTED.all(block, block + 1), "the premise: no bit of ours");
+        assert!(!guarded(block, |g| g.protected.contains(block)), "the premise: no entry");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "the premise: no refused record");
+        assert!(
+            !guarded(
+                block,
+                |g| g.held.contains(block) || g.absent.contains(block) || g.foreign.contains(&block) || g.aliased.contains(block)
+            ),
+            "the premise: no hole, no other's memory and no alias — the state the read is asserted to see whole"
+        );
+        assert!(!watched(block), "the premise: not the journal's block");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0001) };
+        assert_eq!(probe.declined(), 1, "no open before it: not the guards' to take");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 1, "one `open`, and no change of mapping to ask again after");
+        assert_eq!(ended, Ended::NoChange, "it stopped because no change came, not at its four tries");
+        assert_eq!(
+            attempts[0],
+            Attempt::default(),
+            "the open found no entry and no refused record, asked for nothing and was refused nothing"
+        );
+        assert_eq!(
+            marks_at,
+            Snapshot { marks: Marks { known: true, ..Marks::default() }, ..Snapshot::default() },
+            "the read saw nothing of the guards' — `known`, not unknown — and no call or journal block"
+        );
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::None, GiveBack::None),
+            "neither post-loop give-back was tried: there was no bit and no record for them"
+        );
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        drop(probe);
+    }
+
+    /// T042, the bound: a change of mapping finished between every two attempts,
+    /// so `came_back` looks five times (the first open and the wait's four) and
+    /// finds the same nothing. The reason it stopped is the four tries, and a
+    /// reader must not take five attempts for five changes of state.
+    #[test]
+    fn a_tail_decline_after_four_changes_records_five_attempts_and_why_it_stopped() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        // (One change of mapping between each pair of attempts: what another
+        // thread's finished change leaves behind, four times.)
+        seams::arm_between_attempts(|| seams::note_change());
+        assert!(!PROTECTED.all(block, block + 1), "the premise: no bit of ours");
+        assert!(!guarded(block, |g| g.protected.contains(block)), "the premise: no entry");
+        assert!(
+            !guarded(
+                block,
+                |g| g.held.contains(block) || g.absent.contains(block) || g.foreign.contains(&block) || g.aliased.contains(block)
+            ),
+            "the premise: no hole, no other's memory and no alias — the state the read is asserted to see whole"
+        );
+        assert!(!watched(block), "the premise: not the journal's block");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0002) };
+        assert_eq!(probe.declined(), 1, "the page is no more the guards' on the fifth look than on the first");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 5, "one open and four in the wait: 1 + 4, the whole buffer");
+        assert_eq!(ended, Ended::Four, "it stopped at its four tries, not for want of a change");
+        assert!(
+            attempts.iter().all(|attempt| *attempt == Attempt::default()),
+            "every attempt found the same nothing: {:?}",
+            attempts
+        );
+        assert_eq!(
+            marks_at,
+            Snapshot { marks: Marks { known: true, ..Marks::default() }, ..Snapshot::default() },
+            "the last read too: the five attempts changed nothing"
+        );
+        // (The capture is the record's, not the guards': no bit, no entry, no
+        // record and no protection was written by reading it.)
+        assert!(!PROTECTED.all(block, block + 1), "the capture wrote no bit");
+        assert!(!guarded(block, |g| g.protected.contains(block)), "nor an entry");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "nor a refused record");
+        drop(probe);
+    }
+
+    /// T042, a re-guard between two attempts: a change of mapping finishes and a
+    /// refresh guards the block again — the bit, the entry and `clean` — so the
+    /// second attempt is the one that holds the entry, and its give-back is
+    /// refused. That is why the capture says *which* attempt rather than
+    /// assuming the first: attempt 1 found nothing, attempt 2 refused.
+    ///
+    /// The snapshot is the read **before** the open, so it still carries the
+    /// entry and `clean` the refused open consumed, and not the `desynced`
+    /// record the refusal makes (`record.marks`, taken after, has that).
+    #[test]
+    fn a_reguard_between_attempts_is_the_attempt_that_holds_the_entry_and_refuses() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        // (Between the first attempt and the second: a change of mapping
+        // finished, the block is guarded again under the lock as a refresh
+        // guards it, and the give-back the second attempt makes is refused. No
+        // assertion in here: this runs inside the guards' handler.)
+        let reguarded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = std::rc::Rc::clone(&reguarded);
+        let round = std::rc::Rc::new(std::cell::Cell::new(false));
+        let told = std::rc::Rc::clone(&round);
+        seams::arm_between_attempts(move || {
+            // (Once: the second look is the one after the re-guard, and the
+            // third must find no further change.)
+            if told.replace(true) {
+                return;
+            }
+            seams::note_change();
+            seams::arm_failed_give_back(block);
+            flag.set(guard(view, view + BLOCK).is_some());
+        });
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0003) };
+        assert!(reguarded.get(), "the re-guard between attempts did not take: the fixture, not the record");
+        assert_eq!(probe.declined(), 1, "the second attempt's give-back is refused: the store is declined");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 2, "the open before the re-guard, and the one after it");
+        assert_eq!(ended, Ended::NoChange, "the re-guard's change was the only one: the third look found none");
+        assert_eq!(attempts[0], Attempt::default(), "the first attempt: no entry, nothing asked");
+        assert_eq!(
+            attempts[1],
+            Attempt { entry: true, desynced: false, opened: 0, refused: true },
+            "the second attempt held the re-guard's entry, and Windows refused its give-back"
+        );
+        assert_eq!(
+            marks_at,
+            Snapshot {
+                marks: Marks { known: true, protected: true, clean: true, ..Marks::default() },
+                ..Snapshot::default()
+            },
+            "the read before the open: the entry and `clean` it consumed are still in it, and the refusal's record is not"
+        );
+        assert!(
+            !record.marks.protected && !record.marks.clean && record.marks.desynced,
+            "after the refusal: the entry and `clean` gone, its record made: {:?}",
+            record.marks
+        );
+        drop(probe);
+    }
+
+    /// T042, the attempt after a refusal: the entry is gone (the refusal took
+    /// it) and the `desynced` record it made is what the next read finds. One
+    /// sample of that state cannot say who refused, or when — which is the
+    /// whole reason the capture is the list and not the last look.
+    #[test]
+    fn the_refusal_of_one_attempt_is_the_record_the_next_attempt_reads() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        // (Round one: a change, a re-guard, and the give-back refused — attempt
+        // 2. Round two: a change and nothing else, so attempt 3 reads what
+        // attempt 2 left.)
+        let round = std::rc::Rc::new(std::cell::Cell::new(0u8));
+        let told = std::rc::Rc::clone(&round);
+        let reguarded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = std::rc::Rc::clone(&reguarded);
+        seams::arm_between_attempts(move || match told.get() {
+            0 => {
+                seams::note_change();
+                seams::arm_failed_give_back(block);
+                flag.set(guard(view, view + BLOCK).is_some());
+                told.set(1);
+            }
+            1 => {
+                seams::note_change();
+                told.set(2);
+            }
+            _ => {}
+        });
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0004) };
+        assert!(reguarded.get(), "the re-guard between attempts did not take: the fixture, not the record");
+        assert_eq!(probe.declined(), 1, "read-only still, and the refused attempt left no entry: declined");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 3, "the first open, the re-guard's, and the look after the refusal");
+        assert_eq!(ended, Ended::NoChange, "the second change was the last: the fourth look found none");
+        assert_eq!(attempts[0], Attempt::default(), "the first attempt: no entry, nothing asked");
+        assert_eq!(
+            attempts[1],
+            Attempt { entry: true, desynced: false, opened: 0, refused: true },
+            "the attempt that held the entry and was refused"
+        );
+        assert_eq!(
+            attempts[2],
+            Attempt { entry: false, desynced: true, opened: 0, refused: false },
+            "the attempt after it: no entry left, and the record the refusal made is what it reads"
+        );
+        assert!(
+            marks_at.marks.desynced && !marks_at.marks.protected && !marks_at.marks.clean,
+            "the last read is the third attempt's: the refusal's record, no entry, no `clean`: {:?}",
+            marks_at
+        );
+        drop(probe);
+    }
+
+    /// T042, E2 — a record nothing in this dispatch asked for. The block is the
+    /// journal's, which `desynced_block` refuses ("not the guards' to open"), so
+    /// the fallback is skipped; there is no bit, so the off-lock branch is
+    /// skipped; and every attempt finds no entry and the older record. Neither
+    /// post-loop local was tried, and the attempt does not date the record.
+    #[test]
+    fn a_record_the_fallback_skips_is_read_by_the_attempt_and_nothing_is_asked() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (_views, view, gap) = window_left_read_only();
+        let at = gap * BLOCK + 16;
+        // (The journal's block: the fallback refuses it by `watched` alone, and
+        // the state was made through the protection path, not by hand.)
+        seams::arm_watched(gap);
+        assert!(!PROTECTED.all(gap, gap + 1), "the premise: no bit of ours for the off-lock branch");
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: read-only");
+        assert!(guarded(gap, |g| g.desynced.contains(&gap)), "the premise: the older record is there");
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view; the probe opens the page the guards decline.
+        unsafe { (at as *mut u32).write(0x7420_0005) };
+        assert_eq!(probe.declined(), 1, "the record is not one the guards open a store by");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 1, "no change of mapping to wait for: one open");
+        assert_eq!(ended, Ended::NoChange);
+        assert_eq!(
+            attempts[0],
+            Attempt { entry: false, desynced: true, opened: 0, refused: false },
+            "no entry, the older record, and nothing asked"
+        );
+        assert!(
+            marks_at.marks.desynced && marks_at.watched && !marks_at.in_flight,
+            "the read is the record's, on the journal's block, with no call in flight: {:?}",
+            marks_at
+        );
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::None, GiveBack::None),
+            "neither post-loop give-back was tried: no bit for one, the journal's block for the other"
+        );
+        drop(probe);
+    }
+
+    /// T042, E5 — both post-loop give-backs tried and refused. The off-lock
+    /// rescue's give-back is refused (the bit goes with the attempt, and the
+    /// record is made), which leaves the block uniformly read-only, so the
+    /// `desynced` fallback takes it and is refused too. The attempts after them
+    /// find no entry and the record those refusals made; the two words name the
+    /// sites the attempts cannot.
+    #[test]
+    fn both_post_loop_give_backs_refused_are_named_beside_the_attempts() {
+        if !protect_off_lock() || !protect_fallback() {
+            eprintln!("VICTORY_PROTECT_OFFLOCK or VICTORY_PROTECT_FALLBACK is 0: the two branches this test is about are not reached");
+            return;
+        }
+        let _seams = seams::armed();
+        // (The state the off-lock rescue is for: a plan's `PROTECTED` bit with
+        // its shard entry dropped before the give-back — the same fixture
+        // `a_refused_give_back_in_the_off_lock_branch_records_the_block` builds.)
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert!(PROTECTED.all(block, block + 1), "the bit of the plan's protection");
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+            g.clean.remove(block);
+        }
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: read-only");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "the premise: no record yet");
+        // (The off-lock rescue's give-back refused, then the fallback's after it.)
+        seams::arm_failed_give_back_twice(block);
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x7420_0006) };
+        assert_eq!(probe.declined(), 1, "read-only still: the store is declined, not resumed");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::Refused, GiveBack::Refused),
+            "both post-loop give-backs were tried and refused (T042): the sites the attempts cannot name"
+        );
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 1, "no change of mapping to wait for: one open");
+        assert_eq!(ended, Ended::NoChange);
+        assert_eq!(
+            attempts[0],
+            Attempt { entry: false, desynced: true, opened: 0, refused: false },
+            "the refusals were before it: no entry to open, and their record is what it reads"
+        );
+        assert!(marks_at.marks.desynced && !marks_at.watched && !marks_at.in_flight, "{:?}", marks_at);
+        drop(probe);
+    }
+
+    /// T042, the thread changing the mapping: `came_back` answers before it
+    /// reads anything (waiting for the change would be waiting for itself), so
+    /// the record says `not-opened(changing)` and carries no marks. The state it
+    /// would have read is not there to fake: no read was made.
+    #[test]
+    fn a_tail_decline_on_the_thread_changing_the_mapping_reads_no_attempt() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        assert_eq!(protection_of(view), PAGE_READONLY);
+        // (This thread is the one changing the mapping, as the runtime's thread
+        // is when its own write faults inside the change.)
+        let remapping = title_memory_remapping();
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0007) };
+        assert_eq!(probe.declined(), 1, "no open before it: not the guards' to take");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert_eq!(
+            record.came,
+            Tail::NotOpened,
+            "a thread inside a change of mapping is not made to wait for it, and its attempt is not read (T042)"
+        );
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        drop(probe);
+        drop(remapping);
+    }
+
+    /// T042's control on the gates before the tail: the every-view return is
+    /// past the loop and before both post-loop branches, so it carries no
+    /// capture (`n/a(gate)`) and neither give-back word. Green before and after
+    /// the tail's call site: a capture filled here would be the record claiming
+    /// an attempt no `came_back` made.
+    #[test]
+    fn a_decline_before_the_tail_carries_no_capture() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: guarded and read-only");
+        seams::arm_failed_give_back_always(block);
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view; the probe opens the page once the guards decline.
+        unsafe { (at as *mut u32).write(0x7420_0008) };
+        assert_eq!(probe.declined(), 1, "the loop's open and its all-view repair both refuse");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::EveryViewRefused, "the premise: the gate before the tail's `came_back`");
+        assert_eq!(
+            record.came,
+            Tail::NotRun,
+            "a gate that never reaches the tail's `came_back` carries no capture (T042)"
+        );
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::None, GiveBack::None),
+            "the every-view return is before both post-loop branches"
+        );
+        drop(probe);
+    }
+
+    /// T042's control on a store the guards take: the fallback opens the block
+    /// and the write goes on, so there is no decline and no record at all. A
+    /// capture here would be a capture of a store, not of a decline.
+    #[test]
+    fn a_write_the_fallback_takes_leaves_no_tail_capture() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (_views, view, gap) = window_left_read_only();
+        forget_terminal();
+        let at = gap * BLOCK + 16;
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler's fallback.
+        unsafe { (at as *mut u32).write(0x7420_0009) };
+        assert_eq!(probe.declined(), 0, "the fallback takes the write: a decline here is the run70/75 crash");
+        assert!(writable(at), "opened");
+        assert!(terminal_in_test().is_none(), "a store the guards took is no decline and carries no capture");
+        assert_eq!(terminals_in_test(), 0, "nor a record's count");
+        drop(probe);
+    }
 }
 
 #[cfg(test)]
@@ -13517,14 +15572,17 @@ mod epoch_tests {
     fn a_disagreement_is_counted_where_the_summary_said_clean() {
         use std::sync::atomic::Ordering::Relaxed;
         let before = [EPOCH[2].load(Relaxed), EPOCH[6].load(Relaxed), EPOCH[7].load(Relaxed)];
+        // (The counter as `epoch_clean_at` takes it after the clean answer: a real
+        // asking, not the take. The counters below are all this test reads.)
+        let read_at = next_asking();
         // (Both said clean: no disagreement.)
-        epoch_compare(AT, AT + PAGE, 7, true, true, 1);
+        epoch_compare(AT, AT + PAGE, 7, read_at, true, true, 1);
         assert_eq!([EPOCH[2].load(Relaxed) - before[0], EPOCH[6].load(Relaxed) - before[1]], [1, 0]);
         // (The summary said clean, the walk did not: the one that matters.)
-        epoch_compare(AT, AT + PAGE, 7, true, false, 2);
+        epoch_compare(AT, AT + PAGE, 7, read_at, true, false, 2);
         assert_eq!([EPOCH[2].load(Relaxed) - before[0], EPOCH[6].load(Relaxed) - before[1]], [2, 1]);
         // (The walk said clean, the summary did not: no harm, no win.)
-        epoch_compare(AT, AT + PAGE, 7, false, true, 3);
+        epoch_compare(AT, AT + PAGE, 7, read_at, false, true, 3);
         assert_eq!(EPOCH[7].load(Relaxed) - before[2], 1);
         assert_eq!(EPOCH[6].load(Relaxed) - before[1], 1);
     }
@@ -13728,5 +15786,512 @@ mod whole_span_verifier_tests {
         PUBLISHED.set(block);
         assert!(published(SPAN, SPAN + BLOCK), "the fixture's block is published");
         (SPAN, block, room)
+    }
+
+    /// T039's fixture: `blocks` blocks from the same 4 MiB title address, every
+    /// bit published and none beside. Run96's span shape is `blocks == 64`: one
+    /// `Bits` word over 4 MiB of 64 KiB blocks, starting at a word boundary.
+    /// `span` is page aligned, `first` its first block, `room` the copy's CPU
+    /// side.
+    fn published_run(blocks: usize) -> (usize, usize, Vec<u8>) {
+        const SPAN: usize = 0x0040_0000;
+        let room = vec![0u8; blocks * BLOCK];
+        let first = SPAN / BLOCK;
+        for block in first..first + blocks {
+            PUBLISHED.clear(block);
+            BESIDE.clear(block);
+        }
+        for block in first..first + blocks {
+            PUBLISHED.set(block);
+        }
+        assert!(
+            published(SPAN, SPAN + blocks * BLOCK),
+            "the fixture's {blocks} blocks are published and none is beside"
+        );
+        (SPAN, first, room)
+    }
+
+    /// T039's report of the refusal just made: what the loud line is to say
+    /// about it beside `page` and `written_at`.
+    fn epoch_report() -> EpochReport {
+        epoch_report_in_test().expect(
+            "the verifier made no provenance report for the refusal: epoch_compare neither captures the words its \
+             decision read nor classifies the lapse (T039)",
+        )
+    }
+
+    /// T039 (T1): run96's mechanism, through the real method. The answer is
+    /// clean at the take; one block stops being published in the verifier's
+    /// window; the walk refuses; and the journal has no note anywhere in the
+    /// span. The line this made before T039 said only `page=0x0 written_at=0`
+    /// — no class, no block, no site — which is why the event cost a run to
+    /// attribute, and why the dig enumerated three sites where there are
+    /// twenty.
+    #[test]
+    fn a_clear_in_the_window_is_reported_as_a_premise_lapse_at_its_block() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let before = [
+            EPOCH[2].load(Relaxed),
+            EPOCH[4].load(Relaxed),
+            EPOCH[6].load(Relaxed),
+            EPOCH[0].load(Relaxed),
+            EPOCH[1].load(Relaxed),
+        ];
+        let _clear = arm_window_clear(block, Why::FaultOpened);
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a block that stopped being published in the window is not answered clean");
+        assert_eq!(
+            journal().first_write_after(span, span + BLOCK, since),
+            None,
+            "run96's fields: the journal has no note in the span at any read"
+        );
+        assert_eq!(EPOCH[2].load(Relaxed) - before[0], 1, "the whole-span verifier compared the span once");
+        assert_eq!(EPOCH[4].load(Relaxed) - before[1], 1, "the refusal is counted where it always was");
+        assert_eq!(EPOCH[6].load(Relaxed) - before[2], 1, "and once on the loud line");
+        assert_eq!(EPOCH[0].load(Relaxed) - before[3], 0, "a withheld answer is not counted as answered");
+        assert_eq!(EPOCH[1].load(Relaxed) - before[4], 0, "and none of its bytes are answered clean");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Premise, "no note in the span: the lapse is the premise's, not a note's");
+        assert_eq!((report.first, report.last), (block, block + 1), "the span the report names");
+        assert_eq!(report.unpublished, vec![block], "the one block that stopped being published");
+        assert_eq!(report.block, Some(block), "the report names that block");
+        assert_eq!(report.clear, LastClear::By(Why::FaultOpened), "and the site that cleared it, from the marker");
+    }
+
+    /// T039 (T2): run96's own span shape — sixty-four blocks, one `Bits` word,
+    /// and the clear at a block that is neither the span's first nor its
+    /// lowest. The journal has no note in the span beyond the one that grew the
+    /// summaries to it, so the refusal is the premise's alone. A report that
+    /// looked at the span's first block, or at one block and called it the
+    /// span, cannot produce this.
+    #[test]
+    fn a_clear_at_the_thirty_seventh_of_sixty_four_blocks_is_named_as_that_block() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean over all sixty-four blocks");
+        assert!(journal().untouched(from, to, since), "and the journal is quiet, not only the bits");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _clear = arm_window_clear(target, Why::Unguard);
+        let answer = shadow.epoch_clean_at_in_test(from, to, since, 0);
+        assert!(!answer, "one unpublished block of sixty-four is enough to withhold the answer");
+        assert_eq!(journal().first_write_after(from, to, since), None, "run96's fields: no note in the span");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Premise, "no note in the span");
+        assert_eq!((report.first, report.last), (first, first + 64), "the whole span, not the block");
+        assert_eq!(
+            report.unpublished,
+            vec![target],
+            "exactly one block of the sixty-four, and not the first: a report of the span's first block cannot name this"
+        );
+        assert_eq!(
+            report.beside, None,
+            "the decision refused on PUBLISHED and its short-circuit never read BESIDE: the report must not claim it did"
+        );
+        assert!(report.beside_blocks.is_empty(), "and nothing is reported beside");
+        assert_eq!(report.block, Some(target), "the report names the block that failed");
+        assert_eq!(report.clear, LastClear::By(Why::Unguard), "and the site that cleared it");
+        let word = report.published.expect("the PUBLISHED word the walk refused on").bits;
+        assert_eq!(word & (1 << 37), 0, "in the captured word itself, block thirty-seven's bit was clear");
+        assert_eq!(
+            word,
+            u64::MAX ^ (1 << 37),
+            "and every other bit of the span's word was set: bit thirty-seven alone was clear"
+        );
+    }
+
+    /// T039 (T3): the other leg — `BESIDE` set at a block whose `PUBLISHED` bit
+    /// is still set, the state `put_beside` passes through between its two
+    /// loops and the only one in which `published()`'s short-circuit reaches
+    /// the `BESIDE` word. Its refusal has the same *shape* as a cleared bit
+    /// (clean, then not published, no note, `page=0x0`), which is exactly why
+    /// run96's line could not tell the two apart. The report must: every block
+    /// is still published here, and `BESIDE` is what the walk refused on.
+    #[test]
+    fn a_landing_beside_in_the_window_is_reported_as_beside_and_not_as_an_unpublished_block() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _landing = arm_window_beside(target);
+        let answer = shadow.epoch_clean_at_in_test(from, to, since, 0);
+        assert!(!answer, "a block that landed beside its guard is not answered clean");
+        assert_eq!(journal().first_write_after(from, to, since), None, "and no note was made for it");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Premise, "no note in the span");
+        assert!(report.unpublished.is_empty(), "every block was still published: nothing of PUBLISHED moved");
+        assert_eq!(report.beside_blocks, vec![target], "the landing beside the guard, at its block");
+        assert_eq!(
+            report.published, None,
+            "PUBLISHED held every block, so the walk refused on the BESIDE word and there is no failing PUBLISHED word to report"
+        );
+        assert_eq!(report.beside.map(|word| word.bits & (1 << 37)), Some(1 << 37), "the BESIDE word the decision read");
+        assert_eq!(report.block, Some(target), "the report names that block");
+        // (The marker at this block is not this refusal's cause — its bit is
+        // still set — so it is not asserted here: what separates this case from
+        // T2's is the leg the decision refused on, not the last clear of a block
+        // that did not clear.)
+    }
+
+    /// T039 (T4): the report must carry the words its decision read, not a read
+    /// made when the line is written. Here the block is published again between
+    /// the walk and the report — what `publish` does to a span on its next
+    /// asking — so a report that read the bits again would say nothing was
+    /// wrong about a block that had just refused the walk.
+    #[test]
+    fn a_republish_before_the_report_does_not_falsify_the_words_the_walk_read() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _clear = arm_window_clear(target, Why::Unguard);
+        let _republish = arm_window_republish(target);
+        let answer = shadow.epoch_clean_at_in_test(from, to, since, 0);
+        assert!(!answer, "the answer was withheld on what the walk saw");
+        assert!(
+            published(from, to),
+            "the block was published again after the walk: the bits now say nothing is wrong"
+        );
+        let report = epoch_report();
+        assert_eq!(
+            report.unpublished,
+            vec![target],
+            "the words the decision read, not the words now: a republish after the walk must not falsify the report"
+        );
+        assert_eq!(report.block, Some(target), "the block is still named");
+        assert_eq!(report.clear, LastClear::By(Why::Unguard), "and the marker stands, as no republish clears it");
+    }
+
+    /// T039 (T5): the marker's table, through the production write path. Every
+    /// site leaves its own reason, and a slot that has another block's mark
+    /// reports unknown rather than that block's reason — an attribution must
+    /// not alias the way a count may.
+    #[test]
+    fn the_last_clear_marker_names_its_site_or_unknown_but_never_another_blocks() {
+        // (A block no fixture of this file uses: 256 GiB, past every copy and
+        // every bit the other tests touch. The marker table is process-global
+        // though, and any earlier test that unguarded real memory may have
+        // written this block's slot — so the fixture forgets it before reading
+        // a block that no clear has marked. Every read afterwards follows a
+        // write this test made to the same slot, and needs no such thing.)
+        const SCRATCH: usize = 1 << 22;
+        forget_clear(SCRATCH);
+        assert_eq!(last_clear(SCRATCH), LastClear::None, "a block no clear has marked");
+        let mut names = std::collections::BTreeSet::new();
+        for why in Why::ALL {
+            unpublish(SCRATCH, why);
+            assert_eq!(last_clear(SCRATCH), LastClear::By(why), "the marker names the site that cleared the block: {why:?}");
+            assert!(names.insert(why.name()), "two sites report the same name: {}", why.name());
+        }
+        assert_eq!(names.len(), Why::ALL.len(), "every site has a name of its own");
+        // (One word a slot: a second block hashing to it overwrites the first's
+        // mark, and neither may be reported as the other.)
+        let other = SCRATCH + CLEARED_SLOTS;
+        unpublish(SCRATCH, Why::FaultTold);
+        unpublish(other, Why::EveryView);
+        assert_eq!(
+            last_clear(SCRATCH),
+            LastClear::Unknown,
+            "a slot overwritten by another block's clear reports unknown, never that block's reason"
+        );
+        assert_eq!(last_clear(other), LastClear::By(Why::EveryView), "and the block whose mark is there is named");
+    }
+
+    /// T039 (T7): the clear on the path that already holds the copy's notes
+    /// (`held: Some`, which `Shadow::nothing_new` reaches and the note seam
+    /// cannot be armed on). A clear takes no lock, so the seam is legal here; a
+    /// seam that copied the note's `held.is_none()` guard never fires, the walk
+    /// finds the span published, and the answer is shipped.
+    #[test]
+    fn a_clear_in_the_window_reaches_the_path_that_holds_the_copys_notes() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, first, room) = published_run(64);
+        let (from, to) = (span, span + 64 * BLOCK);
+        let old = next_asking();
+        journal_mut().note(first, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(from, to, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, (64 * BLOCK) as u64, false);
+        let target = first + 37;
+        let _clear = arm_window_clear(target, Why::ApplyRuns);
+        let answer = shadow.epoch_clean_at_held_in_test(from, to, since, 0);
+        assert!(!answer, "the withheld answer does not depend on who took the notes lock");
+        let report = epoch_report();
+        assert_eq!(report.unpublished, vec![target], "and the report names what the held path's walk saw");
+        assert_eq!(report.block, Some(target), "the block");
+        assert_eq!(report.clear, LastClear::By(Why::ApplyRuns), "and the site");
+    }
+
+    /// T039 (T8): the other class, in the same window and the same shape — a
+    /// note the journal made after the take, which is run92's event. Without a
+    /// class field a report could call every refusal a premise lapse, and every
+    /// test above would still pass.
+    #[test]
+    fn a_note_in_the_window_is_reported_as_a_note_and_not_a_premise_lapse() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let _write = arm_window_note(block, next_asking());
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a note in the window still withholds the answer");
+        assert!(
+            journal().first_write_after(span, span + BLOCK, since).is_some(),
+            "the journal has a note in the span after the take: this is run92's class, not run96's"
+        );
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Note, "a note in the span is the note class, never the premise's");
+    }
+
+    /// T040's control: forget what an earlier test in this process left in the
+    /// report slot, so "this comparison made no report" is a statement about
+    /// *this* call. `epoch_compare` writes the slot only on a `clean && !walk`
+    /// refusal, so a call whose reads agree leaves whatever was there before it.
+    fn forget_report() {
+        super::LAST_REPORT.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    /// T040 (1), the unchanged GREEN control: a note the clean read already saw
+    /// is not a disagreement. The note is made at asking `N` before the call and
+    /// the answer is asked at `since = N - 1`, so the summary itself answers
+    /// written: the two reads agree, nothing is counted and no report is made,
+    /// and the ordinary copy is taken for the ordinary reason — a summary that
+    /// says written, no verifier catching a stale answer.
+    ///
+    /// Run98 §3 is what this pins: in one journal snapshot `written[p] <=
+    /// block_last[p]` for every page, because every note raises both at one
+    /// asking, so `untouched` answering true at `since` bounds `written[p] <=
+    /// since` and the walk cannot refuse in that same snapshot. The only way a
+    /// `class=note` line could ever mean a stale summary is a note inserted into
+    /// `written` outside `summarise`'s critical section, and this test fails
+    /// then. It must stay green: it is not T040's RED.
+    #[test]
+    fn a_note_the_read_saw_is_not_a_disagreement() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        // (The summaries grown to the span, as every fixture here does: an
+        // answer over a span they do not reach is refused before it is compared.)
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        // The note the read will see, after the take: the answer is asked at the
+        // asking just before it.
+        let n = next_asking();
+        journal_mut().note(block, WHOLE, n);
+        let since = n - 1;
+        assert_ne!(since, 0, "the fixture's take is a real asking, not the `never` that answers nothing");
+        assert!(
+            !untouched_since(span, span + BLOCK, since),
+            "the summary saw the note: the answer at the take is written, so the copy is taken anyway"
+        );
+        assert!(
+            published(span, span + BLOCK),
+            "every bit is set: the journal leg answers written here, not a lapse of the premise"
+        );
+        assert_eq!(
+            journal().first_write_after(span, span + BLOCK, since),
+            Some((block, n)),
+            "the note is the one the answer is asked just before"
+        );
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let before = [
+            EPOCH[2].load(Relaxed),
+            EPOCH[4].load(Relaxed),
+            EPOCH[6].load(Relaxed),
+            EPOCH[0].load(Relaxed),
+            EPOCH[1].load(Relaxed),
+        ];
+        forget_report();
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a summary that says written is not answered clean, and the note is not why it is withheld");
+        assert_eq!(
+            EPOCH[2].load(Relaxed) - before[0],
+            1,
+            "the span was still compared: the answer was not short-circuited before the second opinion"
+        );
+        assert_eq!(
+            EPOCH[4].load(Relaxed) - before[1],
+            0,
+            "two reads that agree count nothing: a note the read already saw is never a disagreement"
+        );
+        assert_eq!(EPOCH[6].load(Relaxed) - before[2], 0, "and nothing since the start moved either");
+        assert_eq!(EPOCH[0].load(Relaxed) - before[3], 0, "no span was answered clean");
+        assert_eq!(EPOCH[1].load(Relaxed) - before[4], 0, "and none of its bytes");
+        assert_eq!(
+            epoch_report_in_test(),
+            None,
+            "a pair of agreeing reads makes no provenance report: `class=note` is only for a refusal"
+        );
+    }
+
+    /// T040 (2): run98's shape exactly — one 64 KiB block, one `Bits` word with
+    /// every bit set, the answer clean at the take, and one note made in the
+    /// window at the very next asking. What the run's line printed is frozen
+    /// here — `class="note" block="none" blocks=1 unpublished=0 beside=0
+    /// published_at_walk="none" beside_at_walk="not-read" clear="none"` — plus
+    /// the window's measure the line is to gain: the asking the clean answer was
+    /// computed at, and how many askings the note was after it.
+    ///
+    /// Run98's window was the narrowest there is: the note was the very next
+    /// asking, so the reader lost the journal's hand-off once (§6.2). Nothing
+    /// between the take and the call mints an asking, so the counter the
+    /// implementation loads after the clean answer stands at `since` and the
+    /// note is at `since + 1` — `window == 1`. The class, the refusal and the
+    /// attribution half are T039's and pass already; `read_at`/`window` are the
+    /// inert contract's `None` and are what this test is meant to fail on.
+    #[test]
+    fn a_note_in_the_window_of_one_block_is_class_note_and_names_no_block() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        let since = next_asking();
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let before = [EPOCH[0].load(Relaxed), EPOCH[1].load(Relaxed)];
+        let written_at = since + 1;
+        let _write = arm_window_note(block, written_at);
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a note in the window withholds the clean answer: the ordinary copy is taken (T035)");
+        assert_eq!(
+            journal().first_write_after(span, span + BLOCK, since),
+            Some((block, written_at)),
+            "run98's fields: the journal has the note in the span, at the asking right after the take"
+        );
+        assert_eq!(EPOCH[0].load(Relaxed) - before[0], 0, "a withheld answer is not counted as answered");
+        assert_eq!(EPOCH[1].load(Relaxed) - before[1], 0, "and none of its bytes are answered clean");
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Note, "one note in the span: the note class, never the premise's");
+        assert!(report.light, "the bits were read: `published_at_walk=none` below means all set, not unread");
+        assert_eq!(
+            report.published, None,
+            "every bit of the span's one word was set, so the walk did not refuse on PUBLISHED (`published_at_walk=\"none\"`)"
+        );
+        assert!(
+            report.unpublished.is_empty(),
+            "no block attribution: `unpublished=0` in run98, because no block failed the bits"
+        );
+        assert!(report.beside_blocks.is_empty(), "and none beside (`beside=0`)");
+        assert_eq!(
+            report.block, None,
+            "a journal-leg refusal names no block (`block=\"none\"`), and with one block in the span a report that named one would be guessing"
+        );
+        assert_eq!(report.clear, LastClear::None, "and no clear to name (`clear=\"none\"`)");
+        // (The arithmetic, independently of the capture: the note's asking less
+        // the counter's, one asking. This half is green at the inert contract
+        // and must stay so — the RED below is the missing load, nothing else.)
+        assert_eq!(
+            window_of(Some((block, written_at)), Some(since)),
+            Some(1),
+            "the window is the note's asking less the asking the answer was computed at: one asking"
+        );
+        assert_eq!(
+            report.read_at,
+            Some(since),
+            "the report must carry the asking counter as it stood when the clean answer was computed — one relaxed load right after it (T040): without it a note-class line cannot say how wide the window was"
+        );
+        assert_eq!(
+            report.window,
+            Some(1),
+            "and the width it implies: run98's narrowest window, the note the very next asking"
+        );
+    }
+
+    /// T040 (3): `read_at` is the asking counter at the clean answer, not the
+    /// range's take. Here a real asking is minted between the take and the call
+    /// — what any other thread's asking does — so the counter the answer is
+    /// computed at is `since + 1`, not `since`, and a note one asking after it
+    /// must report `read_at = since + 1` and `window = 1`.
+    ///
+    /// The two previous tests cannot see the difference: there nothing mints
+    /// between the take and the call, so `read_at == since` either way, and an
+    /// implementation that carried `since` through would pass both. Here it
+    /// reads `Some(since)` where the counter was at `since + 1`, and its window
+    /// is one asking too wide (`Some(2)`) — both assertions fail, at runtime,
+    /// for exactly the reason the other note test does: no capture yet.
+    #[test]
+    fn the_read_at_is_the_asking_at_the_clean_answer_not_the_ranges_take() {
+        let _summaries = armed_asks_in(Vec::new(), true, true);
+        let _epoch = armed_epoch();
+        let _verify = armed_verify(1, None);
+        let (span, block, room) = published_span();
+        let old = next_asking();
+        journal_mut().note(block, WHOLE, old);
+        // The range's take: what the copy was last taken whole at, and what the
+        // answer is asked at — the take is not the read.
+        let since = next_asking();
+        // A real asking between the take and the call, as another thread's would
+        // be: the counter the clean answer is computed at moves past `since`.
+        let at_the_answer = next_asking();
+        assert_ne!(at_the_answer, since, "the fixture must mint a real asking between the take and the call");
+        assert!(untouched_since(span, span + BLOCK, since), "the answer at the take is clean");
+        let shadow = crate::shadow::Shadow::unbacked(span as u64, room.as_ptr() as *mut u8, BLOCK as u64, false);
+        let written_at = at_the_answer + 1;
+        let _write = arm_window_note(block, written_at);
+        let answer = shadow.epoch_clean_at_in_test(span, span + BLOCK, since, 0);
+        assert!(!answer, "a note in the window still withholds the clean answer (T035)");
+        assert_eq!(
+            journal().first_write_after(span, span + BLOCK, since),
+            Some((block, written_at)),
+            "the note is one asking after the counter the answer was computed at, two after the take"
+        );
+        let report = epoch_report();
+        assert_eq!(report.class, Class::Note, "one note in the span: the note class");
+        assert_eq!(
+            window_of(Some((block, written_at)), Some(at_the_answer)),
+            Some(1),
+            "the arithmetic, independently of the capture: one asking between the counter and the note"
+        );
+        assert_eq!(
+            report.read_at,
+            Some(at_the_answer),
+            "read_at must be the ASKED counter as the clean answer was computed — one relaxed load right after it, not the range's take carried through (T040)"
+        );
+        assert_eq!(
+            report.window,
+            Some(1),
+            "and the width that follows: the note one asking after the counter. A `since` pass-through reports Some(2) here, one asking too wide"
+        );
     }
 }
