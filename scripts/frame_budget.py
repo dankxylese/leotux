@@ -559,12 +559,19 @@ def low_percentile(values, fraction=0.1):
 
 
 def metric_median(metrics, name):
-    """A series' median, found by its name and scope with the (n=K) suffix."""
+    """A series' median, found by its name and scope, with or without (n=K).
+
+    `scoped_key` puts a short window's count *inside* the brackets --
+    `card.pieces_compared[per_frame.last30(n=1)]` -- so the suffix sits before
+    the closing bracket and a prefix built from the whole name can never match
+    it. Match the stem instead, and require the key to close where a key does.
+    """
     exact = metrics.get(name)
     if exact is not None:
         return exact["median"]
+    stem = name[:-1] if name.endswith("]") else name
     for key, record in metrics.items():
-        if key.startswith(name + "("):
+        if key.startswith(stem + "(") and key.endswith("]"):
             return record["median"]
     return None
 

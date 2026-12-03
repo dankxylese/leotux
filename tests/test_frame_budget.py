@@ -1431,7 +1431,10 @@ class FrameBudgetTests(unittest.TestCase):
             self.trace("census-quiet-text.log", quiet))
         self.assertEqual(quiet_text.returncode, 0,
                          quiet_text.stderr or quiet_text.stdout)
-        self.assertNotIn("census", quiet_text.stdout)
+        # The *series*, not the word: the report names its own file, so the
+        # trace's path spells "census" whatever the parser does.
+        self.assertNotIn("card.census.", quiet_text.stdout)
+        self.assertNotIn("census per frame", quiet_text.stdout)
         self.assertNotIn("journal gate", quiet_text.stdout)
 
     # ------------------------------------ 14: a drained census cannot pass
@@ -1733,6 +1736,47 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertEqual(new_gate["journal_gate"], old_gate["journal_gate"],
                          "a label cannot move the journal gate")
         self.assertEqual(old_gate["journal_gate"]["verdict"], "GO")
+        # The wording must not reach the report's own lines either.
+        old_text = self.run_tool(before).stdout.splitlines()
+        new_text = self.run_tool(after).stdout.splitlines()
+        self.assertEqual([line for line in old_text if "not_compared" in line],
+                         [line for line in new_text if "not_compared" in line],
+                         "both spellings must print the same series lines")
+        self.assertTrue([line for line in new_text if "not_compared" in line],
+                        "the bucket must be on the report at all")
+
+    # --------------------------------- 17: a short series still resolves
+
+    def test_17_a_short_series_still_resolves(self):
+        """The (n=K) suffix is a label, not a different key.
+
+        Every series is stored as `<name>[<scope>]`, and when the window holds
+        fewer samples than asked for, `scoped_key` puts the count *inside* the
+        brackets: `<name>[<scope>(n=1)]`. A gate input read through that label
+        must resolve for a one-sample series exactly as it does for a full
+        window -- a synthetic trace is short by construction, a production
+        trace is not, so a resolver that only works at length 30 would be green
+        here and dead in a run.
+        """
+        single = self.journal_trace("gate-one-tick.log", [dict(GATE_TICK)])
+        three = self.journal_trace("gate-three-ticks.log",
+                                   [dict(GATE_TICK) for _ in range(3)])
+        one_report = self.report(single, "--json", "--journal-gate")
+        self.assertIn("(n=1)", metric_key(one_report, "card.pieces_compared",
+                                          PER_FRAME_SCOPE),
+                      "the fixture must exercise the short-window label")
+        self.assertIn("(n=1)", metric_key(one_report, "card.census.compared",
+                                          PER_FRAME_SCOPE))
+        one_gate = one_report["journal_gate"]
+        three_gate = self.report(three, "--json",
+                                 "--journal-gate")["journal_gate"]
+
+        self.assertEqual(one_gate["verdict"], "GO")
+        self.assertEqual(one_gate["samples"], three_gate["samples"],
+                         "one sample must resolve to the same numbers as three")
+        self.assertEqual(one_gate["terms"], three_gate["terms"])
+        self.assertEqual(one_gate["samples"]["t"], GATE_T_PIECES,
+                         "T must be found under the (n=1) label")
 
 
 if __name__ == "__main__":
