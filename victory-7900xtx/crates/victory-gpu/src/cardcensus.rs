@@ -48,7 +48,7 @@
 //!   read the file. It also fails if the call is in `host.rs` while an
 //!   `#[ignore]` naming this ticket is on the test above: the attribute has to
 //!   go with the call, or the merged gate reports one ignored test and passes.
-//!   The attribute is gone — the call is at `host.rs:11162`.
+//!   The attribute is gone: the call stands beside `late_line(frames)`.
 //! - `tests::a_five_second_gate_cannot_hide_a_drain` — the five-region
 //!   detector, with the real `card_kinds()` drain as its positive control.
 //!

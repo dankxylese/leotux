@@ -158,8 +158,10 @@ without its production change, which is what the tests-only commit was for.
 
 ## Production 1: the drain call (done)
 
-`host.rs:11162` — one statement, in the `meter_lines` closure's own body,
-immediately after `late_line(frames);` and before the `if !five` at 11243:
+`host.rs:11272` (all line numbers from here on are at this round's head,
+`f349f808`) — one statement, in the `meter_lines` closure's own body
+(11245-11522), immediately after `late_line(frames);` and before the `if !five`
+at 11353:
 
 ```rust
             late_line(frames);
@@ -179,9 +181,9 @@ The `#[ignore = "T008c …"]` on
 `the_drain_is_one_call_at_the_meter_lines_site` is deleted in the same commit,
 so the contract now runs instead of being skipped. Checked by hand against the
 source text before committing (no compiler): one `cardcensus::line(frames);`,
-one `cardcensus::line(`; not in `fn late_line` (4254-4387); the innermost brace
-pair around it is the meter closure's own (11135-11412); outside every
-five-region (11130-11132, 11134, and the early-out 11243-11412). Twelve lines
+one `cardcensus::line(`; not in `fn late_line` (4281-4414); the innermost brace
+pair around it is the meter closure's own (11245-11522); outside every
+five-region (11240-11242, 11244, and the early-out 11353-11522). Twelve lines
 later the five-second lines begin, as before.
 
 ## Production 2-4: the class, the plan and the pendings
@@ -330,16 +332,16 @@ Next gate: the focused `cardcensus` filter on the Windows target — **18 passed
 now find:
 
 - `the_plan_counts_every_joined_range_with_its_own_class_and_stage` —
-  `host.rs:5265` (the declared ranges' block, 5249-5289) and `host.rs:5314`
-  (the looked ranges' block, 5296-5325), one `planned` beside each push, 8
-  arguments each;
-- `the_pre_join_side_is_declared_before_the_join` — `host.rs:5226`, in the
-  zip loop at 5219-5227, which holds no `shadow.card_span(`;
+  `host.rs:5267` (beside the declared ranges' push, 5277) and `host.rs:5316`
+  (beside the looked ranges' push, 5302), 8 arguments each, in each push's own
+  block;
+- `the_pre_join_side_is_declared_before_the_join` — `host.rs:5228`, in the zip
+  loop at 5221-5229, which holds no `shadow.card_span(`;
 - `a_draw_and_a_dispatch_each_count_their_pendings_once` —
   `draw.rs:3261` (`fn dispatch`, `Some(invocations)`) and `draw.rs:4414`
   (`fn drew`, `None`), with `bind` summing the sites;
 - `the_census_key_is_the_span_traffic_records` — `planned` and `declaration`
-  keyed `shadow.span()`, and traffic's two sites (`host.rs:5125`, `5595`)
+  keyed `shadow.span()`, and traffic's two sites (`host.rs:5127`, `5597`)
   unchanged on the same span.
 
 The non-feature full serial is unchanged from `3bb4f956`: every `cardcensus`
