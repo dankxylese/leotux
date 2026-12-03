@@ -840,12 +840,14 @@ that finds the copy moved keeps its own run.
 
 **The test**, committed alone first (`60302a1f`):
 `host::refresh_tests::a_second_use_after_a_landing_keeps_its_own_refresh`
-(`host.rs:13393`). One copy, one plan, a declared range before the plan; the
+(`host.rs:13399`). One copy, one plan, a declared range before the plan; the
 first use claims and drops the run; a `copy_back_done` moves the epoch and leaves
 the landing's bytes in title memory; the second use queues a run inside the claim
 and resolves. Asserts, in order: the epoch moved; the second answer is the
-recorded `Claimed`; the queued run **survives**; and after `batch.flush()` the
-copy holds the landed bytes, which no run of the plan ever took.
+recorded `Claimed`; the queued run **survives**; the copy does not yet hold the
+landing; and after `batch.flush()` the copy holds the landed bytes, which no run
+of the plan ever took. (The fixture's span lay outside the run at first —
+Finding 5; corrected in `f6a9517e`.)
 
 **Predicted RED without the guard** — remove the
 `&& shadow.pending_epoch() == slot.pending_epoch()` condition:
@@ -942,6 +944,65 @@ plain null-base views, and the pair of blocks, not the start, is what is chosen.
   production reads it until T004's production stage does", long after both readers
   landed. Both are gone (`bf271efd`).
 
+### Finding 5 (blocking, measured at `1dc34212`): the second-use fixture's byte assertion was unsatisfiable
+
+The orchestrator ran the test on the Windows target in the prefixed gate
+environment and it panicked at `host.rs:13448` with `the second use's refresh did
+not run: the copy still holds what the landing replaced` — left all zeros, right
+the landed bytes. The three other new tests passed.
+
+**The diagnosis is confirmed, and the guard is not at fault.** `Shadow::update`
+clips every ask to the span asked for (`shadow.rs`, `asks` and `update`), and both
+runs in the fixture ask for `[0, PAGE)`: the plan's `Runs(vec![(0, PAGE)])` and
+the second use's `batch.add(&copy, 0, PAGE)`. The landing was written at
+`FROM = PAGE + 512` — outside that span, and (`PAGE` being 64 KiB in this module) in
+the copy's **second** page. Nothing a refresh of the claim's span does can copy a
+byte outside it, so the last assertion could not pass under any behaviour of the
+guard: it was a fixture defect, not a missing check. The guard's own witness — the
+run-stays-queued assertion — never fired, which is exactly what the measured
+failure shows.
+
+The other hazard the brief raised does not apply, and nothing was added for it:
+the refresh does see the landing. `title(len, false)` is `MEM_WRITE_WATCH`
+(`host.rs`, `fn title`), so `update_gap`'s ask (`shadow.rs:5470`, `writes_taken`)
+has the test's direct write reported by the kernel; and a copy whose journal
+cannot answer for the span falls to `NOT_WATCHED` and copies it whole
+(`shadow.rs:5498-5505`). Either way, a refresh of `[0, PAGE)` takes title
+memory's bytes there. No journal note, no seam and no `Host` was needed: the test
+still drives `Plan` and `Batch` directly.
+
+**The correction** (`f6a9517e` — the test alone, no production change):
+`FROM = PAGE / 4` (16 KiB) with `N = 1024`, so the landed range
+`[16 KiB, 17 KiB)` lies strictly inside the `[0, PAGE)` the plan's run and the
+second use's refresh both name. A `const` assertion holds it there —
+`assert!(FROM + N <= PAGE)` — so a later edit cannot move the landing back out of
+the span under test and silently restore the unsatisfiable shape. The copy is also
+read **before** the flush and asserted not to hold the landing
+(`the copy already holds the landing: the flush below would prove nothing`), so
+the assertion after the flush is the refresh's work and not bytes the copy already
+had. The declaration, the epoch assertion, the "recorded `Claimed` stands"
+assertion and the run-stays-queued assertion are unchanged.
+
+**The guard-removal RED, re-predicted.** Drop
+`&& shadow.pending_epoch() == slot.pending_epoch()` from `Batch::resolve`'s `if
+let`, nothing else:
+
+```
+thread 'host::refresh_tests::a_second_use_after_a_landing_keeps_its_own_refresh' panicked at
+crates/victory-gpu/src/host.rs:13444:
+a run queued after the copy's first use was dropped: the landing moved the copy's
+declared set, so the claim no longer describes its bytes and the second use's own
+refresh must stay
+```
+
+First order is unchanged in kind and text: that assertion is the guard's own, and
+it is reached before the copy is touched. What changes is the **second-order**
+check (that assertion removed as well): the byte assertion at `host.rs:13466` now
+genuinely fails — `the second use's refresh did not run: the copy still holds what
+the landing replaced`, left zeros — where before this fix that same failure was
+the fixture's and proved nothing. With the guard restored the run survives and the
+flush copies the landing: step 1 GREEN again.
+
 ## What the orchestrator runs (Windows target, from `victory-7900xtx/`)
 
 ```
@@ -950,7 +1011,10 @@ cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windo
   --test-threads=1 --exact host::refresh_tests::a_second_use_after_a_landing_keeps_its_own_refresh
 # 2. the mutation: in crates/victory-gpu/src/host.rs, Batch::resolve, drop the
 #    `&& shadow.pending_epoch() == slot.pending_epoch()` of the `if let`, nothing
-#    else → expect the RED quoted above; restore → 1 GREEN again (control)
+#    else → expect Finding 5's re-predicted RED (the run-stays-queued assertion,
+#    `host.rs:13444`); restore → 1 GREEN again (control)
+#    (cross-check, not a gate: with that assertion removed as well, the byte
+#    assertion at `host.rs:13466` fails — reachable only since `f6a9517e`)
 # 3. the other two new tests (expect 2 passed)
 cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
   --test-threads=1 --exact \
@@ -987,9 +1051,20 @@ Nothing was executed. `cargo fmt --check` still cannot gate (the tree is not
 rustfmt-clean, and the pinned toolchain has no rustfmt component here); `git diff
 --check` is clean.
 
+Run again over the fixture correction (`f6a9517e`, same target and flags):
+`Finished diag profile` in 1m 30s, `victory-gpu (lib test) generated 6 warnings`
+(the same six), and the same executable path,
+`target/x86_64-pc-windows-msvc/diag/deps/victory_gpu-8c29ef6a6745f80e.exe` — the
+`const` assertion and the pre-flush read add no warning and no new symbol.
+Nothing was executed: no Windows test binary, no Wine, no game.
+
 Lane state: **`production-ready`**, returned from review with its substantive
 finding closed. The focused GREEN, the two mutations, the switch control, the full
-serial gate and a fresh independent verdict are the orchestrator's. No runtime
-candidate, no merge and no FPS claim follows from these deterministic results.
+serial gate and a fresh independent verdict are the orchestrator's. What that
+first measurement found — the second-use test's byte assertion was unsatisfiable as
+built — is diagnosed and corrected here (`f6a9517e`), with the guard-removal RED
+re-predicted; the G/Y of the corrected test is still the orchestrator's to
+measure. No runtime candidate, no merge and no FPS claim follows from these
+deterministic results.
 The shared `docs/knowledge-base/TODO.md`, `strategy.md` and `closed-paths.md` were
 not edited.
