@@ -583,3 +583,95 @@ that averaged all sixty ticks would answer 55000 where the line says 10000.
 
 Expected now: `python -I tests/test_frame_budget.py` -> **Ran 18 tests, OK**
 (the seventeen above plus `test_18_the_gate_reads_the_window_the_report_prints`).
+
+## Second verdict at `7a5e9d5f`: PASS WITH NOTES
+
+S1, S2 and S3 closed in the dangerous direction; each special case was probed
+and the verifier could not build an input that returns GO where section 5 says
+STOP. One defect survived, in the safe direction -- a STOP on a run section 5
+permits, which spends the mechanism's only gate on a false alarm -- plus seven
+notes and a logging nit.
+
+### N1 -- `pixel_only` judged `+gfx`, which section 5 permits
+
+The term was `compute_share > 0 and marks_unbounded == 0`. `+gfx` prints when
+*any* pixel-stage pending mark exists (`cardcensus.rs:513`, from
+`pending.unbounded`), so a key at 99.5% compute-covered with a trace of pixel
+coverage stopped: `pixel_only`, with all eight numeric terms holding, while
+`m_compute`'s own bound (pixel share <= 0.20) passed. The measured case was
+`cs 78000 / ps 400` with `marks<=353+gfx`, STOP; without `+gfx`, GO.
+
+The term is now the share alone -- `compute_share > 0`, which is exactly
+"coverage from pixel stages only", section 5's words -- and `marks_unbounded`
+is reported as a sample and stated in the term's detail, never judged:
+
+    elif term_id == "pixel_only":
+        record = gate_term(
+            name, compute_share, 0.0, compute_share > 0.0,
+            "compute share %.4f, pixel share %.4f, marks unbounded %d"
+            % (compute_share, pixel_share, marks_unbounded))
+
+`m_compute` keeps the 80/20 split, which is the term section 5 gives that job
+to. Two new tests: `test_19_a_pixel_share_does_not_stop_a_compute_covered_key`
+(99.5% compute, `+gfx` present -> GO, and the text states the flag it read) and
+`test_20_pixel_only_coverage_stops_the_gate` (`cs 0 / ps 78400` -> STOP
+`m_compute, pixel_only`). **N6**: the old control set `covered_compute=0`
+alongside `marks_unbounded=1`, so deleting the clause passed all 18 tests --
+test 19 is the fixture that can see the deletion, and it is the only one that
+puts a compute-covered key beside `+gfx`.
+
+### N2 -- the record now states what it read
+
+`pixel_only` printed `value=0.9949 threshold=0.0 FAILED` in both the GO and the
+STOP run, and `marks_unbounded` appeared nowhere in text mode. `gate_term` now
+takes an optional `detail`, and `journal_gate_text` prints it in parentheses
+beside the value, so a STOP traces to the numbers judged:
+
+    compute share of covered > 0 (coverage is not pixel-only): value=0.9949
+    threshold=0.0 holds (compute share 0.9949, pixel share 0.0051, marks unbounded 1)
+
+### N3 -- the key, and how many ticks it saw
+
+`window["keys"][0]` was the first key ever accepted, whose window series could
+be short while the run moved on. The gate now takes the key with the most
+accepted prints in the window (ties to the first seen, the heaviest of the first
+tick), and text mode prints `ticks=` in the samples line and says which key the
+answer is for.
+
+### N4 -- `f_pieces_window` from the same window
+
+It medianed every traffic record while `F` used the window. Both now read
+`records[-CENSUS_WINDOW:]`.
+
+### N5 -- the head/copy cross-check
+
+A print's lines must agree: more copy lines than the head counted, or a copy
+declaring more than the tick's whole, is a print this parser does not
+understand. It is refused as `inconsistent` -- a fourth refusal reason, named in
+`trace.census.refused` and in the gate's own refusal -- rather than standing in
+for a sounder sample. Both are checked before the print is accepted.
+
+### N7 -- an unknown term id fails closed
+
+The `else:` made any future id behave as `pixel_only`. It is now
+`elif term_id == "pixel_only"`, and an id with no rule raises `ReportError`
+(exit 2, naming the id) instead of inheriting a term's rule.
+
+### N8 -- gates are recorded by head
+
+Every gate log under `run-dirs/review-gates/t008d/` and the head it measured:
+
+| log | head | result |
+|---|---|---|
+| `red-tests-only.log` | `d75d4370` | 2 failures + 1 error; test 13 was a setup failure (fixture had no sample the parser read) |
+| `red-tests-only-corrected.log` | `a7102520` | 1 failure + 2 errors: the intended RED |
+| `green-test_frame_budget.log` | `c0c77102` | 3 failures: `IndexError: no such group` in the head accessor |
+| `green-26a34c4e.log` | `26a34c4e` | 3 failures: the `(n=K)` resolver and test 13's word-wide assertion |
+| (this head) | -- | not yet measured |
+
+Convention from here: a gate log is named `green-<head>.log` / `red-<head>.log`
+so the file and the commit it measured cannot separate.
+
+Expected now: `python -I tests/test_frame_budget.py` -> **Ran 20 tests, OK**
+(the eighteen above plus `test_19_a_pixel_share_does_not_stop_a_compute_covered_key`
+and `test_20_pixel_only_coverage_stops_the_gate`).
