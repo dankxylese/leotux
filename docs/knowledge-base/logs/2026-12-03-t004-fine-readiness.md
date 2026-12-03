@@ -352,6 +352,26 @@ already uses, not a sleep standing in for a condition. Every wait on the propert
 itself keeps its 120 s deadline, and the assertions are the same three as
 before.
 
+**Measured on Linux, before committing it** (`wide`, `wide_each`, the workers'
+queue and the gate copied verbatim from the two files into a standalone
+simulation at `~/.hermes/cache/scratch/t004-wide-sim.rs`, outside Git — the
+Windows binary itself is the orchestrator's to run):
+
+- The sketch (2 slots, the failing slot armed, nothing else): of 60 runs the
+  failing run landed on the plan's own thread **37** times and on a kept thread
+  23 — the coin flip above, and 62% of mutation runs would have left the guard
+  unexercised.
+- This test's construct, 200 runs: the plan's thread held slot 0 160 times, slot
+  1 25 times, neither 15 (`neither` is the fallback the test tolerates). The
+  per-run guard caught **400** panics (two a run, as expected), the outer catch
+  **0**, and the plan was `Failed` before the held run was let go every time.
+- The same construct with the per-run guard removed, one run in its own
+  process: after the kept thread's run panicked the plan stayed `Running`
+  (state 1, never `Failed`/`Done`), the plan's thread never came back, and
+  letting its own held run go afterwards did not free it — the joiner that a
+  waiter would be is waiting for ever. That is exactly the RED the 120 s
+  deadline turns into a failure.
+
 Test-harness changes, both in `host/plan.rs`'s `#[cfg(test)] mod gate`, no
 production line touched:
 
