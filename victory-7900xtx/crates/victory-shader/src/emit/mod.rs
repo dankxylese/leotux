@@ -99,6 +99,7 @@ mod permlane_tests;
 mod rect;
 mod sampler;
 mod shader;
+pub mod store;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -427,12 +428,17 @@ pub struct HostShader {
     /// parameter): the host then takes every view the shader names as
     /// written.
     ///
+    /// Each entry also says what kind of store names it and how many
+    /// instructions do ([`store::StoredView`]); the host declares a view
+    /// written for the same reasons it did before, and reads the class only
+    /// for the census.
+    ///
     /// The host's copies of title buffers are compared on the card to find
     /// what the shaders wrote: a view the code cannot store through need not
     /// be declared written, and its 64 KiB pieces need not be hashed — a
     /// whole-buffer heap view is declared by every draw that binds one,
     /// whether it stores there or only reads.
-    pub stored_views: Option<Vec<(u8, Option<u32>)>>,
+    pub stored_views: Option<Vec<store::StoredView>>,
     /// Table descriptors (root parameter, dword offset in the table) whose
     /// buffer the shader reads or writes sixteen bits a channel
     /// (`buffer_load_format_d16_*`, `buffer_store_format_d16_*`), in
@@ -997,10 +1003,10 @@ fn stored_views(
     p: &ir::Program,
     res: &resource::Resources,
     layout: &[crate::native::RootParam],
-) -> Option<Vec<(u8, Option<u32>)>> {
+) -> Option<Vec<store::StoredView>> {
     use crate::gfx10::Encoding;
     use resource::{CODE, MEMORY, Source};
-    let mut out: Vec<(u8, Option<u32>)> = Vec::new();
+    let mut out: Vec<store::StoredView> = Vec::new();
     for d in &res.descriptors {
         let inst = p.blocks.get(d.site.0)?.insts.get(d.site.1)?;
         // An instruction the decoder does not name could be any store.
@@ -1015,6 +1021,10 @@ fn stored_views(
         {
             continue;
         }
+        // What kind of store it is. A name the table does not know is
+        // `OTHER`, never a dword store, so a class read wrongly can only
+        // make a view look less coverable, not more.
+        let class = store::store_class(name).unwrap_or(store::StoreClass::OTHER);
         for leaf in d.source.leaves() {
             match leaf {
                 Source::Loaded { load, first } => {
@@ -1023,7 +1033,12 @@ fn stored_views(
                     let dwords = (a.offset + 4 * u32::from(*first)) / 4;
                     // A descriptor picked by an index the code computes: any
                     // descriptor of its table may be the one stored through.
-                    out.push((rp.slot, a.dynamic.is_none().then_some(dwords)));
+                    out.push(store::StoredView {
+                        slot: rp.slot,
+                        at: a.dynamic.is_none().then_some(dwords),
+                        class,
+                        sites: 1,
+                    });
                 }
                 // A descriptor built around an address in the code: a root
                 // view, which the host declares whole ([`Source::Built`]).
@@ -1035,7 +1050,12 @@ fn stored_views(
                     if !matches!(rp.root, RootType::Descriptor) {
                         return None;
                     }
-                    out.push((rp.slot, Some(0)));
+                    out.push(store::StoredView {
+                        slot: rp.slot,
+                        at: Some(0),
+                        class,
+                        sites: 1,
+                    });
                 }
                 // A descriptor fixed in the code reads like any other; it
                 // names no root parameter, so no view of the title's.
@@ -1050,9 +1070,10 @@ fn stored_views(
             }
         }
     }
-    out.sort_unstable();
-    out.dedup();
-    Some(out)
+    // One entry a view: classes unioned, sites summed. (A store whose
+    // descriptor the code picks among several leaves one site at each view it
+    // may name; the count errs high, which is the safe side for a cost.)
+    Some(store::merge_views(out))
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed

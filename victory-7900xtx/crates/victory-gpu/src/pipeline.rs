@@ -144,13 +144,15 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
-    /// The views its code stores through, as (root parameter, dword offset
-    /// of the descriptor in its table; `None`: any descriptor of that
-    /// parameter), or `None` when the translation cannot tell
+    /// The views its code stores through
+    /// ([`victory_shader::emit::store::StoredView`]: root parameter, dword
+    /// offset of the descriptor in its table, the store class, and the sites
+    /// that name it), or `None` when the translation cannot tell
     /// ([`victory_shader::emit::HostShader::stored_views`]). What a draw does
     /// not declare written is not hashed on the card
-    /// (`crate::draw::narrow_declarations`).
-    pub(crate) stored: Option<Vec<(u8, Option<u32>)>>,
+    /// (`crate::draw::narrow_declarations`); the class is read only for the
+    /// census, never by the declaration.
+    pub(crate) stored: Option<Vec<victory_shader::emit::store::StoredView>>,
 }
 
 #[cfg(windows)]

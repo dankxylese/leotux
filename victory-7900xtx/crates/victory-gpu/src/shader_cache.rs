@@ -25,10 +25,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key. (0x4c00_0003:
-/// the Linux tree's, with #927's half views.)
-const FORMAT: u32 = 0x4c00_0003;
+/// the Linux tree's, with #927's half views. 0x4c00_0004: a stored view
+/// carries its store class and site count.)
+const FORMAT: u32 = 0x4c00_0004;
 
 use victory_pipeline::{Cache, Converter};
+use victory_shader::emit::store;
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
@@ -311,7 +313,9 @@ fn cached_by(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSL3";
+/// The first four bytes of an entry: an entry of an older encoding is
+/// refused here, before any of its words are read.
+const MAGIC: &[u8; 4] = b"VSL4";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -410,17 +414,17 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
-    // What the code stores through ([`HostShader::stored_views`]): a word of
-    // all ones for "cannot tell".
-    match &s.stored_views {
-        None => word(&mut out, u32::MAX),
-        Some(views) => {
-            word(&mut out, views.len() as u32);
-            for &(slot, at) in views {
-                word(&mut out, u32::from(slot));
-                word(&mut out, at.unwrap_or(u32::MAX));
-            }
-        }
+    // What the code stores through ([`HostShader::stored_views`]): four words
+    // a view (slot, dword, store class, sites), and a word of all ones for
+    // "cannot tell" ([`store::put_views`]).
+    let views = match &s.stored_views {
+        None => store::Views::Unknown,
+        Some(views) => store::Views::Known(views.clone()),
+    };
+    let mut views_words = Vec::new();
+    store::put_views(&views, &mut views_words);
+    for views_word in views_words {
+        word(&mut out, views_word);
     }
     out
 }
@@ -497,35 +501,39 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    let stored_views = match r.word()? {
-        u32::MAX => None,
-        n => {
-            let n = n as usize;
-            let mut views = Vec::with_capacity(n.min(256));
-            for _ in 0..n {
-                let slot = u8::try_from(r.word()?).ok()?;
-                let at = match r.word()? {
-                    u32::MAX => None,
-                    at => Some(at),
-                };
-                views.push((slot, at));
-            }
-            Some(views)
-        }
+    // The stored views are the entry's last section, four words a view
+    // ([`store::take_views`]): a section of the older two-word shape, or one
+    // whose class word this build does not name, refuses the whole entry
+    // rather than reading a class it does not hold.
+    let rest = r.0;
+    if !rest.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut views_rest = Vec::with_capacity(rest.len() / 4);
+    for views_word in rest.chunks_exact(4) {
+        views_rest.push(u32::from_le_bytes(<[u8; 4]>::try_from(views_word).ok()?));
+    }
+    let mut section = views_rest.as_slice();
+    let stored_views = match store::take_views(&mut section)? {
+        store::Views::Unknown => None,
+        store::Views::Known(views) => Some(views),
     };
-    r.0.is_empty().then_some((
+    if !section.is_empty() {
+        return None;
+    }
+    Some((
         HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        stored_views,
+            stage,
+            dxil,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+            half_views,
+            stored_views,
         },
         made_by,
     ))
@@ -565,6 +573,57 @@ mod tests {
             half_views: vec![(0, 8), (4, 0)],
             stored_views: None,
         }
+    }
+
+    /// The entry's format, through a call so the assertion is on a value.
+    fn entry_format() -> u32 {
+        FORMAT
+    }
+
+    /// RED until T008a's production step. `stored_views` entries gain a store
+    /// class and a site count, so the words an entry holds change and both
+    /// markers must move with them: `0x4c00_0003` names the two-word section
+    /// (`shader_cache::encode`'s last block), and `MAGIC`'s byte names the
+    /// encoding a reader trusts. A cache still keyed `0x4c00_0003` would serve
+    /// entries the new decode refuses, or read them without a class; an entry
+    /// still starting `VSL3` would be read with the wrong section shape.
+    /// (`victory_shader::emit::store::take_views` refuses a two-word section
+    /// as the second line of defence.)
+    #[test]
+    fn the_entry_marker_moves_with_the_store_class() {
+        assert_eq!(
+            entry_format(),
+            0x4c00_0004,
+            "FORMAT must move with the entry's stored-views words"
+        );
+        assert_eq!(MAGIC, b"VSL4", "an older entry is refused at its first four bytes");
+    }
+
+    /// The entry's stored-views section carries each view's class and site
+    /// count. Added with the production step (it cannot be RED before it
+    /// exists); it is the control for `encode`/`decode`'s use of
+    /// [`store::put_views`] — writing the class word as anything else, or
+    /// dropping it, leaves it the only failing test.
+    #[test]
+    fn an_entry_carries_the_store_class_and_sites() {
+        use victory_shader::emit::store::{StoreClass, StoredView};
+        let mut s = shader();
+        s.stored_views = Some(vec![
+            StoredView {
+                slot: 0,
+                at: None,
+                class: StoreClass::DWORD,
+                sites: 2,
+            },
+            StoredView {
+                slot: 4,
+                at: Some(8),
+                class: StoreClass::DWORD.or(StoreClass::ATOMIC),
+                sites: 1,
+            },
+        ]);
+        let bytes = encode(&s, "build");
+        assert_eq!(decode(&bytes), Some((s, b"build".to_vec())));
     }
 
     #[test]
