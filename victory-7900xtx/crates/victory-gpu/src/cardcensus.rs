@@ -214,7 +214,9 @@ fn on() -> bool {
             return false;
         }
     }
-    toggled!("VICTORY_CARD_CENSUS")
+    // By its crate path: `switch` is declared after this module, so the bare
+    // name would not resolve (every call site in this crate names it so).
+    crate::toggled!("VICTORY_CARD_CENSUS")
 }
 
 /// The switch as a test flips it (`tests::off_ticks_still_drain`).
