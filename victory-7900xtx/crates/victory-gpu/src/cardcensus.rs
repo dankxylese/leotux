@@ -29,14 +29,25 @@
 //! Cadence (T036's rule, §2.4): [`line`] is the only drain and the only
 //! printer, called once per tick with that tick's own frame count. Nothing
 //! else divides a census counter, and no counter is drained inside a
-//! five-second block. `tests::a_five_second_gate_cannot_hide_a_drain` reads
-//! `host.rs` and fails if a later change puts one there.
+//! five-second block. Two tests read `host.rs` and hold that:
+//!
+//! - `tests::the_drain_is_one_call_at_the_meter_lines_site` — exactly one
+//!   `cardcensus::line(frames);`, in the meter's closure beside
+//!   `late_line(frames)`, which runs on every tick; not in `fn late_line`,
+//!   which returns early under `VICTORY_GPU_TIMING` and `VICTORY_LATE_WAIT=0`
+//!   and would leave the counters counting with no drain; not inside a
+//!   five-second block. Zero calls fail: a census without a drain is not a
+//!   census.
+//! - `tests::a_five_second_gate_cannot_hide_a_drain` — the five-region
+//!   detector, with the real `card_kinds()` drain as its positive control.
 //!
 //! `VICTORY_CARD_CENSUS` (`0` turns it off; `VICTORY_AB` flips it while the
-//! title runs) is the kill switch: off, the counters are still taken and the
-//! map is still drained and dropped every tick — bounded either way — and no
-//! line is printed. The module is a `diagnostics` build's, so a production
-//! build compiles none of it.
+//! title runs) is the kill switch. Off, the line and its sort are skipped and
+//! nothing else: every declaration and every pending still takes the map's
+//! lock and still counts, and the map is still drained and dropped each tick.
+//! The switch saves the print, not the cost of the call sites — bounded either
+//! way. The module is a `diagnostics` build's, so a production build compiles
+//! none of it, call sites included.
 //!
 //! Printing, one line per tick and only when the map held something:
 //!
@@ -570,9 +581,18 @@ mod tests {
         all.as_ref()?.get(&span).map(|s| s.copy.why)
     }
 
-    /// Every byte position `needle` starts at.
+    /// Every byte position `needle` starts at in `text` with its strings and
+    /// comments blanked: a call a comment mentions is not a call, and the
+    /// positions are the source's own, so an offset found here indexes `text`.
     fn occurrences(text: &str, needle: &str) -> Vec<usize> {
-        text.match_indices(needle).map(|(at, _)| at).collect()
+        let code = code(text);
+        let needle = needle.as_bytes();
+        if needle.is_empty() || code.len() < needle.len() {
+            return Vec::new();
+        }
+        (0..=code.len() - needle.len())
+            .filter(|&at| &code[at..at + needle.len()] == needle)
+            .collect()
     }
 
     /// `text` with everything that is not code blanked out — strings, byte
@@ -740,13 +760,96 @@ mod tests {
     }
 
     /// `fn late_line`'s body: from its signature to the first `}` in column
-    /// zero after it (`host.rs`'s functions end that way).
-    fn late_line(text: &str) -> (usize, usize) {
-        let at = text
-            .find("fn late_line(frames: f64)")
-            .expect("fn late_line in host.rs");
-        let close = text[at..].find("\n}\n").expect("late_line's closing brace") + at;
-        (at, close)
+    /// zero after it (`host.rs`'s functions end that way). `None` when the
+    /// source has no such function, so a control source need not have one.
+    fn late_line(text: &str) -> Option<(usize, usize)> {
+        let at = text.find("fn late_line(frames: f64)")?;
+        let close = text[at..].find("\n}\n")? + at;
+        Some((at, close))
+    }
+
+    /// The meter's closure body: where the tick's lines are made, on a thread
+    /// of its own, and where `late_line(frames)` is called on every tick.
+    /// From the `{` after `meter_lines(move ||` to its matching `}`.
+    fn meter_lines_body(text: &str) -> Option<(usize, usize)> {
+        let at = text.find("meter_lines(move ||")?;
+        let open = at + text[at..].find('{')?;
+        let close = braces(&code(text)).into_iter().find(|&(o, _)| o == open)?.1;
+        Some((open, close + 1))
+    }
+
+    /// The drain contract applied to one `host.rs` source: exactly one
+    /// `cardcensus::line(frames);`, of the tick's own frames, in the meter's
+    /// closure — the one place that runs every tick — and in neither place a
+    /// tick does not reach. `Err` names the part the source breaks.
+    ///
+    /// Not in `fn late_line`: that function returns early when
+    /// `VICTORY_GPU_TIMING` is set or `VICTORY_LATE_WAIT` is `0`, so a drain
+    /// inside it goes silent exactly under the switches a gate run uses while
+    /// the counters go on counting — a run-cumulative total divided by one
+    /// tick's frames. Not in a five-second block, nor after an
+    /// `if !five { return; }`: one tick's frames over five seconds' counters is
+    /// T036's cadence.
+    ///
+    /// Zero calls fail: a census with no drain counts into a map that is never
+    /// printed and never dropped, which is not the thing this module is for.
+    fn drain_site(text: &str) -> Result<usize, String> {
+        const CALL: &str = "cardcensus::line(frames);";
+        let calls = occurrences(text, CALL);
+        let named = occurrences(text, "cardcensus::line(");
+        if calls.len() != named.len() {
+            return Err(format!(
+                "{} call(s) of cardcensus::line(, {} of `{CALL}`: the drain takes this tick's own \
+                 frames and nothing else",
+                named.len(),
+                calls.len()
+            ));
+        }
+        let at = match *calls.as_slice() {
+            [] => {
+                return Err(format!(
+                    "no `{CALL}` in host.rs: the census would count and never drain, or T008c's \
+                     call site was dropped"
+                ));
+            }
+            [at] => at,
+            ref many => {
+                return Err(format!(
+                    "{} calls of `{CALL}`: one tick, one drain",
+                    many.len()
+                ));
+            }
+        };
+        if late_line(text).is_some_and(|(from, to)| from <= at && at < to) {
+            return Err(
+                "the drain is inside fn late_line, which returns early under VICTORY_GPU_TIMING \
+                 and VICTORY_LATE_WAIT=0: the census would be silent under exactly the switches a \
+                 gate run sets, and its counters would divide a run-cumulative total by one tick's \
+                 frames"
+                    .to_string(),
+            );
+        }
+        for (from, to) in five_regions(text) {
+            if from <= at && at < to {
+                return Err(
+                    "the drain is in a five-second block (or after an `if !five { return; }`): a \
+                     five-second count over one tick's frames is T036's cadence"
+                        .to_string(),
+                );
+            }
+        }
+        match meter_lines_body(text) {
+            None => Err(
+                "meter_lines' closure was not found: the drain has to sit in it, beside \
+                 late_line(frames), so that it runs on every tick"
+                    .to_string(),
+            ),
+            Some((from, to)) if !(from <= at && at < to) => Err(
+                "the drain is outside the meter_lines closure: it does not run on every tick"
+                    .to_string(),
+            ),
+            Some(_) => Ok(at),
+        }
     }
 
     #[test]
@@ -792,23 +895,114 @@ mod tests {
     }
 
     #[test]
+    fn the_drain_is_one_call_at_the_meter_lines_site() {
+        const HOST: &str = include_str!("host.rs");
+        // Exactly one `cardcensus::line(frames);`, in the meter's closure —
+        // beside `late_line(frames)` — and outside the two places a tick does
+        // not reach. RED until T008c adds the call: the message names the
+        // missing part.
+        let at = drain_site(HOST).unwrap_or_else(|why| panic!("host.rs: {why}"));
+        // It stands on its own, so no third condition wraps it (`if frames >
+        // 0.0`, say): the two conditions that could are the ones the contract
+        // already rules out, and this catches the next one.
+        let line_from = HOST[..at].rfind('\n').map_or(0, |n| n + 1);
+        let line_to = HOST[at..].find('\n').map_or(HOST.len(), |n| at + n);
+        assert_eq!(
+            HOST[line_from..line_to].trim(),
+            "crate::cardcensus::line(frames);",
+            "the drain is not a statement of its own"
+        );
+    }
+
+    #[test]
+    fn the_drain_contract_rejects_what_it_must() {
+        // A source that satisfies it, so the rejections below are not a
+        // checker that refuses everything.
+        let good = concat!(
+            "fn late_line(frames: f64) {\n",
+            "}\n",
+            "fn meter_lines(move || {\n",
+            "    late_line(frames);\n",
+            "    crate::cardcensus::line(frames);\n",
+            "});\n",
+        );
+        assert!(drain_site(good).is_ok(), "{:?}", drain_site(good));
+
+        // Zero calls: the census would count into a map nothing drains. This
+        // is host.rs before T008c, and it has to be a failure rather than a
+        // licence to forget the call.
+        let none = "fn late_line(frames: f64) {\n}\n";
+        assert!(drain_site(none).is_err(), "zero calls must fail");
+
+        // Inside `fn late_line`: silent under `VICTORY_GPU_TIMING` and
+        // `VICTORY_LATE_WAIT=0`, which return before it.
+        let inside = concat!(
+            "fn late_line(frames: f64) {\n",
+            "    cardcensus::line(frames);\n",
+            "}\n",
+        );
+        assert!(
+            drain_site(inside).is_err(),
+            "a drain inside fn late_line must fail"
+        );
+
+        // Inside the five-second block: one tick's frames over five seconds'
+        // counters.
+        let gated = concat!(
+            "fn late_line(frames: f64) {\n",
+            "}\n",
+            "fn tick() {\n",
+            "    let five = true;\n",
+            "    if five {\n",
+            "        cardcensus::line(frames);\n",
+            "    }\n",
+            "}\n",
+        );
+        assert!(drain_site(gated).is_err(), "a five-second drain must fail");
+
+        // Outside the meter's closure: it does not run on every tick.
+        let elsewhere = concat!(
+            "fn late_line(frames: f64) {\n",
+            "}\n",
+            "fn meter_lines(move || {\n",
+            "    late_line(frames);\n",
+            "});\n",
+            "fn tick(frames: f64) {\n",
+            "    cardcensus::line(frames);\n",
+            "}\n",
+        );
+        assert!(
+            drain_site(elsewhere).is_err(),
+            "a drain outside the meter_lines closure must fail"
+        );
+
+        // An argument that is not the tick's own frames: a five-second
+        // divisor, or a fixed one.
+        for argument in ["cardcensus::line(frames / 5.0);", "cardcensus::line(1.0);"] {
+            let wrong = format!(
+                "fn late_line(frames: f64) {{\n}}\nfn meter_lines(move || {{\n    \
+                 late_line(frames);\n    {argument}\n}});\n"
+            );
+            assert!(drain_site(&wrong).is_err(), "`{argument}` must fail");
+        }
+
+        // Two calls: one tick, one drain.
+        let twice = concat!(
+            "fn late_line(frames: f64) {\n",
+            "}\n",
+            "fn meter_lines(move || {\n",
+            "    cardcensus::line(frames);\n",
+            "    late_line(frames);\n",
+            "    cardcensus::line(frames);\n",
+            "});\n",
+        );
+        assert!(drain_site(twice).is_err(), "two drains must fail");
+    }
+
+    #[test]
     fn a_five_second_gate_cannot_hide_a_drain() {
         const HOST: &str = include_str!("host.rs");
-        // The one drain: at most one call, and in `late_line`.
-        let calls = occurrences(HOST, "cardcensus::line(");
-        assert!(
-            calls.len() <= 1,
-            "one tick, one drain: {} calls of cardcensus::line(",
-            calls.len()
-        );
-        let late = late_line(HOST);
-        if let Some(&at) = calls.first() {
-            assert!(
-                late.0 <= at && at < late.1,
-                "cardcensus::line( is called outside fn late_line: a second drain would divide by a divisor it does not have"
-            );
-        }
-        // And no counter at all inside the five-second block.
+        // No counter at all inside the five-second block.
         let regions = five_regions(HOST);
         // The guard must be able to see the block it guards: the card kinds
         // drain is inside it (`CARD_KINDS`, the T036 cadence the census exists
