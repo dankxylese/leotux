@@ -622,3 +622,143 @@ independent verifier verdict are the orchestrator's. No runtime candidate, no
 merge and no FPS claim follows from these deterministic results. The shared
 `docs/knowledge-base/TODO.md`, `strategy.md` and `closed-paths.md` were not
 edited.
+
+## The placement fix broke the aliasing: a placeholder view does not alias a plain one
+
+Measured by the orchestrator at `36409f6c`, with a temporary protect probe
+(reverted before this lane resumed): `watch::tests::a_write_through_an_alias_not_in_the_guard_set_is_opened`
+fails **both focused alone and in the full suite**, and it passed at `48f544fc`.
+The probe, after `guard(other, other + BLOCK)`:
+
+```
+whole = 0x1800000 (piece-aligned, the placeholder view)
+view  = 0x1810000 (= whole + BLOCK, the aliased page)
+other = 0x1480000 (a plain MapViewOfFile of the same block)
+prot(whole) = 0x4 PAGE_READWRITE
+prot(view)  = 0x4 PAGE_READWRITE
+prot(other) = 0x2 PAGE_READONLY
+```
+
+So the guard protected the plain view and its cover **did not reach**
+`whole + BLOCK`: under this Wine a view placed with
+`MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` and a separate `MapViewOfFile` view of
+the same section are **not the same page for guard/protection purposes**. That
+is the rule this suite keeps from now on:
+
+> **A placeholder-placed view does not alias a plain view of one section under
+> this Wine.** A fixture that needs one physical page at two addresses maps both
+> views plainly (null base), and takes whatever start the allocator gives it. A
+> chosen start and the two-address aliasing cannot both be had from one helper.
+
+(The probe says what the guards saw, not which layer refused it. Note for the
+next reader: the title-memory census groups views by `(section, offset)`, so the
+alias is not *lost* in our own bookkeeping — the block is named as shown
+elsewhere and the protection still did not arrive. Do not "fix" the census on
+the strength of this entry; the measured fact is the protection.)
+
+`two_views_of_one_page` was the defect: `df2b8671` gave it
+`one_view_at_piece(2 * BLOCK)` for its first view and a plain view for its
+second, and every fixture built on that pair stopped having one page.
+
+### The fix, in two commits
+
+`111a43d4` (tests only) then `07abbfd6` (the helper). Test-first: the alias
+fixture was already RED and measured; the test commit removes what contradicted
+the fix, and the helper commit is the fix.
+
+- **`111a43d4`** — `two_views_of_one_page_one_region`, new and test-only: a plain
+  nine-block view, and a pair of its blocks chosen from the address the view got
+  (a nine-block draw crosses one region boundary at most once, so a pair of its
+  blocks is inside one region whatever the draw), with the pair's second block
+  mapped plainly at an address of its own and registered at its own offset. The
+  start is not chosen; the *pair* is. `a_merged_call_does_not_cross_a_block_shown_at_another_view`
+  asks for it (it was the one user that needed one asking's plan, and a plain
+  two-block view leaves the piece and the gap two shards' seven draws in eight —
+  the widened call would then never be considered and the fixture would pass
+  without the alias check having been asked anything).
+  `a_view_is_one_shard_however_the_address_space_is_shifted` now tests
+  `one_view_one_shard` alone: the piece-aligned start and the one-region draw
+  under a shifted cursor. Its `two_views_of_one_page` round is gone — no
+  assertion about a placement that helper no longer promises.
+- **`07abbfd6`** — `two_views_of_one_page` maps both views plainly again (the
+  combination measured to alias at `48f544fc`), the retry loop goes (nothing can
+  fail on placement any more), and the shard `debug_assert` with it. It promises
+  the page at two addresses and **nothing** about where its blocks lie.
+
+`one_view_at_piece` and `one_view_one_shard` are unchanged: the piece-aligned
+placement is now asked for only where the one-shard property is used.
+
+### What each helper now guarantees
+
+| helper | guarantees | does not promise |
+| --- | --- | --- |
+| `one_view(bytes)` | one plain null-base view, registered | the start, the region |
+| `one_view_at_piece(bytes)` | a view at a `PIECE`-aligned start, `bytes <= PIECE` | anything about a second address |
+| `one_view_one_shard(bytes)` | that, with `bytes` a divisor of `PIECE`, so the blocks are one region's (one shard's) | a second view of any page |
+| `two_views_of_one_page()` | one section, two plain views: block 1 at two addresses | the start, the region, one asking's plan |
+| `two_views_of_one_page_one_region()` | the same aliasing, with a chosen pair of blocks inside one region (one asking's plan) | the view's start; the other seven blocks are unguarded |
+
+### Every user of `two_views_of_one_page`, and its shard dependence
+
+`a_merged_call_does_not_cross_a_block_shown_at_another_view` was the only user
+that relied on the one-shard property (a guard call spanning both of `one`'s
+blocks and expecting one plan, which the widened-call seam requires); it now
+asks `two_views_of_one_page_one_region`. The other four ask one block at a time
+and need the aliasing only:
+
+| test | calls over the views | one shard needed? |
+| --- | --- | --- |
+| `an_open_counts_its_own_range_not_the_aliases_it_opens_too` | `guard(one + BLOCK, one + 2 * BLOCK)`, `guard(two, two + BLOCK)`, `open(…)` — one block each | no: needs the aliasing (the open counts the caller's block, not the alias) |
+| `an_all_view_open_skips_an_alias_with_no_committed_title_region` | `guard(view, view + BLOCK)`, `open_every_view(view / BLOCK)` — block 0 only | no |
+| `a_write_through_an_alias_not_in_the_guard_set_is_opened` | `guard(other, other + BLOCK)`, `open_fault(view, view + 1, …)` — one block each | no: this is the aliasing test, and the page is `whole + BLOCK` vs `other` |
+| `an_all_view_open_asks_every_region_of_a_view_it_does_not_hold` | `open_every_view(one / BLOCK + 1)`, `VirtualProtect` on `two` | no: needs the alias for the walk of the page |
+| `a_merged_call_does_not_cross_a_block_shown_at_another_view` | `guard(one, one + 2 * BLOCK)` — **two blocks, one plan** | **yes** → `two_views_of_one_page_one_region` |
+
+### Build check run here
+
+`CARGO_BUILD_JOBS=2 nice -n 19 cargo test --no-run --profile diag -p victory-gpu
+--lib --locked --target x86_64-pc-windows-msvc` → `Finished diag profile in
+1m 04s` after the test commit and `1m 11s` after the fix, `victory-gpu (lib test)
+generated 6 warnings` (the same six as at `2ea9f51d`), `Executable …
+target/x86_64-pc-windows-msvc/diag/deps/victory_gpu-8c29ef6a6745f80e.exe`.
+Nothing was executed: no Windows test binary, no Wine, no game. `git diff
+--check` is clean; `cargo fmt --check` still cannot gate (see above).
+
+### Commands for the orchestrator (Windows target, from `victory-7900xtx/`)
+
+```
+# 1. the alias test this lane was returned for (expect 1 passed)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact watch::tests::a_write_through_an_alias_not_in_the_guard_set_is_opened
+# 2. the pair that was RED at 48f544fc (expect 2 passed)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact \
+  watch::tests::a_merged_call_is_split_by_a_block_shown_at_another_view \
+  watch::tests::a_view_guarded_again_is_protected_in_as_few_calls_as_its_runs
+# 3. the narrowed regression test (expect 1 passed)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact watch::tests::a_view_is_one_shard_however_the_address_space_is_shifted
+# 4. every other user of the two helpers, and the rest of the alias family (expect 4 passed)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact \
+  watch::tests::an_open_counts_its_own_range_not_the_aliases_it_opens_too \
+  watch::tests::an_all_view_open_skips_an_alias_with_no_committed_title_region \
+  watch::tests::an_all_view_open_asks_every_region_of_a_view_it_does_not_hold \
+  watch::tests::a_merged_call_does_not_cross_a_block_shown_at_another_view
+# 5. the full prefixed serial gate
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1
+```
+
+Expected at `07abbfd6`: steps 1–4 as annotated; step 5 **569 passed, 2 failed,
+43 ignored** — the two established descriptor runner-exposure failures
+(`descriptor/host.rs:6392`, `descriptor.rs:2246`) and nothing else. The test
+count is unchanged from `36409f6c`: no test was added or removed, and no
+production line differs from `48f544fc`.
+
+Lane state: **`production-ready`** — the failure the lane was returned for was a
+test helper's, corrected in test code only (`111a43d4`, `07abbfd6`). The focused
+GREEN, the full serial gate, the switch control and the independent verifier
+verdict remain the orchestrator's. No runtime candidate, no merge and no FPS
+claim follows from these deterministic results. The shared
+`docs/knowledge-base/TODO.md`, `strategy.md` and `closed-paths.md` were not
+edited.
