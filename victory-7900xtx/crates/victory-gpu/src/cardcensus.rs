@@ -27,13 +27,17 @@
 //!   "29 declarations" can be read against what they were made of.
 //!
 //! Cadence (T036's rule, §2.4): [`line`] is the only drain and the only
-//! printer, called once per tick with that tick's own frame count. Nothing
-//! else divides a census counter, and no counter is drained inside a
-//! five-second block. Three tests read `host.rs` and hold that:
+//! printer, called once per meter interval — the meter's lines are made when a
+//! second of frames has elapsed (`Meter::line_due`, `host.rs`), not once a
+//! frame, and this module calls one such interval a tick — with that
+//! interval's own frame count. Nothing else divides a census counter, and no
+//! counter is drained inside a five-second block. Three tests read `host.rs`
+//! and hold that:
 //!
 //! - `tests::the_drain_is_one_call_at_the_meter_lines_site` — exactly one
 //!   `cardcensus::line(frames);`, in the meter's closure beside
-//!   `late_line(frames)`, which runs on every tick; not in `fn late_line`,
+//!   `late_line(frames)`, in that closure's own body rather than a block
+//!   inside it, and so made once per meter interval; not in `fn late_line`,
 //!   which returns early under `VICTORY_GPU_TIMING` and `VICTORY_LATE_WAIT=0`
 //!   and would leave the counters counting with no drain; not inside a
 //!   five-second block. Zero calls fail: a census without a drain is not a
@@ -41,7 +45,9 @@
 //! - `tests::the_contract_accepts_the_real_source_with_the_call` — the same
 //!   contract on `host.rs` with the call put where T008c will put it, so what
 //!   stands between the source and green is the call and not a scanner that
-//!   cannot read the file.
+//!   cannot read the file. It also fails if the call is in `host.rs` while the
+//!   `#[ignore]` on the test above is still here: the attribute has to go with
+//!   the call, or the merged gate reports one ignored test and passes.
 //! - `tests::a_five_second_gate_cannot_hide_a_drain` — the five-region
 //!   detector, with the real `card_kinds()` drain as its positive control.
 //!
@@ -53,12 +59,12 @@
 //! way. The module is a `diagnostics` build's, so a production build compiles
 //! none of it, call sites included.
 //!
-//! Printing, one line per tick and only when the map held something:
+//! Printing, one line per interval and only when the map held something:
 //!
 //! ```text
-//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB), 300 fetched whole; journal-covered 97.9% (78400 pieces), fallback 2.1% (1700 pieces: unknown view 1000, unknown stage 0, other class 400, not compared 300); marks at most 353 (compute 353, pixel unbounded 1); the most:
-//!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered (cs 78300/ps 0), marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1)
-//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 100% covered (cs 0/ps 100), marks<=0+gfx, stages gfx, pre-join 0 (VICTORY_CARD_CENSUS)
+//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB); journal-covered 97.9% (78400 pieces), fallback 2.1% (1700 pieces: unknown view 1000, unknown stage 0, other class 400, not compared 300); marks at most 353 (compute 353, pixel unbounded 1); the most:
+//!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered (cs 78300/ps 0), marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1), fallback 1700 (view 1000, stage 0, class 400, not compared 300)
+//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 100% covered (cs 0/ps 100), marks<=0+gfx, stages gfx, pre-join 0 (no declarations recorded), fallback 0 (view 0, stage 0, class 0, not compared 0) (VICTORY_CARD_CENSUS)
 //! ```
 //!
 //! `covered (cs A/ps B)` is the covered pieces split by the stage that
@@ -67,20 +73,36 @@
 //! has no computable ceiling), and it cannot be recovered from anything else on
 //! the line.
 //!
+//! `fallback N (view A, stage B, class C, not compared D)` is the same
+//! partition per key, because §5's `U` is read per copy and not over the frame:
+//! `A` and `B` are its two halves, so a key's `U` is `(A + B) / its pieces` —
+//! less `dynamic index` once T008c supplies `DYNAMIC_AT`, which has no bucket
+//! yet (see below) — and `C` and `D` are what makes the four add up to `N`.
+//!
 //! Against §2.3's sketch this adds the fields the counters really have —
 //! `picked`, the covered split, the pre-join count with what it declared and of
-//! what classes, an `unknown stage` fallback bucket, a `not compared` one, and
-//! `+gfx` on a copy whose marks no ceiling covers — so the four fallback
-//! buckets and the covered share partition the declared pieces exactly. The
-//! fallback's pieces are printed, not only its rate: four rounded percentages
-//! need not add up to the rounded whole, and the counts do. The rates are of
-//! the declared pieces; the counts are per frame, divided by the tick's own
-//! frame count.
+//! what classes, the per-key fallback with its four counts, an `unknown stage`
+//! fallback bucket, a `not compared` one, and `+gfx` on a copy whose marks no
+//! ceiling covers — so the four fallback buckets and the covered share
+//! partition the declared pieces exactly. The fallback's pieces are printed,
+//! not only its rate: four rounded percentages need not add up to the rounded
+//! whole, and the counts do. §2.3 prints the `Why::Whole` number twice, once as
+//! `fetched whole` and once in the fallback; this line names it once, `not
+//! compared`, because the bucket also holds the pieces with no "before" side
+//! that were never fetched.
+//!
+//! The rates are of the declared pieces and are exact; the counts are per
+//! frame, each rounded once and every total the sum of the counts printed
+//! beside it, so a partition adds up on the line even when the interval held
+//! more than one frame. Across lines the totals can still differ by a piece or
+//! two for the same reason (a per-key count is rounded per key, the frame's is
+//! rounded once); at one frame per interval nothing is rounded at all.
 //!
 //! What is not here yet: the `DYNAMIC_AT`/`NO_TWIN` flags and the stage of a
 //! table view are T008c's (they travel out of `draw.rs` and the submission
-//! join), so a computed descriptor index currently reads as an unknown view
-//! and a table view declares with the stage T008c will give it.
+//! join), so a computed descriptor index currently reads as an unknown view —
+//! `U` is the conservative upper bound — and a table view declares with the
+//! stage T008c will give it.
 
 #![allow(
     dead_code,
@@ -353,8 +375,8 @@ pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: S
     declared.stages |= pipeline_stage.bit();
 }
 
-/// The one drain and the one printer: what the tick since the last call
-/// counted, over `frames` frames — the tick's own, never a five-second
+/// The one drain and the one printer: what the meter interval since the last
+/// call counted, over that interval's own `frames` — never a five-second
 /// block's (§2.4).
 ///
 /// Called with the census off, the map is still drained and dropped: the
@@ -415,18 +437,21 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
     }
 
     let per_frame = |n: u64| n as f64 / frames;
+    // A count, rounded to the interval's frames once and then printed as an
+    // integer. Rounded through this, a partition always adds up to its total
+    // on the line: four buckets of a third of a piece a frame print `0` each
+    // and a fifth independent rounding of their sum would print `1` beside
+    // them (`a_multi_frame_tick_s_parts_add_up_to_its_whole`). At one frame
+    // per interval it is the raw count, so §2.3's shape is unchanged.
+    let shown = |n: u64| per_frame(n).round() as u64;
     let mb = |n: u64| per_frame(n) * PIECE / 1e6;
     let copies_text = plural(copies.len() as u64, "copy", "copies");
-    let declarations_text = plural(
-        per_frame(declarations).round() as u64,
-        "declaration",
-        "declarations",
-    );
+    let declarations_text = plural(shown(declarations), "declaration", "declarations");
     // The fallback is the four buckets added up, not `declared - covered`: the
     // buckets are the counted thing, and a print that summed them wrongly is
-    // what `fallback_reasons_partition_declared_pieces` exists to catch. Their
-    // pieces are printed beside the rate because four rounded percentages need
-    // not add up to the rounded whole, while these counts do.
+    // what `fallback_reasons_partition_declared_pieces` exists to catch. The
+    // four are rounded first and their total is the sum of those four, so the
+    // printed parts and the printed total cannot disagree.
     let fallback = why[Why::Whole.at()]
         .saturating_add(why[Why::UnknownView.at()])
         .saturating_add(why[Why::UnknownStage.at()])
@@ -436,27 +461,34 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
         declared.saturating_sub(covered),
         "the four fallback buckets are the declared pieces minus the covered ones"
     );
+    let mut head_why = [0u64; WHY];
+    for (part, &n) in head_why.iter_mut().zip(why.iter()) {
+        *part = shown(n);
+    }
+    let head_fallback = head_why[Why::Whole.at()]
+        .saturating_add(head_why[Why::UnknownView.at()])
+        .saturating_add(head_why[Why::UnknownStage.at()])
+        .saturating_add(head_why[Why::Other.at()]);
     let mut lines = Vec::with_capacity(TOP + 1);
     lines.push(format!(
-        "card census per frame: {} {copies_text}, {:.0} {declarations_text}, {:.0} pieces declared ({:.1} MB), \
-         {:.0} compared ({:.1} MB), {:.0} fetched whole; journal-covered {:.1}% ({:.0} pieces), \
-         fallback {:.1}% ({:.0} pieces: unknown view {:.0}, unknown stage {:.0}, other class {:.0}, \
-         not compared {:.0}); marks at most {:.0} (compute {:.0}, pixel unbounded {}); the most:",
+        "card census per frame: {} {copies_text}, {} {declarations_text}, {} pieces declared ({:.1} MB), \
+         {} compared ({:.1} MB); journal-covered {:.1}% ({} pieces), \
+         fallback {:.1}% ({} pieces: unknown view {}, unknown stage {}, other class {}, \
+         not compared {}); marks at most {:.0} (compute {:.0}, pixel unbounded {}); the most:",
         copies.len(),
-        per_frame(declarations),
-        per_frame(declared),
+        shown(declarations),
+        shown(declared),
         mb(declared),
-        per_frame(compared),
+        shown(compared),
         mb(compared),
-        per_frame(why[Why::Whole.at()]),
         percent(covered, declared),
-        per_frame(covered),
+        shown(covered),
         percent(fallback, declared),
-        per_frame(fallback),
-        per_frame(why[Why::UnknownView.at()]),
-        per_frame(why[Why::UnknownStage.at()]),
-        per_frame(why[Why::Other.at()]),
-        per_frame(why[Why::Whole.at()]),
+        head_fallback,
+        head_why[Why::UnknownView.at()],
+        head_why[Why::UnknownStage.at()],
+        head_why[Why::Other.at()],
+        head_why[Why::Whole.at()],
         per_frame(marks).ceil(),
         per_frame(marks).ceil(),
         unbounded,
@@ -465,37 +497,66 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
     for (span, s) in copies.iter().take(TOP) {
         let c = &s.copy;
         let stages = c.stages | s.declared.stages;
-        let declarations_text = plural(
-            per_frame(c.declarations).round() as u64,
-            "declaration",
-            "declarations",
-        );
+        let declarations_text = plural(shown(c.declarations), "declaration", "declarations");
         let mut text = format!(
-            "  {}: {:.0} pieces, {:.0} {declarations_text}, {:.0} compared, {:.0} picked, \
-             {}% covered (cs {:.0}/ps {:.0}), marks<={:.0}{}, stages {}",
+            "  {}: {} pieces, {} {declarations_text}, {} compared, {} picked, \
+             {}% covered (cs {}/ps {}), marks<={:.0}{}, stages {}",
             key(*span),
-            per_frame(c.pieces),
-            per_frame(c.declarations),
-            per_frame(c.compared),
-            per_frame(c.picked),
+            shown(c.pieces),
+            shown(c.declarations),
+            shown(c.compared),
+            shown(c.picked),
             whole_percent(c.covered, c.pieces),
-            per_frame(c.covered_by_stage[0]),
-            per_frame(c.covered_by_stage[1]),
+            shown(c.covered_by_stage[0]),
+            shown(c.covered_by_stage[1]),
             per_frame(s.pending.marks).ceil(),
             if s.pending.unbounded > 0 { "+gfx" } else { "" },
             stage_labels(stages),
         );
         // The pre-join side: how many declarations the joined ranges were made
         // of, what they declared, and of what classes — what the join took out.
-        let _ = write!(text, ", pre-join {:.0}", per_frame(s.declared.all));
+        // The parenthetical is printed even when nothing was declared before
+        // the join, so the switch marker that closes the block always follows
+        // a class group and is never read as one.
+        let _ = write!(text, ", pre-join {}", shown(s.declared.all));
         if s.declared.all > 0 {
             let _ = write!(
                 text,
-                " ({:.0} pieces: {})",
-                per_frame(s.declared.pieces),
+                " ({} pieces: {})",
+                shown(s.declared.pieces),
                 class_list(&s.declared.classes)
             );
+        } else {
+            text.push_str(" (no declarations recorded)");
         }
+        // And this copy's own fallback make-up, because §5's `U` is read per
+        // key: `view` and `stage` are its two halves (`unknown view − dynamic
+        // index`, once T008c supplies that flag), and the other two are what
+        // makes the four add up to the copy's fallback rather than to less.
+        // Same rule as the head: rounded once each, totalled from those.
+        let seen = [
+            shown(c.why[Why::UnknownView.at()]),
+            shown(c.why[Why::UnknownStage.at()]),
+            shown(c.why[Why::Other.at()]),
+            shown(c.why[Why::Whole.at()]),
+        ];
+        debug_assert_eq!(
+            c.why
+                .iter()
+                .sum::<u64>()
+                .saturating_sub(c.why[Why::Covered.at()]),
+            c.pieces.saturating_sub(c.covered),
+            "this copy's four fallback buckets are its declared pieces minus the covered ones"
+        );
+        let _ = write!(
+            text,
+            ", fallback {} (view {}, stage {}, class {}, not compared {})",
+            seen.iter().sum::<u64>(),
+            seen[0],
+            seen[1],
+            seen[2],
+            seen[3]
+        );
         lines.push(text);
     }
     if let Some(last) = lines.last_mut() {
