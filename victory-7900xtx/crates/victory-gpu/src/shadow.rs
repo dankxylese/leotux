@@ -178,6 +178,13 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Test-only: the runs of this copy that a flush took out of its batch and
+    /// judged — dropped as clean, or copied ([`Shadow::judged_runs`]). A run a
+    /// claim re-applied is gone from the batch before any flush sees it, which
+    /// leaves the batch exactly as a run never queued does; this count tells
+    /// the two apart.
+    #[cfg(test)]
+    judged_runs: AtomicU64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4302,7 +4309,30 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            #[cfg(test)]
+            judged_runs: AtomicU64::new(0),
         }
+    }
+
+    /// The runs of this copy a flush took out of its batch and judged, which
+    /// no shipped build counts: [`Shadow::judged_runs`].
+    #[cfg(test)]
+    pub(crate) fn judge_run(&self) {
+        self.judged_runs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many of the copy's queued runs a flush has taken and judged — in
+    /// `crate::host`'s `Batch::flush_all` (judged clean, or handed to a thread
+    /// as a job) and `Batch::flush_one` (judged before shaders get the copy).
+    ///
+    /// A run a claim re-applied is dropped from the batch before any of them
+    /// sees it, and that leaves the batch exactly as a run that was never
+    /// queued does: nothing downstream tells the two apart. This does — T004's
+    /// second-use test reads it to show that the run its second use queued
+    /// reached the flush, whatever the flush then decided about it.
+    #[cfg(test)]
+    pub(crate) fn judged_runs(&self) -> u64 {
+        self.judged_runs.load(Ordering::Relaxed)
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.

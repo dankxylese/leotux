@@ -9919,6 +9919,10 @@ impl Batch {
         {
             let journal = crate::watch::read();
             for (from, to) in runs.iter() {
+                // (A run taken and judged is one the copy's queue held: the
+                // seam a test reads to tell consumption from absence.)
+                #[cfg(test)]
+                shadow.judge_run();
                 if !(crate::watch::light() && shadow.nothing_new_fast(&journal, from, to - from)) {
                     keep.push((from, to));
                 }
@@ -10422,6 +10426,10 @@ impl Batch {
                 for (shadow, runs) in &mut self.refreshes {
                     let mut keep = Vec::with_capacity(runs.0.len());
                     for (from, to) in std::mem::take(&mut runs.0) {
+                        // (The batch's own runs, judged here whatever this
+                        // answers: see `Shadow::judged_runs`.)
+                        #[cfg(test)]
+                        shadow.judge_run();
                         if !shadow.nothing_new_fast(&journal, from, to - from) {
                             keep.push((from, to));
                         }
@@ -10516,7 +10524,16 @@ impl Batch {
     /// that lock on the thread that holds it and wait for ever (run27 froze
     /// exactly so; `runs-hang.md`).
     fn jobs(&mut self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, Runs)> {
-        std::mem::take(&mut self.refreshes)
+        let jobs = std::mem::take(&mut self.refreshes);
+        // (A run taken as a job is one this flush judged and will copy without a
+        // second look: the other half of `Shadow::judged_runs`' seam.)
+        #[cfg(test)]
+        for (shadow, runs) in &jobs {
+            for _ in runs.iter() {
+                shadow.judge_run();
+            }
+        }
+        jobs
     }
 
     /// `spans`, a run each, as jobs of one copy each, in the order of their
@@ -13403,10 +13420,11 @@ mod refresh_tests {
     /// puts the same bytes into the copy), so it leaves a copy stale with every
     /// note saying clean — a shape the runtime does not have, and one no fixture
     /// can complete without manufacturing the journal note too. What the finding
-    /// claims is the claim's **re-application**, and the run-stays-queued
-    /// assertion below is its witness: a re-applied claim drops the run from the
-    /// batch, so nothing downstream — no flush, no refresh, no byte — has
-    /// anything to look at.
+    /// claims is the claim's **re-application**, and two assertions witness it:
+    /// the run stays queued (a re-applied claim drops it from the batch at once),
+    /// and the flush then **takes** that run and judges it
+    /// (`Shadow::judged_runs`) — consumed, not merely absent, which a batch
+    /// emptied by anything else would look like as well.
     #[test]
     fn a_second_use_after_a_landing_keeps_its_own_refresh() {
         const LEN: usize = 4 * PAGE;
@@ -13463,6 +13481,13 @@ mod refresh_tests {
         // SAFETY: the test's own buffer, read only.
         let stale: Vec<u8> = unsafe { std::slice::from_raw_parts(data.add(FROM), N) }.to_vec();
         assert_ne!(stale, landed, "the copy already holds the landing: the fixture is not the shape the finding describes");
+        // (Nothing has judged a run of the copy yet, so what the flush counts is
+        // this run's and not an earlier flush's.)
+        assert_eq!(
+            copy.judged_runs(),
+            0,
+            "a flush judged the copy before this one: the witness below would be another flush's work"
+        );
         batch.flush();
         // SAFETY: the test's own buffer, read only.
         assert_eq!(
@@ -13470,8 +13495,15 @@ mod refresh_tests {
             &landed[..],
             "the test's own title memory did not take the landing"
         );
-        // (The copy's bytes prove nothing here, and are not asserted: the doc
-        // above says why.)
+        // And the witness: the flush took the second use's run out of its batch
+        // and judged it. A run a re-applied claim drops leaves a batch exactly
+        // like one of a run that was never queued, and this is what tells the two
+        // apart — the queue assertion above, on its own, does not.
+        assert_ne!(
+            copy.judged_runs(),
+            0,
+            "the second use's run was not in the batch the flush judged: it was dropped before the flush saw it"
+        );
     }
 
     /// T003 §10 R1's journal row and §11.2 step 8: a flush resolves the planned
