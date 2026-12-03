@@ -6472,7 +6472,15 @@ fn writable_run(from: usize, to: usize) -> bool {
 /// clean no longer, whether they are opened as well ([`open_one_view`]) or
 /// not.
 fn open(at: usize, end: usize) -> usize {
-    open_fault(at, end, None, false).0
+    open_fault(at, end, None, false, None).0
+}
+
+/// [`open`] with one attempt's read recorded in `seen` — the capture of T042,
+/// asked for by [`came_back`]'s give-back alone. `seen` is filled at the locked
+/// read `open_fault` already takes ([`Attempt`], [`Snapshot`]) and with the two
+/// answers the `here` return drops.
+fn open_seen(at: usize, end: usize, seen: &mut Seen) -> usize {
+    open_fault(at, end, None, false, Some(seen)).0
 }
 
 /// [`open`]; `fault`: the block a write of the title's faulted on, noted
@@ -6493,6 +6501,12 @@ fn open(at: usize, end: usize) -> usize {
 /// back is taken again: the copy paths go on with the part of a range that is
 /// open (`read_sparse`, `read_pieces`).
 ///
+/// `seen`: one attempt's read and answers (T042), filled only for the
+/// one-block range [`came_back`] asks about, at the shard lock this function
+/// already takes and **before** the open below removes `clean`/`protected` or a
+/// refusal records `desynced` — so the memberships are what the attempt found.
+/// Every other caller passes `None`, and nothing about the open changes.
+///
 /// Two steps for each part of the range, one shard's lock at a time: every
 /// view of the pages opened there is told its bytes change (its `clean` taken
 /// from its own shard's state, whether that is this shard or another), and
@@ -6505,11 +6519,20 @@ fn open(at: usize, end: usize) -> usize {
 /// opened and not yet told does not rest, so the next asking guards it again
 /// and the title faults on it once more (run25's guard faults, +95 % on a
 /// +40 % workload).
-fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usize, bool, Vec<(usize, usize, usize)>, bool) {
+fn open_fault(
+    at: usize,
+    end: usize,
+    fault: Option<usize>,
+    kernel: bool,
+    mut seen: Option<&mut Seen>,
+) -> (usize, bool, Vec<(usize, usize, usize)>, bool) {
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return (0, false, Vec::new(), false);
     }
+    // (T042: the one block an attempt is of. `came_back` asks `open(at, at + 1)`
+    // with no `fault`, so the range — not the fault argument — is what fixes it.)
+    let captured = at / BLOCK;
     let one = open_one_view();
     // Only an unbookmarked title fault needs the alias census. Read its own
     // protection and recovery record in ONE shard-lock pass; a recorded fault
@@ -6543,6 +6566,20 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
         let (mine, mut told) = {
             let g = Guards::lock(shard);
             let mine: Vec<usize> = g.protected.range(from..to).collect();
+            // (T042: what this attempt's read found, in the same lock and
+            // before anything below takes the entry or `clean` out and before a
+            // refusal records `desynced`. `known` is true: the lock is held.)
+            if let Some(seen) = seen.as_deref_mut()
+                && (from..to).contains(&captured)
+            {
+                seen.attempt.entry = mine.contains(&captured);
+                seen.attempt.desynced = g.desynced.contains(&captured);
+                seen.snapshot = Snapshot {
+                    marks: Marks::of(&g, captured),
+                    watched: watched(captured),
+                    in_flight: IN_FLIGHT.any(captured, captured + 1),
+                };
+            }
             let mut told = mine.clone();
             for block in g.aliased.range(from..to) {
                 for other in crate::inplace::pages_of(block * BLOCK) {
@@ -6707,6 +6744,12 @@ fn open_fault(at: usize, end: usize, fault: Option<usize>, kernel: bool) -> (usi
             }
         }
     }
+    // (T042: what this attempt asked. `here` is 0 or 1 for the one-block range
+    // `came_back` asks about — a multi-block range is no attempt's.)
+    if let Some(seen) = seen.as_deref_mut() {
+        seen.attempt.opened = u8::from(here != 0);
+        seen.attempt.refused = refused_any;
+    }
     (here, faulted, kernel_noted, refused_any)
 }
 
@@ -6744,7 +6787,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // ([`open_fault`] gives the range's write access back, takes the census'
     // guards off and notes the parts as the kernel's, one part at a time and
     // each in one step under its shard's lock.)
-    let (_, _, noted, _) = open_fault(at, at.saturating_add(len), None, len != 0);
+    let (_, _, noted, _) = open_fault(at, at.saturating_add(len), None, len != 0, None);
     crate::descriptor::host::remapped(at, len);
     KernelWrite(noted)
 }
@@ -7129,23 +7172,53 @@ pub fn remap_retries() -> u64 {
 /// ("reserved, never committed", or read-only for the moment between our
 /// forgetting a guarded block and its unmapping). It waits here instead.
 /// Memory that is not there with no change under way is not waited for.
-fn came_back(at: usize, write: bool) -> bool {
+///
+/// `tail`: T042's capture of what the attempts answered, filled only when the
+/// answer is `false` and only for the tail's own call; the read path passes
+/// `None` and is unchanged.
+fn came_back(at: usize, write: bool, tail: Option<&mut Tail>) -> bool {
+    let mut tail = tail;
     // A fault of the thread that is changing the mapping is its own:
     // waiting for the change to be over would be waiting for itself.
     if CHANGING.try_with(|c| c.get().0).unwrap_or(true) {
+        // (T042: no read was made, so there are no marks to print — only why.)
+        if let Some(tail) = tail.as_deref_mut() {
+            *tail = Tail::NotOpened;
+        }
         return false;
     }
-    let there = || {
+    // (T042: one slot per attempt — this first open and the wait's four — and
+    // the last read's snapshot. Fixed size, no allocation, nothing appended.)
+    let mut attempts = [Attempt::default(); ATTEMPTS];
+    let mut made = 0u8;
+    let mut last = Snapshot::default();
+    let mut seen = Seen::default();
+    let mut there = || {
         if !write {
             return readable_view(at);
         }
         // (A refresh may have guarded the page that came back.)
-        open(at, at + 1) != 0 || writable(at)
+        seen.attempt = Attempt::default();
+        let opened = open_seen(at, at + 1, &mut seen);
+        last = seen.snapshot;
+        if let Some(slot) = attempts.get_mut(usize::from(made)) {
+            *slot = seen.attempt;
+        }
+        made = made.saturating_add(1);
+        opened != 0 || writable(at)
     };
     let before = changes();
-    if there() || again_after_change(before, there) {
+    if there() || again_after_change(before, &mut there) {
         MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
+    }
+    if let Some(tail) = tail.as_deref_mut() {
+        // (T042: the bound is the only way five attempts are made — one that
+        // came back would have returned above — so `Four` is exactly "the wait
+        // spent its four tries" and every shorter list stopped for want of a
+        // change.)
+        let ended = if usize::from(made) == ATTEMPTS { Ended::Four } else { Ended::NoChange };
+        *tail = Tail::Opened { made, ended, attempts, marks_at: last };
     }
     false
 }
@@ -7759,7 +7832,7 @@ pub(crate) fn install() {
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                     && r.NumberParameters >= 2
                     && r.ExceptionInformation[0] == READ
-                    && came_back(r.ExceptionInformation[1], false) =>
+                    && came_back(r.ExceptionInformation[1], false, None) =>
                 {
                     EXCEPTION_CONTINUE_EXECUTION
                 }
@@ -7767,7 +7840,7 @@ pub(crate) fn install() {
                     // (An exception that carried no address is recorded as `at = 0`: the gate
                     // says what it was, and there is nothing else to say of where.)
                     let at = if r.NumberParameters >= 2 { r.ExceptionInformation[1] } else { 0 };
-                    terminal_decline(at, at / BLOCK, Gate::NotWrite, 0, 0, false)
+                    terminal_decline(at, at / BLOCK, Gate::NotWrite, 0, 0, false, Tail::NotRun, GiveBack::None, GiveBack::None)
                 }
             };
         }
@@ -7784,7 +7857,7 @@ pub(crate) fn install() {
             return match ours {
                 _ if !PROTECTED.any(block, block + 1) && writable(at) => EXCEPTION_CONTINUE_EXECUTION,
                 Some(exit) => fail(exit),
-                None => terminal_decline(at, block, Gate::UnderLock, 0, 0, false),
+                None => terminal_decline(at, block, Gate::UnderLock, 0, 0, false, Tail::NotRun, GiveBack::None, GiveBack::None),
             };
         }
         if ours.is_none()
@@ -7804,6 +7877,12 @@ pub(crate) fn install() {
         // below reads either to choose.)
         let mut passes = 0u8;
         let (mut opened_last, mut refused_last) = (0usize, false);
+        // (T042: the tail's capture — filled by `came_back` and the two
+        // post-loop branches, read only by the record at the return. Nothing
+        // below reads either to choose.)
+        let mut came = Tail::default();
+        let mut offlock = GiveBack::None;
+        let mut fallback = GiveBack::None;
         for _ in 0..3 {
             passes += 1;
             if !PROTECTED.any(block, block + 1) && writable(at) {
@@ -7821,7 +7900,7 @@ pub(crate) fn install() {
             // guards to end a change. [`open`] holds a shard's lock only for
             // its lookups, and asks Windows with none held.)
             let mapping_before = changes();
-            let (opened, noted, _, refused) = open_fault(at, at + 1, Some(block), false);
+            let (opened, noted, _, refused) = open_fault(at, at + 1, Some(block), false, None);
             opened_last = opened;
             refused_last = refused;
             #[cfg(feature = "diagnostics")]
@@ -7848,7 +7927,19 @@ pub(crate) fn install() {
                     if moved && came_back_with_record(block) {
                         return EXCEPTION_CONTINUE_EXECUTION;
                     }
-                    return terminal_decline(at, block, Gate::EveryViewRefused, passes, opened, refused);
+                    return terminal_decline(
+                        at,
+                        block,
+                        Gate::EveryViewRefused,
+                        passes,
+                        opened,
+                        refused,
+                        // (T042: neither post-loop branch has run; the capture is
+                        // the tail's and this return is before it.)
+                        Tail::NotRun,
+                        GiveBack::None,
+                        GiveBack::None,
+                    );
                 }
                 if opened == 0 {
                     journal_write(at, journaled);
@@ -7924,6 +8015,10 @@ pub(crate) fn install() {
                 // did not get its write access back faults here again. Its
                 // success clears the bit, as before.)
                 if make_writable(&[block]) {
+                    // (T042: `offlock = GiveBack::Back` would be dead — the
+                    // store goes on and no record follows, which is why a
+                    // record that ever printed `back` is the capture being
+                    // wrong, not a run shape.)
                     g.clean.remove(block);
                     unpublish(block, Why::OffLockResumed);
                     g.desynced.remove(&block);
@@ -7947,6 +8042,8 @@ pub(crate) fn install() {
                 g.clean.remove(block);
                 unpublish(block, Why::OffLockRefused);
                 g.desynced.insert(block);
+                // (T042: tried and refused — the bit went with the attempt.)
+                offlock = GiveBack::Refused;
             }
         }
         // (What an open in a protection call's window left, with no bit of ours
@@ -7971,14 +8068,21 @@ pub(crate) fn install() {
             if one_view || every_view {
                 // (The give-back first: the store goes on only onto a page that
                 // is writable, and nothing is noted as opened unless it is.)
-                if one_view && make_writable(&[block]) {
-                    g.clean.remove(block);
-                    unpublish(block, Why::DesyncedFallback);
-                    g.desynced.remove(&block);
-                    g.opened(block);
-                    #[cfg(feature = "diagnostics")]
-                    crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
-                    return EXCEPTION_CONTINUE_EXECUTION;
+                if one_view {
+                    if make_writable(&[block]) {
+                        // (As above: `fallback = GiveBack::Back` would be dead
+                        // — the store goes on and no record follows.)
+                        g.clean.remove(block);
+                        unpublish(block, Why::DesyncedFallback);
+                        g.desynced.remove(&block);
+                        g.opened(block);
+                        #[cfg(feature = "diagnostics")]
+                        crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    // (T042: tried and refused — the record it leaves is
+                    // `open_fault`'s, and the store below is declined.)
+                    fallback = GiveBack::Refused;
                 }
                 if every_view {
                     // (No shard's lock held while the step takes its own.)
@@ -7993,7 +8097,20 @@ pub(crate) fn install() {
                     // trusted; every view that did not come back is recorded,
                     // so its own next fault is this handler's, and none of them
                     // is left clean.)
-                    return terminal_decline(at, block, Gate::FallbackRefused, passes, opened_last, refused_last);
+                    // (T042: the all-view repair's refusal is what the gate
+                    // names; `fallback` is the one-view give-back's word and
+                    // this return never made it — so it prints `none`.)
+                    return terminal_decline(
+                        at,
+                        block,
+                        Gate::FallbackRefused,
+                        passes,
+                        opened_last,
+                        refused_last,
+                        Tail::NotRun,
+                        offlock,
+                        fallback,
+                    );
                 }
             }
         }
@@ -8002,10 +8119,10 @@ pub(crate) fn install() {
         }
         match ours {
             Some(exit) => fail(exit),
-            None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
+            None if came_back(at, true, Some(&mut came)) => EXCEPTION_CONTINUE_EXECUTION,
             // (After `came_back`'s answer: what the record reads is the state at the return, and a
             // `came_back` that opened the block is no decline at all.)
-            None => terminal_decline(at, block, Gate::Tail, passes, opened_last, refused_last),
+            None => terminal_decline(at, block, Gate::Tail, passes, opened_last, refused_last, came, offlock, fallback),
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -8205,13 +8322,14 @@ impl Terminal {
 // which attempt held the block's entry or which one found the refusal's record.
 // The record then says only `gate=tail`, so no antecedent family is excluded.
 //
-// This is the contract for the capture: fixed size, no allocation, no new lock,
-// no wait, no state, and no decision. The attempt is read inside the shard lock
+// This is the capture: fixed size, no allocation, no new lock, no wait, no
+// state, and no decision. The attempt is read inside the shard lock
 // `open_fault` already holds, **before** the open removes `clean`/`protected`
 // and before a refusal records `desynced` — so the memberships are what the
-// attempt *found*, not what it left. **Nothing fills it yet**: the call sites
-// are the next commit, so a test that drives a tail decline reads `NotRun` and
-// fails on the missing capture, not on a missing type.
+// attempt *found*, not what it left. `open_fault` fills one [`Seen`] per call
+// (only where `came_back` asks, through [`open_seen`]), `came_back` copies it
+// into its `[Attempt; 5]`, and `terminal_decline` copies the whole thing into
+// the record — which writes no line unless the store was declined.
 // ---------------------------------------------------------------------------
 
 /// One `open` of `came_back`'s: `at..at + 1`, one block.
@@ -8243,6 +8361,16 @@ pub(crate) struct Snapshot {
     pub(crate) marks: Marks,
     pub(crate) watched: bool,
     pub(crate) in_flight: bool,
+}
+
+/// One attempt's own locked read and what it asked: [`open_fault`] fills it
+/// where it already holds the shard's lock, and [`came_back`] copies the slot
+/// out once the open has returned. Nothing else reads it, and no length is
+/// dynamic: it is the one slot `came_back` reuses for every attempt.
+#[derive(Clone, Copy, Default, Debug)]
+struct Seen {
+    attempt: Attempt,
+    snapshot: Snapshot,
 }
 
 /// `came_back`'s `open`, once per call: the first, and `again_after_change`'s four.
@@ -8371,6 +8499,26 @@ impl GiveBack {
     }
 }
 
+impl Marks {
+    /// The memberships of `block` in `g`, as every record reads them. `known` is
+    /// the caller's: false only where a shard could not be read at all
+    /// ([`marks_of`]), never for a shard whose lock it holds ([`Snapshot`] of an
+    /// attempt, T042).
+    fn of(g: &Guards, block: usize) -> Marks {
+        Marks {
+            known: true,
+            protected: g.protected.contains(block),
+            clean: g.clean.contains(block),
+            absent: g.absent.contains(block),
+            held: g.held.contains(block),
+            desynced: g.desynced.contains(&block),
+            foreign: g.foreign.contains(&block),
+            left_alone: g.left_alone(block),
+            aliased: g.aliased.contains(block),
+        }
+    }
+}
+
 /// The shard's sets for `block`, read without waiting: the lock is tried, and a
 /// shard another thread is in answers `known = false` rather than being waited
 /// for. Nothing is inserted, removed or noted, and no `Held` is made — its end
@@ -8379,17 +8527,7 @@ fn marks_of(block: usize) -> Marks {
     let Ok(g) = GUARDS[shard_of(block)].try_lock() else {
         return Marks::default();
     };
-    Marks {
-        known: true,
-        protected: g.protected.contains(block),
-        clean: g.clean.contains(block),
-        absent: g.absent.contains(block),
-        held: g.held.contains(block),
-        desynced: g.desynced.contains(&block),
-        foreign: g.foreign.contains(&block),
-        left_alone: g.left_alone(block),
-        aliased: g.aliased.contains(block),
-    }
+    Marks::of(&g, block)
 }
 
 /// The record of a write at `at` (block `at / BLOCK`) that `on_write` declined
@@ -8403,7 +8541,17 @@ fn marks_of(block: usize) -> Marks {
 /// census already reads it on a fault (`pages_of`, `shown_elsewhere`). It changes
 /// no protection, no counter and no decision, and the record it keeps is kept for
 /// the thread to hand out, not for a window.
-fn terminal_at(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, refused: bool) -> Terminal {
+fn terminal_at(
+    at: usize,
+    block: usize,
+    gate: Gate,
+    loops: u8,
+    opened: usize,
+    refused: bool,
+    came: Tail,
+    offlock: GiveBack,
+    fallback: GiveBack,
+) -> Terminal {
     let regions = regions_of(block, false);
     let terminal = Terminal {
         at,
@@ -8422,11 +8570,11 @@ fn terminal_at(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, re
         changes: changes(),
         // SAFETY: a question about this thread.
         thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
-        // (T042: nothing fills the capture yet — the tail's call site is the
-        // next commit — so a record carries the two defaults and says so.)
-        came: Tail::default(),
-        offlock: GiveBack::None,
-        fallback: GiveBack::None,
+        // (T042: what the handler's own work answered, passed in as it stood at
+        // the return — `NotRun`/`None` on every gate that reached neither.)
+        came,
+        offlock,
+        fallback,
     };
     keep_terminal(&terminal);
     terminal
@@ -8446,8 +8594,18 @@ fn terminal_at(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, re
 /// `at` is the exception's address where the system gave one
 /// (`NumberParameters >= 2`); a `not-write` record with `at = 0` may be an
 /// exception that carried no address at all.
-fn terminal_decline(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, refused: bool) -> i32 {
-    let terminal = terminal_at(at, block, gate, loops, opened, refused);
+fn terminal_decline(
+    at: usize,
+    block: usize,
+    gate: Gate,
+    loops: u8,
+    opened: usize,
+    refused: bool,
+    came: Tail,
+    offlock: GiveBack,
+    fallback: GiveBack,
+) -> i32 {
+    let terminal = terminal_at(at, block, gate, loops, opened, refused, came, offlock, fallback);
     tracing::warn!(terminal = %terminal.line(), "a write the guards declined (T041)");
     windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH
 }
@@ -12060,7 +12218,7 @@ mod tests {
             assert!(crate::inplace::pages_of(view).contains(&other), "the census lost the physical alias");
             assert!(Guards::lock(shard_of(other / BLOCK)).protected.contains(other / BLOCK));
             assert!(!Guards::lock(shard_of(block)).desynced.contains(&block));
-            let (opened, noted, _, refused) = open_fault(view, view + 1, Some(block), false);
+            let (opened, noted, _, refused) = open_fault(view, view + 1, Some(block), false, None);
             assert_eq!(opened, 1, "the in-range fault view is counted as opened");
             assert!(!refused, "the give-back was not refused");
             assert!(noted, "the protected alias did not bring the fault view back");
@@ -12284,7 +12442,7 @@ mod tests {
         );
         assert_eq!(protection_of(view), PAGE_READONLY, "the run's first page, read-only by our hand");
         assert_eq!(protection_of(tail), PAGE_NOACCESS, "its last page, the title's");
-        let (opened, _, _, refused) = open_fault(view, view + TWO, Some(second), false);
+        let (opened, _, _, refused) = open_fault(view, view + TWO, Some(second), false, None);
         assert!(
             refused,
             "the give-back over a split run was not refused: one call took both blocks' bits for one \
@@ -14161,11 +14319,12 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // T042 — what `came_back` answered at the tail, one attempt at a time.
-    // The capture is inert: `Terminal.came` is `NotRun` on every record, so the
-    // tail tests below fail on the missing capture and read `NotRun` — their
-    // assertions do not change with the call site. The two controls (a gate
-    // before the tail, and a write the fallback takes) are green before and
-    // after it, and are what say the capture is only the tail's.
+    // The capture is filled by `open_fault` at the locked read it already takes
+    // (through `open_seen`) and reaches the record only from the tail's return;
+    // every assertion below was written and measured RED before that call site
+    // existed and is unchanged by it. The two controls (a gate before the tail,
+    // and a write the fallback takes) are green before and after it, and are
+    // what say the capture is only the tail's.
     // -----------------------------------------------------------------------
 
     /// T042's contract: the capture's shape, one word a gate and one a bound,
