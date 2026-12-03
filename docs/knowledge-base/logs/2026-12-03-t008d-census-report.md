@@ -6,7 +6,8 @@ merge). Scope: `scripts/frame_budget.py` + `tests/test_frame_budget.py` only.
 **This round is tests only.** No parser, no build, no test run: the orchestrator
 measures the intentional RED and the controls.
 
-State: `tests-ready`.
+State: `production-ready` -- the parser is committed and unmeasured; `GREEN`
+only once the orchestrator has run the gate.
 
 Numbering: `run-dirs/fleet/t008-findings.md` §4 calls these report tests 12-14;
 `tests/test_frame_budget.py` already ends at `test_12`, so the file's own
@@ -247,3 +248,118 @@ traffic regexes, the tick accounting, `trace.census`, the `card.census.*`
 series, and `--journal-gate` with its nine terms and three refusals. Nothing in
 `victory-7900xtx/`, `host.rs`, the translator or `track_run.py` changes: this
 ticket parses what the runtime prints.
+
+---
+
+# Production round: the parser, `production-ready`
+
+RED was confirmed twice by the orchestrator: at `d75d4370` (2 failures, 1
+error, of which test 13 was the setup failure recorded above) and at
+`a7102520` (1 failure + 2 errors, all three the intended ones --
+`review-gates/t008d/red-tests-only-corrected.log`).
+
+Two files change: `scripts/frame_budget.py` (the parser and the gate) and
+`tests/test_frame_budget.py` (one control added to test 13, in this commit
+because it can only be measured once a census line parses at all -- see "A
+census line moves nothing else" below). No Rust, no runtime counter, no
+`track_run.py`: `parse_trace` returns two extra keys (`census`, `traffic`) and
+`track_run.py` reads `report`, `frames`, `world` and `world_scope`, all still
+there.
+
+## What was added, in the file's own terms
+
+- `CENSUS_HEAD_RE`, `CENSUS_COPY_RE`, `PRE_JOIN_PIECES_RE`, `TRAFFIC_COPY_RE`.
+  Both copy patterns are unanchored because the tracing prefix precedes the two
+  leading spaces of the message; the key plus its unit word (`pieces,` /
+  `MB up in`) is what keeps them apart.
+- `census_head_values` / `census_copy_values`: the line's terms, keyed as the
+  report stores them.
+- In `parse_trace`: the head starts a print (`span` = clock lines since the
+  previous print), a copy line joins the print printed on the line before it,
+  and a copy with no head becomes a print of `span` 0; the card-clock branch
+  counts `meter_ticks` and `ticks_since_census`. After the loop, each print is
+  accepted iff `span == 1`, else counted (`no_divisor_tick` / `not_one_tick`)
+  and dropped.
+- The series: `card.census.<term>[per_frame.last30]` for the head and
+  `card.census.<term>[per_frame.last30.<key>]` for each copy, `per_frame` true,
+  `tick_samples` `[1] * n`, present whenever the trace printed a census line
+  (so a fully refused census is an empty series, not a missing one).
+- `trace.census` = `{ticks, accepted, refused{...}, keys}`, added only when a
+  census line was printed.
+- `low_percentile`, `metric_median`, `gate_term`, `journal_gate`,
+  `journal_gate_text`, and `--journal-gate` (one trace; two is a usage error).
+
+## A census line moves nothing else
+
+The orchestrator asked for the byte-identity claim to be measured rather than
+asserted. Test 13 now builds the same trace twice -- two clock lines, one FPS
+line, one CARD_STATS line -- and inserts a census print after each clock line
+in the second. It then requires: every non-`card.census.` metric equal between
+the two; the census-free trace's `trace` key set exactly
+`{path, sha256, fps_samples, clock_samples, dropped_before_first_fps}`; the two
+trace blocks equal once `path`, `sha256` and the census block are set aside;
+and the census-free text report to contain neither `census` nor
+`journal gate`. That is the measurable form of "a census-free trace reports
+exactly what it did before": the fields it does not print cannot appear, and a
+census line cannot move a number it is not part of.
+
+## Decisions the tests did not pin (all recorded here, none of them a test edit)
+
+1. **A copy's `covered` is `cs + ps`.** The copy line prints no covered count,
+   only the split, and `cardcensus` guarantees the halves sum to it (a covered
+   piece is counted under the stage that declared it and nothing else is
+   counted). The head line's `covered` is read directly. Every fixture's
+   `cs + ps` equals the `covered` it was built from, so the derived value and
+   the intended one coincide everywhere the tests look.
+2. **Which aggregates are medians and which are pooled.** P, T and M are
+   medians of their series; D is the median of the per-tick `covered/declared`
+   and d_p10 is `sorted[int(0.1*(n-1))]` of the same values (the contract text
+   pins both); U, the compute share and the pixel share are **pooled** over the
+   accepted ticks (`sum / sum`) because §5 asks what share of the key's pieces
+   cannot be named, not what a typical tick looks like; F is the median over
+   the traffic blocks of `fetched MB * 1e6 / 65536`.
+3. **The gate's key is the first key in first-seen order among accepted
+   prints** -- the census sorts its copies by declared pieces, so that is the
+   heaviest copy of the first accepted tick.
+4. **`keys` lists keys from accepted prints only**, so a fully refused census
+   reports `keys: []` beside `accepted: 0` rather than naming copies it never
+   used.
+5. **An orphan copy line is `no_divisor_tick`.** A copy with no head line
+   printed before it has no print and no tick, which is that reason and not a
+   parse failure.
+6. **A census line counts as telemetry for the "no samples" guard**, so a trace
+   carrying only census lines parses (exit 0) instead of being refused as
+   unreadable. The gate still refuses it when T or traffic is missing.
+7. **`p_t` reports `value: null` when T is 0** -- the ratio does not exist, and
+   the term fails rather than passing on an infinite one.
+8. **Census lines are not scoped to world draws.** They carry no draws count,
+   so every accepted tick counts; the world scope still decides `frame_ms` and
+   the workload gate exactly as before.
+
+## The gate, and what to expect
+
+    python -I tests/test_frame_budget.py        # 15 tests
+
+Expected: **Ran 15 tests, OK**. The GO fixture's report carries
+`journal_gate` = `{"verdict": "GO", "key": "0x88af0000+0xae00000",
+"failed": [], "samples": {"p": 79700, "t": 100000, "f": 10.0708…,
+"f_pieces_window": 10, "d": 0.98, "d_p10": 0.98, "u": 0.0125, "m": 353,
+"compute_share": 0.99872, "pixel_share": 0.00128}, "terms": {…}}` with all
+eight terms `ok`. Flipping D to 0.5875 gives `"verdict": "STOP"`,
+`"failed": ["d"]`, and text mode prints `journal gate: STOP (key …)` with
+`D >= 0.60: value=0.5875 threshold=0.6 FAILED`. Each of the seven other
+controls stops on its own term and nothing else; the three refusal fixtures
+exit 2 naming `census`, `traffic` and `fetched` respectively, and the same
+trace without `--journal-gate` exits 0 with no `journal_gate` key.
+
+Naming note: the brief described the copy series as `card.census.<term>.<key>`;
+the tests and the implementation put the key in the **scope**,
+`card.census.<term>[per_frame.last30.<key>]`, which is the file's existing
+`<name>[<scope>]` convention and what `metric()` and every other series use.
+The difference is punctuation only; the tests are the contract, so the scope
+form is what shipped.
+
+Not measured here: nothing was run. The four wiring risks a reader should
+expect the gate to settle are the census regex against the recorded sample (the
+fixture builders reproduce it character for character), the `covered = cs + ps`
+derivation, the gate's aggregation choices, and the leakage control.
