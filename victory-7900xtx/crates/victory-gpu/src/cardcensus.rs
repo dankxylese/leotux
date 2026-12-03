@@ -29,7 +29,7 @@
 //! Cadence (T036's rule, §2.4): [`line`] is the only drain and the only
 //! printer, called once per tick with that tick's own frame count. Nothing
 //! else divides a census counter, and no counter is drained inside a
-//! five-second block. Two tests read `host.rs` and hold that:
+//! five-second block. Three tests read `host.rs` and hold that:
 //!
 //! - `tests::the_drain_is_one_call_at_the_meter_lines_site` — exactly one
 //!   `cardcensus::line(frames);`, in the meter's closure beside
@@ -38,6 +38,10 @@
 //!   and would leave the counters counting with no drain; not inside a
 //!   five-second block. Zero calls fail: a census without a drain is not a
 //!   census.
+//! - `tests::the_contract_accepts_the_real_source_with_the_call` — the same
+//!   contract on `host.rs` with the call put where T008c will put it, so what
+//!   stands between the source and green is the call and not a scanner that
+//!   cannot read the file.
 //! - `tests::a_five_second_gate_cannot_hide_a_drain` — the five-region
 //!   detector, with the real `card_kinds()` drain as its positive control.
 //!
@@ -972,10 +976,13 @@ mod tests {
         // already rules out, and this catches the next one.
         let line_from = HOST[..at].rfind('\n').map_or(0, |n| n + 1);
         let line_to = HOST[at..].find('\n').map_or(HOST.len(), |n| at + n);
-        assert_eq!(
-            HOST[line_from..line_to].trim(),
-            "crate::cardcensus::line(frames);",
-            "the drain is not a statement of its own"
+        let statement = HOST[line_from..line_to].trim();
+        assert!(
+            matches!(
+                statement,
+                "cardcensus::line(frames);" | "crate::cardcensus::line(frames);"
+            ),
+            "the drain is not a statement of its own: {statement}"
         );
     }
 
@@ -1062,6 +1069,34 @@ mod tests {
             "});\n",
         );
         assert!(drain_site(twice).is_err(), "two drains must fail");
+    }
+
+    #[test]
+    fn the_contract_accepts_the_real_source_with_the_call() {
+        const HOST: &str = include_str!("host.rs");
+        // What stands between `host.rs` and green is the call, not a scanner
+        // that cannot read the file: put the call where T008c will, in the real
+        // source, and the contract has to accept it. Before T008c the source
+        // has none, so this is the acceptance path on the real text; after, the
+        // source already has it and this changes nothing.
+        let some = "late_line(frames);\n";
+        assert_eq!(
+            occurrences(HOST, some).len(),
+            1,
+            "the meter's own tick line"
+        );
+        let mut with = HOST.to_string();
+        let mut put = None;
+        if occurrences(HOST, "cardcensus::line(frames);").is_empty() {
+            let after = HOST.find(some).expect("the meter's own tick line") + some.len();
+            let call = "            crate::cardcensus::line(frames);\n";
+            with.insert_str(after, call);
+            put = Some(after + call.find("cardcensus").expect("the call's name"));
+        }
+        let site = drain_site(&with).unwrap_or_else(|why| panic!("with the call: {why}"));
+        if let Some(put) = put {
+            assert_eq!(site, put, "the site it found is the one that was put there");
+        }
     }
 
     #[test]

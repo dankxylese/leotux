@@ -78,7 +78,10 @@ the `meter_lines` closure where `late_line(frames)` runs on every tick
 five-second block, with zero calls failing and any other argument failing.
 
 `tests::the_drain_is_one_call_at_the_meter_lines_site` applies it to the real
-`host.rs`; `tests::the_drain_contract_rejects_what_it_must` is its controls:
+`host.rs`; `tests::the_contract_accepts_the_real_source_with_the_call` runs the
+same contract on that source *with the call put where T008c will put it*, so
+the RED below is the missing call and not a scanner that cannot read the file;
+`tests::the_drain_contract_rejects_what_it_must` is its controls:
 one accepted source, then zero calls, a call inside `fn late_line`, a call
 inside `if five`, a call outside the meter's closure, `line(frames / 5.0)`,
 `line(1.0)`, and two calls, each rejected. Call sites are found with strings and
@@ -156,8 +159,10 @@ sample above.
   may not be edited here, so the contract can only go green with T008c's call —
   and `calls.len() <= 1`'s allowance of zero is exactly what the verdict
   rejected.
-- At this log's head (`review-gates/t008b/final-harness.log`): **10 passed,
-  1 failed, 1 ignored** — the failure is still that contract and nothing else.
+- At this log's head (`review-gates/t008b/final-harness.log`): **11 passed,
+  1 failed, 1 ignored** — the failure is still that contract and nothing else,
+  and the acceptance control above passes, which is what says the source and
+  the scanner agree once the call is there.
   `rustfmt --check` clean (toolchain 1.98.1, `max_width = 100`).
 - Windows target, compiled not run (this revision,
   `review-gates/t008b/no-run-gpu-diag.log`):
@@ -165,9 +170,9 @@ sample above.
   --lib --locked --target x86_64-pc-windows-msvc` — **Finished `diag` profile**,
   `Executable unittests src/lib.rs
   (target/x86_64-pc-windows-msvc/diag/deps/victory_gpu-4634acdd423abdcf.exe)`.
-  Cold, on this worktree's first build: 2m 02s; the saved log is the same
-  command re-run from cache (0.19 s), kept for the exact executable name and
-  warnings. Two warnings, both pre-existing and in files this lane never touched
+  Cold rebuild of the test target after the last test was added: 2m 02s, which
+  is what the saved log shows. Two warnings, both pre-existing and in files
+  this lane never touched
   (`descriptor.rs:2310` unused assignment, `host/card_steps.rs:792` dead
   `forget`); none from `cardcensus.rs`.
 - Clippy 1.98.1 (the pinned toolchain has it; the earlier log's "not installed"
@@ -182,7 +187,7 @@ sample above.
   (`descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in`,
   `descriptor::tests::a_fresh_table_holds_the_half_views_past_its_range_starts`).
 
-Tests, by name (`cardcensus::tests::…`), 11 in all:
+Tests, by name (`cardcensus::tests::…`), 12 in all:
 
 1. `a_tick_divides_by_its_own_frames`
 2. `a_five_second_gate_cannot_hide_a_drain`
@@ -195,13 +200,15 @@ Tests, by name (`cardcensus::tests::…`), 11 in all:
 9. `a_covered_piece_is_split_by_the_stage_that_declared_it` (new, F2/F3)
 10. `the_drain_contract_rejects_what_it_must` (new, F1's controls)
 11. `the_drain_is_one_call_at_the_meter_lines_site` (new, F1; RED until T008c)
+12. `the_contract_accepts_the_real_source_with_the_call` (new, F1's acceptance
+    control on the real source)
 
 ## What the orchestrator must run
 
 1. Focused, on the Windows target — the real gate for this module:
    `CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-gpu --lib cardcensus
    --features diagnostics --target x86_64-pc-windows-msvc --profile diag
-   --locked`. Expected at this head: **10 passed, 1 failed**, the failure being
+   --locked`. Expected at this head: **11 passed, 1 failed**, the failure being
    `the_drain_is_one_call_at_the_meter_lines_site` with the message above. That
    is T008c's RED and it is the review condition, not a defect to be excused:
    the diff for this lane must not be merged in a state that lets it pass by
@@ -210,7 +217,7 @@ Tests, by name (`cardcensus::tests::…`), 11 in all:
    module and its tests are `#[cfg(all(windows, feature = "diagnostics"))]`, so a
    non-diagnostics build compiles neither; this revision adds no test outside
    that `cfg`.
-3. After T008c's first hunk (the call at `host.rs:10909`): focused **11/11**.
+3. After T008c's first hunk (the call at `host.rs:10909`): focused **12/12**.
    The contract is T008c's acceptance gate as much as it is this lane's.
 
 ## Drift from the findings, disclosed
