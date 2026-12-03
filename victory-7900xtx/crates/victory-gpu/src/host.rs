@@ -13389,16 +13389,28 @@ mod refresh_tests {
     /// memo at its first use — `host.rs`, "What is in front of all the steps was,
     /// up to here" — so a run queued after it can never be answered from what the
     /// spread did before it. The plan's claim had no equivalent.)
+    ///
+    /// The landing lies **inside** the run the plan is given and the second use
+    /// asks for (`[0, PAGE)`). That is the whole fixture: a refresh of a span
+    /// inside the claim is the only thing that can repair the copy there, so a
+    /// landing outside that span makes the last assertion unsatisfiable — which
+    /// is how this test first read, at `FROM = PAGE + 512`.
     #[test]
     fn a_second_use_after_a_landing_keeps_its_own_refresh() {
         const LEN: usize = 4 * PAGE;
-        const FROM: usize = PAGE + 512;
+        const FROM: usize = PAGE / 4;
         const N: usize = 1024;
+        // (The repaired range must lie inside the span the second use asks for,
+        // or no refresh of it can ever copy the landing: the assertion below
+        // would be unable to pass.)
+        const _: () = assert!(FROM + N <= PAGE, "the landing lies outside the span the second use refreshes");
         let region = title(LEN, false);
         let data = memory(LEN);
         let copy = Shadow::unbacked(region as u64, data, LEN as u64, false);
         // A range the copy's shaders write, declared before the plan: the plan
-        // records the copy's declared set as holding it.
+        // records the copy's declared set as holding it. It lies inside the run
+        // the plan is given, so that run leaves it alone (T003 §5, fact 3) and
+        // the copy's bytes there are the landing's to change, not the plan's.
         copy.writing(region + FROM, N);
         let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, PAGE)]))]);
         plan.run();
@@ -13436,6 +13448,12 @@ mod refresh_tests {
         );
         // And it does refresh: the copy ends holding what the landing left, which
         // no run of the plan ever took.
+        // (Here the copy is still stale, and it is the landing that made it so:
+        // nothing has copied title memory since, so the bytes the flush puts
+        // there are the second use's run's work and not the copy's own.)
+        // SAFETY: the test's own buffer, read only.
+        let stale: Vec<u8> = unsafe { std::slice::from_raw_parts(data.add(FROM), N) }.to_vec();
+        assert_ne!(stale, landed, "the copy already holds the landing: the flush below would prove nothing");
         batch.flush();
         // SAFETY: the test's own buffers.
         let (held, there) = unsafe {
