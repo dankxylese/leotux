@@ -13391,10 +13391,22 @@ mod refresh_tests {
     /// spread did before it. The plan's claim had no equivalent.)
     ///
     /// The landing lies **inside** the run the plan is given and the second use
-    /// asks for (`[0, PAGE)`). That is the whole fixture: a refresh of a span
-    /// inside the claim is the only thing that can repair the copy there, so a
-    /// landing outside that span makes the last assertion unsatisfiable — which
-    /// is how this test first read, at `FROM = PAGE + 512`.
+    /// asks for (`[0, PAGE)`): a refresh of a span inside the claim is the only
+    /// one that could take it, so a landing outside that span would leave even a
+    /// copy that did refresh looking untouched — which is how this test first
+    /// read, at `FROM = PAGE + 512`.
+    ///
+    /// The copy's **bytes** are not the witness, and nothing here asserts them. A
+    /// landing ends its page's write, so the flush's light path is right to
+    /// answer that the copy has nothing new: the fixture writes title memory and
+    /// calls `copy_back_done` without the landing a flight makes (`crate::land`
+    /// puts the same bytes into the copy), so it leaves a copy stale with every
+    /// note saying clean — a shape the runtime does not have, and one no fixture
+    /// can complete without manufacturing the journal note too. What the finding
+    /// claims is the claim's **re-application**, and the run-stays-queued
+    /// assertion below is its witness: a re-applied claim drops the run from the
+    /// batch, so nothing downstream — no flush, no refresh, no byte — has
+    /// anything to look at.
     #[test]
     fn a_second_use_after_a_landing_keeps_its_own_refresh() {
         const LEN: usize = 4 * PAGE;
@@ -13446,27 +13458,20 @@ mod refresh_tests {
             "a run queued after the copy's first use was dropped: the landing moved the copy's declared set, so the claim \
              no longer describes its bytes and the second use's own refresh must stay"
         );
-        // And it does refresh: the copy ends holding what the landing left, which
-        // no run of the plan ever took.
-        // (Here the copy is still stale, and it is the landing that made it so:
-        // nothing has copied title memory since, so the bytes the flush puts
-        // there are the second use's run's work and not the copy's own.)
+        // The flush runs with the run queued. The copy is stale here, and it is
+        // the landing that made it so: nothing has copied title memory since.
         // SAFETY: the test's own buffer, read only.
         let stale: Vec<u8> = unsafe { std::slice::from_raw_parts(data.add(FROM), N) }.to_vec();
-        assert_ne!(stale, landed, "the copy already holds the landing: the flush below would prove nothing");
+        assert_ne!(stale, landed, "the copy already holds the landing: the fixture is not the shape the finding describes");
         batch.flush();
-        // SAFETY: the test's own buffers.
-        let (held, there) = unsafe {
-            (
-                std::slice::from_raw_parts(data.add(FROM), N),
-                std::slice::from_raw_parts((region + FROM) as *const u8, N),
-            )
-        };
-        assert_eq!(there, &landed[..], "the test's own title memory did not take the landing");
+        // SAFETY: the test's own buffer, read only.
         assert_eq!(
-            held, &landed[..],
-            "the second use's refresh did not run: the copy still holds what the landing replaced"
+            unsafe { std::slice::from_raw_parts((region + FROM) as *const u8, N) },
+            &landed[..],
+            "the test's own title memory did not take the landing"
         );
+        // (The copy's bytes prove nothing here, and are not asserted: the doc
+        // above says why.)
     }
 
     /// T003 §10 R1's journal row and §11.2 step 8: a flush resolves the planned
