@@ -219,3 +219,17 @@ launch, no edit to the shared `TODO.md`.
 
 Both are on `origin/leotux-t042-decline-attempts`. `victory-7900xtx/crates/victory-gpu/src/watch.rs`
 and this log only.
+
+## 9. Orchestrator RED and small format-fix exception
+
+The central serial Wine run at `38764044` measured all seven intended REDs, but the
+hand-built line control also failed: `Tail::summary` wrapped the per-attempt brackets in
+an outer pair, producing `attempts=[[...]]` instead of the reviewed `attempts=[...]`.
+Two other controls passed. Evidence: `run-dirs/review-gates/t042/red-ba3f739a.log`.
+
+The orchestrator used the small one-file exception in AGENTS.md: two line edits to the
+inert formatter only, against that existing failing test and with no new public behavior.
+This avoided an agent round trip for a measured formatting defect; it is not the capture
+implementation. The same ten-test serial rerun then measured exactly seven intended REDs
+and all three controls GREEN. Evidence: `run-dirs/review-gates/t042/red2-format-fix.log`.
+The exception and its test result are committed separately before production resumes.

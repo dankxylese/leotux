@@ -8305,7 +8305,7 @@ impl Tail {
             };
         };
         let mut line = format!("came_back={made}/{ATTEMPTS} ended={}", ended.id());
-        line.push_str(" attempts=[");
+        line.push_str(" attempts=");
         for (ordinal, attempt) in attempts.iter().take(usize::from(*made)).enumerate() {
             line.push_str(&format!(
                 "[{}:{} entry={} desynced={}]",
@@ -8315,7 +8315,7 @@ impl Tail {
                 u8::from(attempt.desynced),
             ));
         }
-        line.push_str("] came_opened=");
+        line.push_str(" came_opened=");
         for (ordinal, attempt) in attempts.iter().take(usize::from(*made)).enumerate() {
             if ordinal != 0 {
                 line.push(',');
