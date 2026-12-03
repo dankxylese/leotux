@@ -1,0 +1,881 @@
+//! Diagnostics: the card census (T008) — what the compare of a copy's pieces
+//! costs, and what a write journal for untyped dword stores would take out of
+//! it, per copy.
+//!
+//! The compare hashes the 64 KiB pieces of a copy that a draw or dispatch
+//! declared, and the gate that decides whether a journal is worth building
+//! (`run-dirs/fleet/t008-findings.md` §5) is read per copy, a frame at a time:
+//! how many pieces the plan declares, how many of those the compare pays for,
+//! how many a dword journal would cover, what the fallback is made of, and
+//! what one atomic mark per store site would cost. Nothing here is keyed by
+//! anything but the copy (`shadow.span()`), printed `{start:#x}+{len:#x}` — the
+//! key `traffic` prints, so the fetched pieces it counts join offline.
+//!
+//! Three sides of the same copy are counted, and they are deliberately
+//! separate calls because they are known at different places:
+//!
+//! - [`planned`], once per joined `CardRange` in the plan's build loop: the
+//!   post-join declarations, the pieces they declare, the pieces the compare
+//!   pays for (compared against the pieces fetched whole), the pieces a dword
+//!   journal covers, and the pieces the picked look declared.
+//! - [`pending`], once per draw or dispatch: the store sites the shader
+//!   executes, times its invocations, which is the journal's marks ceiling. A
+//!   draw's invocations are rasterization-dependent, so it reports `None` and
+//!   is counted but left out of the ceiling.
+//! - [`declaration`], once per declaration before the join: the count the plan
+//!   cannot see, with its store class and the pipeline's stage, so a copy's
+//!   "29 declarations" can be read against what they were made of.
+//!
+//! Cadence (T036's rule, §2.4): [`line`] is the only drain and the only
+//! printer, called once per tick with that tick's own frame count. Nothing
+//! else divides a census counter, and no counter is drained inside a
+//! five-second block. `tests::a_five_second_gate_cannot_hide_a_drain` reads
+//! `host.rs` and fails if a later change puts one there.
+//!
+//! `VICTORY_CARD_CENSUS` (`0` turns it off; `VICTORY_AB` flips it while the
+//! title runs) is the kill switch: off, the counters are still taken and the
+//! map is still drained and dropped every tick — bounded either way — and no
+//! line is printed. The module is a `diagnostics` build's, so a production
+//! build compiles none of it.
+//!
+//! Printing, one line per tick and only when the map held something:
+//!
+//! ```text
+//! card census per frame: 1 copies, 29 declarations, 80736 pieces declared (5291.2 MB), 45101 compared (2956.5 MB), 0 fetched whole; journal-covered 68.0% (54900 pieces), fallback 32.0% (unknown view 31.0%, unknown stage 0.0%, other class 0.6%, not compared 0.4%); marks at most 353 (compute 353, pixel unbounded 0); the most:
+//!   0x88af0000+0xae00000: 2784 pieces, 29 declarations, 2784 compared, 0 picked, 68% covered, marks<=353, stages cs, pre-join 1 (dword 1) (VICTORY_CARD_CENSUS)
+//! ```
+//!
+//! Against §2.3's sketch this adds the fields the counters really have —
+//! `picked`, `pre-join` and its class histogram, an `unknown stage` fallback
+//! bucket, a `not compared` one, and `+gfx` on a copy whose marks no ceiling
+//! covers — so the four fallback buckets and the covered share partition the
+//! declared pieces exactly. The rates are of the declared pieces; the counts
+//! are per frame, divided by the tick's own frame count.
+//!
+//! What is not here yet: the `DYNAMIC_AT`/`NO_TWIN` flags and the stage of a
+//! table view are T008c's (they travel out of `draw.rs` and the submission
+//! join), so a computed descriptor index currently reads as an unknown view
+//! and a table view declares with the stage T008c will give it.
+
+#![allow(
+    dead_code,
+    reason = "T008c calls these from the plan, the declaration path and the \
+              per-draw pendings (host.rs, draw.rs, shadow.rs), which are held \
+              behind T004; this lane lands the counters with their tests"
+)]
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Mutex;
+
+use victory_shader::emit::store::StoreClass;
+
+/// A compare piece: the 64 KiB unit the card's compare counts and `traffic`
+/// reports fetched pieces in.
+const PIECE: f64 = 65536.0;
+
+/// How many copies the line names: the heaviest by declared pieces.
+const TOP: usize = 8;
+
+/// The most copies one tick keeps. A tick that names more than this is not a
+/// scene (a bad address would make one), and the map is drained once a tick
+/// anyway: this is the bound on a single tick, not on the run.
+const SPANS: usize = 4096;
+
+/// The stage of the pipeline whose declarations a copy's pieces come from:
+/// what decides whether a marks ceiling can be computed at all. A draw's
+/// invocations are the rasterizer's business, so its marks are counted and
+/// left out of the gate (§5's pixel share); a stage whose stores the
+/// translator could not name makes the piece unknown (T007 §5.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Stage {
+    Compute,
+    Graphics,
+    /// A stage of the declaring pipeline whose stores could not be named.
+    Unknown,
+}
+
+impl Stage {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Compute => 1,
+            Self::Graphics => 2,
+            Self::Unknown => 4,
+        }
+    }
+}
+
+/// Where a declared piece went. Exactly one bucket per piece: the buckets
+/// partition the declared pieces, so no piece is counted twice and none is
+/// lost, and `W` of them is what the line's fallback is made of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Why {
+    /// The compare pays for it and a dword journal covers it.
+    Covered,
+    /// Not compared: fetched whole, or there was no "before" side to compare
+    /// against. Never covered.
+    Whole,
+    /// No store class names the view (`stored_views == None`, or a switch
+    /// that turns the comparison off): every view is declared and nothing is
+    /// covered.
+    UnknownView,
+    /// A pipeline with a stage whose stores could not be named: the range
+    /// cannot be attributed, so it is not covered.
+    UnknownStage,
+    /// A class the journal does not write: narrow, typed, atomic, or a union
+    /// that holds more than dwords.
+    Other,
+}
+
+/// How many buckets [`Why`] has.
+const WHY: usize = 5;
+
+impl Why {
+    const fn at(self) -> usize {
+        match self {
+            Self::Covered => 0,
+            Self::Whole => 1,
+            Self::UnknownView => 2,
+            Self::UnknownStage => 3,
+            Self::Other => 4,
+        }
+    }
+}
+
+/// How many class buckets the pre-join histogram has: one per class, and one
+/// for a union of two or more.
+const CLASSES: usize = 7;
+const CLASS_NAMES: [&str; CLASSES] = [
+    "none", "dword", "narrow", "typed", "atomic", "other", "mixed",
+];
+
+/// What one copy's plan says, accumulated over the tick's declarations.
+#[derive(Default)]
+struct Copy {
+    /// Joined ranges: the declarations the compare actually pays for.
+    declarations: u64,
+    /// Pieces declared, after the join.
+    pieces: u64,
+    /// Pieces the compare pays for.
+    compared: u64,
+    /// Pieces a dword journal covers.
+    covered: u64,
+    /// Pieces the picked look (`crate::picked`) declared.
+    picked: u64,
+    /// Pieces per [`Why`] bucket; they sum to `pieces`.
+    why: [u64; WHY],
+    /// The stages that declared pieces of this copy, a [`Stage::bit`] each.
+    stages: u8,
+}
+
+/// What the tick's draws and dispatches would cost a journal of this copy.
+#[derive(Default)]
+struct Pending {
+    /// Marks at most: store sites times invocations, over the dispatches.
+    marks: u64,
+    /// Draws that declare through this copy: their marks are bounded by the
+    /// rasterizer, not by a count, so no ceiling covers them.
+    unbounded: u64,
+}
+
+/// The pre-join side: what the declarations were, which the plan cannot see.
+#[derive(Default)]
+struct Declaration {
+    /// Declarations before the join.
+    all: u64,
+    /// Pieces they declared, before the join.
+    pieces: u64,
+    /// Declarations per class bucket.
+    classes: [u64; CLASSES],
+    /// The stages that declared, a [`Stage::bit`] each.
+    stages: u8,
+}
+
+/// One copy's three sides.
+#[derive(Default)]
+struct Span {
+    copy: Copy,
+    pending: Pending,
+    declared: Declaration,
+}
+
+/// The tick's census, drained by [`line`].
+fn spans() -> &'static Mutex<Option<HashMap<(u64, u64), Span>>> {
+    static SPANS: Mutex<Option<HashMap<(u64, u64), Span>>> = Mutex::new(None);
+    &SPANS
+}
+
+/// Whether the census prints. Set once from `VICTORY_CARD_CENSUS` (on unless
+/// `0`), `VICTORY_AB`-flippable in a diagnostics build (`toggled!`).
+fn on() -> bool {
+    #[cfg(test)]
+    {
+        if OFF.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+    }
+    toggled!("VICTORY_CARD_CENSUS")
+}
+
+/// The switch as a test flips it (`tests::off_ticks_still_drain`).
+#[cfg(test)]
+static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One joined range of one copy's plan: what it declares, whether the compare
+/// pays for it, whether a dword journal covers it, and what the declaration
+/// looked like.
+///
+/// `ranges` is how many joined ranges the call stands for (one, for a single
+/// `CardRange`). `covered` is the plan's answer — the class is only the
+/// reason — but it is masked by [`StoreClass::covered`]: a caller cannot claim
+/// coverage for a class the journal does not write, so a mixed view never
+/// counts as covered however it is reported.
+pub(crate) fn planned(
+    span: (u64, u64),
+    ranges: u64,
+    pieces: u64,
+    compared: bool,
+    covered: bool,
+    picked: bool,
+    class: StoreClass,
+    stage: Stage,
+) {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// One draw's or dispatch's pendings: `sites` store instructions the program
+/// executes, `invocations` how many times each runs (`None` for a draw, whose
+/// rate the rasterizer decides).
+///
+/// The marks ceiling is `sites × invocations`, in `u64`: a compute dispatch of
+/// 1024 groups of 64 threads through two sites is 131 072 marks, and a number
+/// that would overflow saturates rather than wraps.
+pub(crate) fn pending(span: (u64, u64), sites: u32, invocations: Option<u64>) {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// One declaration before the join: its copy, its class, the stage of the
+/// pipeline that made it, and the pieces it declares.
+///
+/// This is the side a plan cannot see — whether 29 joined ranges were made of
+/// one declaration or 29 — and the class histogram the coverage rate is
+/// explained by.
+pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: Stage, pieces: u64) {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// The one drain and the one printer: what the tick since the last call
+/// counted, over `frames` frames — the tick's own, never a five-second
+/// block's (§2.4).
+///
+/// Called with the census off, the map is still drained and dropped: the
+/// growth is bounded whether or not the line is printed.
+pub(crate) fn line(frames: f64) {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// [`line`]'s work, as the lines it would print: nothing when the tick is
+/// empty or the census is off, and in either case nothing left behind.
+fn drained(frames: f64) -> Vec<String> {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// Everything the tick counted, dropped.
+fn take() -> HashMap<(u64, u64), Span> {
+    spans()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
+}
+
+/// The line, from what was drained.
+fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// Why a declared piece is not covered, or that it is: the one place the
+/// buckets are decided, so they cannot overlap.
+fn why(compared: bool, covered: bool, class: StoreClass, stage: Stage) -> Why {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// The class bucket of `class`: its index in [`CLASS_NAMES`], or the union
+/// bucket for a set of two or more.
+fn class_slot(class: StoreClass) -> usize {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// A copy's key, in `traffic`'s own form (`0x88af0000+0xae00000`), so the two
+/// lines join on it offline.
+fn key((start, len): (u64, u64)) -> String {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// `part` of `whole`, in percent; zero of nothing is zero.
+fn percent(part: u64, whole: u64) -> f64 {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// `part` of `whole`, in whole percent, rounded half up.
+fn whole_percent(part: u64, whole: u64) -> u64 {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// `one` or `many`, for a count the line prints.
+fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// The stages of a copy's declarations: `cs`, `gfx`, `?`, or several of them.
+fn stage_labels(bits: u8) -> String {
+    todo!("T008b: the census's counters and their line")
+}
+
+/// The pre-join declarations by class: `dword 27, atomic 2` — the journal's
+/// own class first, and "no class at all" last, where it reads as an aside.
+fn class_list(counts: &[u64; CLASSES]) -> String {
+    todo!("T008b: the census's counters and their line")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Stage, WHY, Why, declaration, drained, key, pending, planned, take, why};
+    use std::sync::{Mutex, MutexGuard};
+    use victory_shader::emit::store::StoreClass as Class;
+
+    /// The census is one process's: the tests take turns, as its caller is one
+    /// thread of the frame's.
+    fn fresh() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take();
+        super::OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        turn
+    }
+
+    /// The pieces in the drained map's buckets for `span`, before a drain.
+    fn buckets(span: (u64, u64)) -> Option<[u64; WHY]> {
+        let all = super::spans().lock().unwrap_or_else(|e| e.into_inner());
+        all.as_ref()?.get(&span).map(|s| s.copy.why)
+    }
+
+    /// Every byte position `needle` starts at.
+    fn occurrences(text: &str, needle: &str) -> Vec<usize> {
+        text.match_indices(needle).map(|(at, _)| at).collect()
+    }
+
+    /// `text` with everything that is not code blanked out — strings, byte
+    /// strings, char literals, both comment kinds — keeping byte positions, so
+    /// a brace counted here is a brace the compiler saw.
+    fn code(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out = bytes.to_vec();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        out[i] = b' ';
+                        i += 1;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                            out[i] = b' ';
+                            out[i + 1] = b' ';
+                            i += 2;
+                            break;
+                        }
+                        out[i] = b' ';
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    // A byte string's `b` is code, its quote is not.
+                    out[i] = b' ';
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            out[i] = b' ';
+                            if i + 1 < bytes.len() {
+                                out[i + 1] = b' ';
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        let close = bytes[i] == b'"';
+                        out[i] = b' ';
+                        i += 1;
+                        if close {
+                            break;
+                        }
+                    }
+                }
+                b'\'' => {
+                    // A char literal if it closes within four bytes, else a
+                    // lifetime's tick, which is code.
+                    let closes = match bytes.get(i + 1) {
+                        Some(b'\\') => {
+                            bytes.get(i + 3) == Some(&b'\'') || bytes.get(i + 4) == Some(&b'\'')
+                        }
+                        Some(_) => bytes.get(i + 2) == Some(&b'\''),
+                        None => false,
+                    };
+                    if !closes {
+                        i += 1;
+                        continue;
+                    }
+                    let mut j = i;
+                    out[j] = b' ';
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' {
+                            out[j] = b' ';
+                            j += 1;
+                            continue;
+                        }
+                        let close = bytes[j] == b'\'';
+                        out[j] = b' ';
+                        j += 1;
+                        if close {
+                            break;
+                        }
+                    }
+                    i = j;
+                }
+                _ => i += 1,
+            }
+        }
+        out
+    }
+
+    /// Every `{..}` in `code`, as its open and close byte positions.
+    fn braces(code: &[u8]) -> Vec<(usize, usize)> {
+        let mut stack = Vec::new();
+        let mut all = Vec::new();
+        for (at, &b) in code.iter().enumerate() {
+            match b {
+                b'{' => stack.push(at),
+                b'}' => {
+                    if let Some(open) = stack.pop() {
+                        all.push((open, at));
+                    }
+                }
+                _ => {}
+            }
+        }
+        all
+    }
+
+    /// The byte spans `host.rs` decides `five` in: the block an `if five` or
+    /// `if !five` opens (and its `else`), and — for the `if !five { return; }`
+    /// early-out — the rest of the enclosing block, which is five-gated too.
+    ///
+    /// This is what `tests::a_five_second_gate_cannot_hide_a_drain` reads: a
+    /// census counter inside one of these spans is a counter drained inside
+    /// the five-second block.
+    fn five_regions(text: &str) -> Vec<(usize, usize)> {
+        let code = code(text);
+        let braces = braces(&code);
+        let starts: Vec<usize> = std::iter::once(0)
+            .chain(
+                text.bytes()
+                    .enumerate()
+                    .filter(|&(_, b)| b == b'\n')
+                    .map(|(at, _)| at + 1),
+            )
+            .collect();
+        let mut regions: Vec<(usize, usize)> = Vec::new();
+        for (n, &start) in starts.iter().enumerate() {
+            let end = starts.get(n + 1).copied().unwrap_or(text.len());
+            let line = &text[start..end];
+            if !line.contains("if five") && !line.contains("if !five") {
+                continue;
+            }
+            // The block this line opens: the first brace in it.
+            let Some(&(open, close)) = braces.iter().find(|&&(o, _)| o >= start && o < end) else {
+                continue;
+            };
+            let mut to = close + 1;
+            // The `else` arm of the same decision.
+            let after = &text[to..];
+            let trimmed = after.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("else")
+                && let Some(at) = rest.find('{')
+                && let Some(&(_, close)) = braces
+                    .iter()
+                    .find(|&&(o, _)| o == to + (after.len() - trimmed.len()) + 4 + at)
+            {
+                to = close + 1;
+            }
+            // An early-out on `!five`: everything after it in the enclosing
+            // block runs only when `five` did.
+            if line.contains("if !five") && code[open..close].windows(6).any(|w| w == b"return") {
+                if let Some(&(_, outer)) = braces
+                    .iter()
+                    .filter(|&&(o, c)| o < start && c > close)
+                    .min_by_key(|&&(o, c)| c - o)
+                {
+                    to = outer + 1;
+                }
+            }
+            regions.push((start, to));
+        }
+        regions
+    }
+
+    /// `fn late_line`'s body: from its signature to the first `}` in column
+    /// zero after it (`host.rs`'s functions end that way).
+    fn late_line(text: &str) -> (usize, usize) {
+        let at = text
+            .find("fn late_line(frames: f64)")
+            .expect("fn late_line in host.rs");
+        let close = text[at..].find("\n}\n").expect("late_line's closing brace") + at;
+        (at, close)
+    }
+
+    #[test]
+    fn a_tick_divides_by_its_own_frames() {
+        let _turn = fresh();
+        const SPAN: (u64, u64) = (0x1000, 0x10_0000);
+        let declare = |pieces| {
+            planned(
+                SPAN,
+                1,
+                pieces,
+                true,
+                true,
+                false,
+                Class::DWORD,
+                Stage::Compute,
+            )
+        };
+
+        declare(100);
+        let first = drained(1.0);
+        assert!(first[0].contains("100 pieces declared"), "{first:?}");
+
+        // What a later tick counts is not in a line already printed.
+        declare(200);
+        let second = drained(1.0);
+        assert!(second[0].contains("200 pieces declared"), "{second:?}");
+        assert!(!first[0].contains("200 pieces declared"), "{first:?}");
+
+        // The same 900 pieces over three frames are 300 a frame, not 900: the
+        // divisor is the tick's own frame count.
+        declare(900);
+        let third = drained(3.0);
+        assert!(third[0].contains("300 pieces declared"), "{third:?}");
+        assert!(third[0].contains("(19.7 MB)"), "{third:?}");
+
+        // A tick that counted nothing prints nothing and carries nothing.
+        assert!(drained(1.0).is_empty());
+        declare(7);
+        let after = drained(1.0);
+        assert!(after[0].contains("7 pieces declared"), "{after:?}");
+        assert!(!after[0].contains("300 pieces declared"), "{after:?}");
+    }
+
+    #[test]
+    fn a_five_second_gate_cannot_hide_a_drain() {
+        const HOST: &str = include_str!("host.rs");
+        // The one drain: at most one call, and in `late_line`.
+        let calls = occurrences(HOST, "cardcensus::line(");
+        assert!(
+            calls.len() <= 1,
+            "one tick, one drain: {} calls of cardcensus::line(",
+            calls.len()
+        );
+        let late = late_line(HOST);
+        if let Some(&at) = calls.first() {
+            assert!(
+                late.0 <= at && at < late.1,
+                "cardcensus::line( is called outside fn late_line: a second drain would divide by a divisor it does not have"
+            );
+        }
+        // And no counter at all inside the five-second block.
+        let regions = five_regions(HOST);
+        // The guard must be able to see the block it guards: the card kinds
+        // drain is inside it (`CARD_KINDS`, the T036 cadence the census exists
+        // to answer for).
+        assert!(
+            regions
+                .iter()
+                .any(|&(from, to)| HOST[from..to].contains("card_kinds()")),
+            "the five-second block was not found in host.rs: {} regions",
+            regions.len()
+        );
+        for at in occurrences(HOST, "cardcensus::") {
+            for &(from, to) in &regions {
+                assert!(
+                    !(from <= at && at < to),
+                    "a census counter is drained in the five-second block (host.rs byte {at}): {}",
+                    &HOST[from..to.min(from + 200)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classes_union_and_never_default_to_dword() {
+        let _turn = fresh();
+        const SPAN: (u64, u64) = (0x2000, 0x20_0000);
+        // A dword store beside an atomic: a journal would have to write the
+        // atomic's bytes too, so the view is not covered however it is asked.
+        planned(
+            SPAN,
+            1,
+            10,
+            true,
+            true,
+            false,
+            Class::DWORD.or(Class::ATOMIC),
+            Stage::Compute,
+        );
+        // A view no class names: unknown, never dword by default.
+        planned(SPAN, 1, 20, true, false, false, Class::NONE, Stage::Compute);
+        // The narrow pair, which the lowering makes two dword atomics of.
+        planned(
+            SPAN,
+            1,
+            30,
+            true,
+            true,
+            false,
+            Class::NARROW,
+            Stage::Compute,
+        );
+        // A dword view the plan does not cover (a switch turned the compare
+        // off): the class alone cannot say covered.
+        planned(
+            SPAN,
+            1,
+            40,
+            true,
+            false,
+            false,
+            Class::DWORD,
+            Stage::Compute,
+        );
+
+        assert_eq!(
+            buckets(SPAN),
+            Some([0, 0, 20, 0, 80]),
+            "covered 0, unknown view 20, other 80"
+        );
+        let lines = drained(1.0);
+        let head = &lines[0];
+        assert!(head.contains("journal-covered 0.0% (0 pieces)"), "{head}");
+        assert!(
+            head.contains(
+                "(unknown view 20.0%, unknown stage 0.0%, other class 80.0%, not compared 0.0%)"
+            ),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn fallback_reasons_partition_declared_pieces() {
+        let _turn = fresh();
+        const SPAN: (u64, u64) = (0x3000, 0x30_0000);
+        // One of each way a declared piece can fall, and one covered and
+        // picked: the buckets must sum to the declared pieces exactly.
+        planned(SPAN, 1, 50, true, true, false, Class::DWORD, Stage::Compute);
+        planned(SPAN, 1, 25, true, false, false, Class::NONE, Stage::Compute);
+        planned(
+            SPAN,
+            1,
+            12,
+            true,
+            false,
+            false,
+            Class::DWORD,
+            Stage::Unknown,
+        );
+        planned(
+            SPAN,
+            1,
+            8,
+            true,
+            false,
+            false,
+            Class::TYPED,
+            Stage::Graphics,
+        );
+        planned(
+            SPAN,
+            1,
+            5,
+            false,
+            false,
+            false,
+            Class::DWORD,
+            Stage::Compute,
+        );
+        planned(SPAN, 1, 3, true, true, true, Class::DWORD, Stage::Compute);
+        // The pre-join side: two declarations, of which the plan kept 103
+        // pieces as six joined ranges.
+        declaration(SPAN, Class::DWORD, Stage::Compute, 75);
+        declaration(SPAN, Class::NONE, Stage::Compute, 28);
+
+        let all = buckets(SPAN).expect("the span");
+        assert_eq!(all, [53, 5, 25, 12, 8], "{all:?}");
+        assert_eq!(all.iter().sum::<u64>(), 103);
+        assert_eq!(
+            all[Why::Covered.at()],
+            53,
+            "a picked piece is still covered"
+        );
+
+        let lines = drained(1.0);
+        let head = &lines[0];
+        assert!(head.contains("journal-covered 51.5% (53 pieces)"), "{head}");
+        assert!(
+            head.contains(
+                "(unknown view 24.3%, unknown stage 11.7%, other class 7.8%, not compared 4.9%)"
+            ),
+            "{head}"
+        );
+        // And the copy itself: 103 pieces, one of them picked.
+        assert!(lines[1].contains("103 pieces"), "{:?}", lines[1]);
+        assert!(lines[1].contains("3 picked"), "{:?}", lines[1]);
+        assert!(
+            lines[1].contains(", pre-join 2 (dword 1, none 1)"),
+            "{:?}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn the_key_is_printed_in_traffic_s_own_form() {
+        let _turn = fresh();
+        const SPAN: (u64, u64) = (0x88af_0000, 0xae0_0000);
+        assert_eq!(key(SPAN), "0x88af0000+0xae00000");
+        // The same form `traffic` prints, so the two lines join on the key.
+        assert!(
+            include_str!("host/traffic.rs").contains("{start:#x}+{len:#x}"),
+            "traffic no longer prints its copies as an address and a length"
+        );
+
+        planned(
+            SPAN,
+            29,
+            2784,
+            true,
+            true,
+            false,
+            Class::DWORD,
+            Stage::Compute,
+        );
+        pending(SPAN, 1, Some(353));
+        let lines = drained(1.0);
+        assert!(
+            lines[1].starts_with("  0x88af0000+0xae00000: "),
+            "{:?}",
+            lines[1]
+        );
+        // A key small enough to read without the addresses is the same form.
+        planned(
+            (0x1000, 0x20),
+            1,
+            1,
+            true,
+            true,
+            false,
+            Class::DWORD,
+            Stage::Compute,
+        );
+        let lines = drained(1.0);
+        assert!(
+            lines.iter().any(|l| l.starts_with("  0x1000+0x20: ")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn marks_ceiling_is_sites_times_invocations() {
+        let _turn = fresh();
+        // Two store sites, 1024 groups of 64 threads: 131 072 marks at most.
+        pending((0x4000, 0x40_0000), 2, Some(1024 * 64));
+        // A draw: rasterization decides, so no ceiling — counted, and left
+        // out of the gate's number.
+        pending((0x5000, 0x50_0000), 3, None);
+
+        let lines = drained(1.0);
+        let head = &lines[0];
+        assert!(
+            head.contains("marks at most 131072 (compute 131072, pixel unbounded 1)"),
+            "{head}"
+        );
+        let compute = lines
+            .iter()
+            .find(|l| l.starts_with("  0x4000+0x400000: "))
+            .expect("the compute copy");
+        assert!(compute.contains("marks<=131072"), "{compute}");
+        assert!(!compute.contains("+gfx"), "{compute}");
+        let drawn = lines
+            .iter()
+            .find(|l| l.starts_with("  0x5000+0x500000: "))
+            .expect("the drawn copy");
+        assert!(drawn.contains("marks<=0+gfx"), "{drawn}");
+        // The arithmetic is `u64`'s: a count that would overflow saturates
+        // rather than wrapping to something small.
+        pending((0x6000, 0x60_0000), u32::MAX, Some(u64::MAX));
+        let head = &drained(1.0)[0];
+        let marks: f64 = head
+            .split("marks at most ")
+            .nth(1)
+            .expect("the marks ceiling")
+            .split(' ')
+            .next()
+            .expect("a number")
+            .parse()
+            .expect("a number");
+        assert!(marks > 1e18, "{head}");
+    }
+
+    #[test]
+    fn off_ticks_still_drain() {
+        let _turn = fresh();
+        const SPAN: (u64, u64) = (0x7000, 0x70_0000);
+        planned(SPAN, 1, 10, true, true, false, Class::DWORD, Stage::Compute);
+        super::OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(drained(1.0).is_empty(), "the census is off: no line");
+        assert_eq!(buckets(SPAN), None, "off still drains: nothing may grow");
+        // Back on, the next tick starts from nothing rather than from what was
+        // dropped.
+        super::OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(drained(1.0).is_empty());
+    }
+
+    #[test]
+    fn a_piece_is_in_one_bucket() {
+        // The reason decision on its own, every way a piece can fall.
+        assert_eq!(why(true, true, Class::DWORD, Stage::Compute), Why::Covered);
+        assert_eq!(
+            why(true, true, Class::DWORD.or(Class::ATOMIC), Stage::Compute),
+            Why::Other
+        );
+        assert_eq!(why(false, true, Class::DWORD, Stage::Compute), Why::Whole);
+        assert_eq!(
+            why(true, false, Class::NONE, Stage::Compute),
+            Why::UnknownView
+        );
+        assert_eq!(
+            why(true, false, Class::DWORD, Stage::Unknown),
+            Why::UnknownStage
+        );
+        assert_eq!(why(true, false, Class::NARROW, Stage::Compute), Why::Other);
+        // An unknown view outranks an unknown stage: the view is what a
+        // journal needs first.
+        assert_eq!(
+            why(true, false, Class::NONE, Stage::Unknown),
+            Why::UnknownView
+        );
+    }
+}
