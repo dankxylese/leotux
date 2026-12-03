@@ -41,16 +41,18 @@
 //! Printing, one line per tick and only when the map held something:
 //!
 //! ```text
-//! card census per frame: 1 copies, 29 declarations, 80736 pieces declared (5291.2 MB), 45101 compared (2956.5 MB), 0 fetched whole; journal-covered 68.0% (54900 pieces), fallback 32.0% (unknown view 31.0%, unknown stage 0.0%, other class 0.6%, not compared 0.4%); marks at most 353 (compute 353, pixel unbounded 0); the most:
-//!   0x88af0000+0xae00000: 2784 pieces, 29 declarations, 2784 compared, 0 picked, 68% covered, marks<=353, stages cs, pre-join 1 (dword 1) (VICTORY_CARD_CENSUS)
+//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB), 300 fetched whole; journal-covered 97.9% (78400 pieces), fallback 2.1% (unknown view 1.2%, unknown stage 0.0%, other class 0.5%, not compared 0.4%); marks at most 353 (compute 353, pixel unbounded 1); the most:
+//!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered, marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1)
+//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 100% covered, marks<=0+gfx, stages gfx, pre-join 0 (VICTORY_CARD_CENSUS)
 //! ```
 //!
 //! Against §2.3's sketch this adds the fields the counters really have —
-//! `picked`, `pre-join` and its class histogram, an `unknown stage` fallback
-//! bucket, a `not compared` one, and `+gfx` on a copy whose marks no ceiling
-//! covers — so the four fallback buckets and the covered share partition the
-//! declared pieces exactly. The rates are of the declared pieces; the counts
-//! are per frame, divided by the tick's own frame count.
+//! `picked`, the pre-join count with what it declared and of what classes, an
+//! `unknown stage` fallback bucket, a `not compared` one, and `+gfx` on a copy
+//! whose marks no ceiling covers — so the four fallback buckets and the
+//! covered share partition the declared pieces exactly. The rates are of the
+//! declared pieces; the counts are per frame, divided by the tick's own frame
+//! count.
 //!
 //! What is not here yet: the `DYNAMIC_AT`/`NO_TWIN` flags and the stage of a
 //! table view are T008c's (they travel out of `draw.rs` and the submission
@@ -424,10 +426,15 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
             stage_labels(stages),
         );
         // The pre-join side: how many declarations the joined ranges were made
-        // of, and of what classes.
-        let _ = write!(text, ", pre-join {}", s.declared.all);
+        // of, what they declared, and of what classes — what the join took out.
+        let _ = write!(text, ", pre-join {:.0}", per_frame(s.declared.all));
         if s.declared.all > 0 {
-            let _ = write!(text, " ({})", class_list(&s.declared.classes));
+            let _ = write!(
+                text,
+                " ({:.0} pieces: {})",
+                per_frame(s.declared.pieces),
+                class_list(&s.declared.classes)
+            );
         }
         lines.push(text);
     }
@@ -948,7 +955,7 @@ mod tests {
         assert!(lines[1].contains("103 pieces"), "{:?}", lines[1]);
         assert!(lines[1].contains("3 picked"), "{:?}", lines[1]);
         assert!(
-            lines[1].contains(", pre-join 2 (dword 1, none 1)"),
+            lines[1].contains(", pre-join 2 (103 pieces: dword 1, none 1)"),
             "{:?}",
             lines[1]
         );
