@@ -29,12 +29,19 @@ forbids them anyway. No `host.rs`, `shadow.rs`, `draw.rs`, `scripts`, `TODO`,
   out of words before the count is met.
 
 `lower.rs` is untouched; the class table is tied to it by a test instead
-(`every_accepted_store_name_is_classified` re-reads `lower.rs` between
-`let store = name.starts_with("buffer_store_")` and the address operand that
-follows the `(typed, count)` match, and fails if an arm is missing or a
-covered arm is gone). That is deliberate: extracting the table into
-`store.rs` and calling it from the lowering would change the emitted code's
-path with no build here to prove it unchanged.
+(`every_accepted_store_name_is_classified` derives its candidate set from
+the lowering's own match arms inside `Lower::buffer` — the atomics, the
+narrow pair and every `(typed, count)` width — and fails when one of them is
+unclassified; the hardcoded list survives only as the reverse check, that a
+covered name still has an arm, and now compares by exact membership). That
+is deliberate: extracting the table into `store.rs` and calling it from the
+lowering would change the emitted code's path with no build here to prove it
+unchanged.
+
+**Corrected in `0abf3107`.** The first version of that test iterated the
+hardcoded list and could only see an arm *removed* from the lowering; an arm
+*added* to it stayed green while `store_class` called the new store `OTHER`.
+The review section at the end records the measured added-arm RED.
 
 ## The contract, pinned
 
@@ -154,7 +161,8 @@ None`, so the `u32::MAX` shape is what it exercises).
 | --- | --- |
 | `FORMAT` back to `0x4c00_0003` | `the_entry_marker_moves_with_the_store_class` |
 | `MAGIC` back to `b"VSL3"` | the same test, second assertion (the round-trip test still passes: it writes and reads with the same marker) |
-| in `encode`, after `put_views`, `views_words[2] = 0` (class dropped) | `an_entry_carries_the_store_class_and_sites` only — the marker test cannot see it |
+| in `encode`, after `put_views`, `views_words[3] = 0` (view 0's class -> `NONE`) — the recipe in the review section; **Windows target, orchestrator** | `an_entry_carries_the_store_class_and_sites` (`shader_cache.rs:626`): left `class: NONE`, right `class: DWORD`, `at: None` unchanged |
+| in `put_views`, the class word written as `0` — **measured here, natively** | `views_round_trip_through_their_words` and `a_views_words_are_slot_descriptor_class_sites`; the section reads `[2, 2, 4294967295, 0, …]` with `at` untouched |
 | in `store::format_class`, `"dwordx4"` accepted as `TYPED` | `the_dword_family_is_the_only_covered_class` |
 | in `decode`, `Views::Known(views) => Some(views)` replaced by `=> Some(Vec::new())` | `an_entry_carries_the_store_class_and_sites` |
 | in `stored_views()`, `a.dynamic.is_none().then_some(dwords)` → `Some(dwords)` | no unit test; see the declaration control below |
@@ -188,3 +196,222 @@ edited here.
   ceiling multiplies by invocations later, in `cardcensus`, not here.
 - The full retranslation the `FORMAT` bump forces is one-time and expected;
   it is not a regression to be timed.
+
+## Central gates and independent review: FAIL, corrections pending
+
+Measured on `7a467cc4` / docs `d845933b`:
+
+- Host store tests: **13/13**. Marker, two-view class/sites and cache round-trips
+  all pass. FORMAT and MAGIC mutations each went RED with the intended distinct
+  assertion; the restored marker/round-trip pair passed 2/2.
+- Full prefixed serial: **564 passed, 3 failed, 43 ignored**, exactly the three
+  established runner-exposure failures and no new name.
+- Semantic suite: two failing files reproduce on unmodified master —
+  47 image-atomic failures and one image-store-d16 failure. These are baseline
+  failures, not a new T008a regression. The mistaken Linux workspace command
+  also fails in pre-existing `victory-loader` Windows-only code and is not a
+  valid gate for this tree; it is not counted as evidence either way.
+
+The independent verifier (`run-dirs/fleet/t008a-verifier.md`) found no code
+defect in its source reading but FAILed the evidence package:
+
+1. The recorded `views_words[2]` mutation changed the first view's `at`, not its
+   class. The log proves `at: Some(0)` versus `at: None` while class stays
+   DWORD. Index 3 is the class word. No class-corruption mutation has been
+   measured; the table above marks the old row invalid instead of claiming it.
+2. `every_accepted_store_name_is_classified` checks the hardcoded names but
+   cannot detect a new arm added to `Lower::buffer`. Derive the candidate set
+   from the actual quoted match arms, keep the d16 composition check, and prove
+   the added-arm case goes RED before accepting the coverage claim.
+
+Required before integration: correct the added-arm coverage test, run the
+index-3 class mutation with restore, and obtain another independent verdict.
+The branch remains unmerged; T008b/c/d and every runtime/journal step wait.
+
+## Review corrections — `0abf3107`, `e69494e4` (state: review correction ready, unmerged)
+
+Worktree HEAD `e69494e4`, pushed to `origin/leotux-t008-journal-census`, in
+two commits: the test correction alone (`0abf3107`, test-only), then a
+comment-only pass over `store.rs` (`e69494e4`) for the three comments the
+production step had made false. No production expression, constant, signature
+or `lower.rs` line changed. `lower.rs` is byte-identical
+(`git rev-parse HEAD:…/lower.rs` = `82c88256…`, sha256
+`22f7453467261a58fb626b70fc67860750c43b7105477e4b03d0a6a0b9264d9d`) and
+`shader_cache.rs` is untouched (sha256
+`cfa98f0edab5f24d8f3d08194be69e789f85541c630b548c5a5ea8a85e243d27`), so the
+Windows-target test and the emitted code are the ones the verifier read.
+
+`cargo fmt` is **unavailable** here — `cargo fmt --version` →
+`error: 'cargo-fmt' is not installed for the toolchain` — and installing one
+is out of scope, so the new code was formatted by hand to the file's style.
+Style is not gate evidence either way.
+
+### F2 — the coverage test derives its candidates from `Lower::buffer`
+
+`store.rs:340-382` (`lowering_store_arms`) slices the classification region
+into the three matches that admit an access and reads their quoted arms:
+`name.strip_prefix("buffer_atomic_")` through `Some(_) => return Err(name)`,
+the `narrow` match through `let d16`, and `let (typed, count) = match plain`
+through `_ => return Err(name)`. Each atomic becomes `buffer_atomic_<op>`,
+each narrow arm is taken as written, and each width becomes
+`buffer_store_<width>` (the three strip prefixes end in `_`; a width never
+does). `store.rs:414-447` then requires every one of those names to classify
+and not be `OTHER`, so an arm added to the lowering is judged without anyone
+editing `store.rs`.
+
+Three checks remain beside that forward direction:
+
+- the reverse direction (`known_store_arms`, `store.rs:384-405`): every name
+  the table covers still has an arm, now by exact membership rather than
+  substring, so a lone removed `format_x` arm cannot hide inside
+  `format_xyzw`;
+- the `_format_d16_` composition: every derived `format_*` arm's d16 spelling
+  must classify and carry the same class — the check that found the original
+  `format_d16_x` hole;
+- the anchors themselves: a missing classification region panics naming the
+  string it looked for, instead of passing over an empty set.
+
+**Measured added-arm RED.** Inserted into `Lower::buffer` at `lower.rs:12995`,
+immediately after the `dwordx4` arm, and nothing else:
+
+    Some("dwordx8") => (false, 8),
+
+    cd victory-7900xtx
+    CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-shader --lib \
+        store::tests::every_accepted_store_name_is_classified
+
+    test emit::store::tests::every_accepted_store_name_is_classified ... FAILED
+    panicked at crates/victory-shader/src/emit/store.rs:420:13:
+    assertion `left != right` failed: buffer_store_dwordx8 is accepted and must have a class
+      left: OTHER
+     right: OTHER
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 233 filtered out
+    exit 101
+
+Log `run-dirs/review-gates/t008a/added-arm-red.log`. This is exactly the case
+the previous test stayed green on: the name appears nowhere in the hardcoded
+list, and the only trace of the new arm is in `lower.rs`.
+
+**Restore.** `git checkout -- victory-7900xtx/crates/victory-shader/src/emit/lower.rs`;
+then sha256 back to `22f74534…`, `git diff --stat HEAD -- <lower.rs>` empty,
+`git status --short` showing only this log, and the same command re-run:
+`1 passed; 0 failed` (`added-arm-restored.log`).
+
+### F1 — the class word is index 3, measured natively; the Windows recipe handed over
+
+The old recorded mutation `views_words[2] = 0` moved view 0's `at`
+(`u32::MAX` → `0`), not its class: the section is `[count, slot, at, class,
+sites]` a view, the order `put_views` writes (`store.rs:178-192`).
+
+Two native measurements, both run in this correction:
+
+1. `a_views_words_are_slot_descriptor_class_sites` (`store.rs:565-…`) pins
+   the whole section — `[2, 2, 4294967295, 1, 1, 4, 8, 9, 2]` for a
+   DWORD/no-`at` view and a DWORD|ATOMIC/`at`-8 view — and then reads a
+   section with index 3 zeroed back as `class: NONE` with `slot`, `at` and
+   `sites` where they were. "Index 3 is the class word" is therefore
+   measured, not inferred.
+2. With `put_views`'s class word written as `0` (`store.rs:188`,
+   `u32::from(view.class.bits())` → `0`), the store suite went
+   `12 passed; 2 failed`: `views_round_trip_through_their_words`
+   (`left: … class: NONE …` for all three views) and
+   `a_views_words_are_slot_descriptor_class_sites`
+   (`left: [2, 2, 4294967295, 0, 1, 4, 8, 0, 2]` — index 2 still
+   `u32::MAX`, indices 3 and 7 zeroed). Restored: sha256 back to
+   `53b86591…`, suite `14 passed; 0 failed`. Logs
+   `native-class-word-mutation.log`, `native-class-word-restored.log`.
+
+**The index-3 mutation the orchestrator applies and reverts.** The class-word
+control in the cache test cannot run on Linux (`shader_cache` is
+`#[cfg(windows)]` in `victory-gpu`), so this is a recipe with a predicted
+message:
+
+- File: `victory-7900xtx/crates/victory-gpu/src/shader_cache.rs`
+- Function: `encode` (`:356`), between the section writer and the loop that
+  appends its words (`:424-426`).
+- Before:
+
+      let mut views_words = Vec::new();
+      store::put_views(&views, &mut views_words);
+      for views_word in views_words {
+
+- After — one inserted line, nothing else:
+
+      let mut views_words = Vec::new();
+      store::put_views(&views, &mut views_words);
+      views_words[3] = 0; // MUTATION: view 0's class word -> NONE
+      for views_word in views_words {
+
+- For the test's first view (`slot: 0, at: None, class: DWORD, sites: 2`) the
+  section is `[2, 0, 4294967295, 1, 2, 4, 8, 9, 1]`; index 3 is `DWORD` and
+  becomes `0`, which is `NONE`.
+- Predicted failure: exit 101, panic at
+  `crates/victory-gpu/src/shader_cache.rs:626:9`, `assertion left == right
+  failed`, left `stored_views: Some([StoredView { slot: 0, at: None, class:
+  NONE, sites: 2 }, StoredView { slot: 4, at: Some(8), class: DWORD|ATOMIC,
+  sites: 1 }])`, right the same with `class: DWORD`. The *only* field that
+  differs is `class`: `slot: 0`, `at: None` and `sites: 2` stay put, which is
+  what makes this a class control and not the old `at` control.
+- Why the test can see the class at all: `HostShader` derives `PartialEq`
+  (`victory-shader/src/emit/mod.rs:399`), `StoredView` does too
+  (`store.rs:127`), and `:626` compares the whole struct, so `class` is part
+  of the comparison rather than a field the assertion skips.
+- Restore: delete the inserted line; `git diff --exit-code --
+  victory-7900xtx/crates/victory-gpu/src/shader_cache.rs` must print nothing
+  (sha256 back to `cfa98f0e…`), then re-run the gate and expect `1 passed`.
+
+### Commands the orchestrator runs for the Windows-target gates
+
+    systemctl --user list-units 'gta6*' --state=active --no-legend   # must print nothing
+    cd victory-7900xtx
+    # baseline: the two new-format tests on the Windows target
+    CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-gpu --lib \
+        --target x86_64-pc-windows-msvc \
+        an_entry_carries_the_store_class_and_sites the_entry_marker_moves_with_the_store_class
+    # the index-3 mutation above, then this alone: RED at :626, left class NONE
+    CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-gpu --lib \
+        --target x86_64-pc-windows-msvc an_entry_carries_the_store_class_and_sites
+    # revert, confirm the file is clean, re-run: 1 passed
+    git diff --exit-code -- crates/victory-gpu/src/shader_cache.rs
+    # the round-trip control (its shader has stored_views: None)
+    CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-gpu --lib \
+        --target x86_64-pc-windows-msvc translations_come_back_from_the_cache
+    # the native store suite on this tree (measured 14/14 here; re-measure in the gate env)
+    CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-shader store
+
+Nothing else moved, so the earlier `FORMAT`/`MAGIC` mutations and their
+restores remain the controls for the marker test.
+
+### Native commands run in this correction
+
+| command (from `victory-7900xtx`) | result |
+| --- | --- |
+| `cargo test -p victory-shader store` at `0abf3107` | **14 passed, 0 failed**, 220 filtered (was 13; + the layout test) |
+| `cargo test -p victory-shader --lib store::tests::every_accepted_store_name_is_classified` with the `dwordx8` arm at `e69494e4` | **1 failed**, exit 101, message above |
+| the same command after `git checkout -- lower.rs` | **1 passed**, `added-arm-restored.log` |
+| `cargo test -p victory-shader store` with `put_views`'s class word at `0` | **12 passed, 2 failed** (the two class-reading tests) |
+| `cargo test -p victory-shader store` after that restore | **14 passed, 0 failed** |
+| `cargo test -p victory-shader store` at `e69494e4` (comments only) | **14 passed, 0 failed** |
+
+All builds `CARGO_BUILD_JOBS=2 nice -n 19`, after
+`systemctl --user list-units 'gta6*' --state=active` printed nothing.
+
+### What this correction did not verify, and why
+
+- The Windows-target test itself: a subagent may not run a Windows-target
+  test binary or a Wine test. The index-3 recipe is the hand-over; its
+  message is predicted, not measured.
+- `cargo test --workspace --locked`: fails in pre-existing Windows-only
+  `victory-loader` code on Linux (verifier F3), unchanged here and not a
+  valid gate for this tree.
+- The full `victory-gpu --lib` suite (610 tests) and the semantic suite:
+  orchestrator gates, last measured on `7a467cc4`.
+- `emit/mod.rs`'s multi-leaf comment (`:1073-1075`) and the `Views::Known`
+  clone in `encode` (`shader_cache.rs:420-423`): recorded cosmetic findings,
+  left as they are — the second is a borrow-shape change, and this lane keeps
+  its diff to the two findings plus the stale comments in its own file.
+
+State: **review correction ready, unmerged.** Next gate: the index-3
+Windows mutation with its restore, the two new-format tests and the
+round-trip control on the Windows target, then a second independent verdict.
+T008b/c/d and every runtime/journal step still wait.
