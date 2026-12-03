@@ -6,12 +6,16 @@
 //! buffer access: the `(typed, count)` match on the name's suffix, and the
 //! atomic and byte/short matches above it. [`store_class`] is the single
 //! place that names a class; `tests::every_accepted_store_name_is_classified`
-//! reads `lower.rs` and fails if the two drift apart, so a rule added to
-//! the lowering cannot leave the census behind.
+//! takes its candidate set from those arms and fails when one is
+//! unclassified, so a store added to the lowering cannot leave the census
+//! behind — and one this table cannot name stops the build rather than
+//! going quiet as `OTHER`.
 //!
-//! Nothing in production reads this yet: T008a is the seam. The cache and
-//! the declaration take it up next, which is why the entry words
-//! ([`put_views`], [`take_views`]) are here rather than in the cache.
+//! Three readers: `emit::HostShader::stored_views` names a class per store
+//! instruction, the shader cache carries a view's class and site count in an
+//! entry's last section, and `draw::may_write` still reads only the
+//! `(slot, at)` pair. The entry words ([`put_views`], [`take_views`]) are
+//! here rather than in the cache because the class is theirs.
 //!
 //! [`StoreClass::DWORD`] is deliberately not the zero value. A view whose
 //! class was never recorded reads as [`StoreClass::NONE`], which is never
@@ -116,10 +120,10 @@ impl std::fmt::Debug for StoreClass {
 /// parameter and table dword the descriptor sits at, what kind of store
 /// names it, and how many instructions do.
 ///
-/// This is what `HostShader::stored_views` holds in the step after this
-/// one. The `sites` count is the journal's cost input: one atomic mark per
-/// store instruction executed, so a view two instructions store through
-/// costs two marks an invocation, not one.
+/// This is what `HostShader::stored_views` holds. The `sites` count is the
+/// journal's cost input: one atomic mark per store instruction executed, so
+/// a view two instructions store through costs two marks an invocation, not
+/// one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct StoredView {
     /// The root parameter the descriptor comes from.
@@ -167,9 +171,10 @@ pub enum Views {
 /// for [`Views::Unknown`]), then four words a view: slot, the descriptor's
 /// dword (`u32::MAX` for any), the class bits, the sites.
 ///
-/// The entry's format is not bumped here (T008a writes no cache): the cache
-/// takes this up with its `FORMAT`, and until then an entry written by this
-/// function would be one the running decoder cannot read.
+/// The cache's `FORMAT` (`0x4c00_0004`) and `MAGIC` (`VSL4`) are what tell
+/// this shape from the older two-word one: an old entry is refused on its
+/// marker before a word of the section is read, and an old key never
+/// addresses a new entry.
 pub fn put_views(views: &Views, out: &mut Vec<u32>) {
     let Views::Known(views) = views else {
         out.push(u32::MAX);
