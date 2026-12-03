@@ -499,6 +499,11 @@ pub(crate) struct State {
     /// pipeline has stores the translator could not name (T007 §5.1). Carried
     /// inertly by a build without the census.
     stage: Option<bool>,
+    /// The store sites the stages bound here execute, summed over them: what
+    /// a journal would mark, one site times one invocation a mark (cardcensus).
+    /// Taken by the draw or dispatch that bound them.
+    #[cfg(feature = "diagnostics")]
+    sites: u32,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1842,6 +1847,10 @@ impl State {
             t.stores && t.stored.is_none()
         });
         self.stage = (!unnamed).then_some(compute);
+        // (A command dropped before its pendings were taken leaves none for
+        // the next one.)
+        #[cfg(feature = "diagnostics")]
+        let _ = list.take_declared();
         // What the slots made here let go of is buried together.
         let _retiring = crate::descriptor::host::retire_scope();
         // Textures picked by index, before anything asks for them.
@@ -1932,8 +1941,18 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        // The store sites the stages bound here execute: the census's marks,
+        // one per site and invocation (cardcensus). A stage whose stores could
+        // not be named contributes none, so its ceiling is a floor.
+        #[cfg(feature = "diagnostics")]
+        let mut sites = 0u32;
         for stage in &p.stages {
             let t = stage.translated();
+            #[cfg(feature = "diagnostics")]
+            {
+                let named: u32 = t.stored.iter().flatten().map(|v| u32::from(v.sites)).sum();
+                sites = sites.saturating_add(named);
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
@@ -2126,6 +2145,11 @@ impl State {
                     return false;
                 }
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            // The bind's sites, for the pendings its draw or dispatch takes.
+            self.sites = sites;
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -3218,6 +3242,25 @@ impl State {
             crate::host::rtstamps::after(&list.list, stamp, self.stamp_kind(p), p.pso.as_raw() as usize, &p.name);
         }
         self.buffers_written();
+        #[cfg(feature = "diagnostics")]
+        {
+            // What a journal would mark for this dispatch: its copies' store
+            // sites times the threads that run them, once for each copy it
+            // declared through.
+            let sites = std::mem::take(&mut self.sites);
+            let per_group = size
+                .or_else(|| p.stages.first().and_then(|s| s.translated().threads))
+                .unwrap_or([1, 1, 1]);
+            let invocations = u64::from(x)
+                .saturating_mul(u64::from(y))
+                .saturating_mul(u64::from(z))
+                .saturating_mul(u64::from(per_group[0]))
+                .saturating_mul(u64::from(per_group[1]))
+                .saturating_mul(u64::from(per_group[2]));
+            for shadow in list.take_declared() {
+                crate::cardcensus::pending(shadow.span(), sites, Some(invocations));
+            }
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -4361,6 +4404,15 @@ impl State {
             && p.stages.iter().any(|s| s.shader.probe.is_some())
         {
             self.light_probe(list, p, false);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            // A draw's invocations are the rasterizer's: its copies' store
+            // sites are counted, and no ceiling covers them.
+            let sites = std::mem::take(&mut self.sites);
+            for shadow in list.take_declared() {
+                crate::cardcensus::pending(shadow.span(), sites, None);
+            }
         }
     }
 

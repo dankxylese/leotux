@@ -2613,12 +2613,14 @@ struct CardRange {
     whole: bool,
     /// The store class its declarations union to: what a dword journal would
     /// cover, and the reason a piece is not covered when it does not. For the
-    /// census.
+    /// census, which is the only reader a build without it has.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     class: StoreClass,
     /// The stage that declared it: `Some(true)` compute, `Some(false)` the
     /// pixel stage, `None` a stage whose stores the translator could not name
     /// — or two declarations of it that disagree, which leaves the range
     /// unnameable. For the census, as the `Stage` a build without it can hold.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     compute: Option<bool>,
 }
 
@@ -2714,6 +2716,11 @@ struct Deferred {
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
     gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// The copies whose ranges the list's shaders declared as written since
+    /// the last take, each once: what a draw's or a dispatch's census
+    /// pendings are counted against (cardcensus).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) declared: std::collections::HashMap<usize, std::sync::Arc<crate::shadow::Shadow>, std::hash::BuildHasherDefault<AddressHash>>,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
@@ -8329,9 +8336,20 @@ impl HostList {
         }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        #[cfg(feature = "diagnostics")]
+        deferred.declared.insert(key.0, shadow.clone());
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len, class, stage));
         }
+    }
+
+    /// The copies this list's shaders declared as written since the last call,
+    /// each once: what a draw's or a dispatch's census pendings are counted
+    /// against (cardcensus). Taken, so a command that is dropped leaves none.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn take_declared(&self) -> Vec<std::sync::Arc<crate::shadow::Shadow>> {
+        let mut deferred = self.deferred();
+        std::mem::take(&mut deferred.declared).into_values().collect()
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go

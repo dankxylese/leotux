@@ -5,9 +5,16 @@ Branch `leotux-t008c-declaration-plumbing`, worktree
 merge). Commits, pushed to `origin`:
 
 - `915ffe07` — the tests and this log, no production change (`tests-ready`).
-- the drain commit — production 1: `crate::cardcensus::line(frames);` beside
-  `late_line(frames)` at the meter, and the `#[ignore]` deleted with it
-  (`production-ready`, commit 1 only).
+- `62a282e6` — production 1: `crate::cardcensus::line(frames);` beside
+  `late_line(frames)` at the meter, and the `#[ignore]` deleted with it.
+  Measured at that head: **14 passed, 4 failed, 0 ignored**
+  (`run-dirs/review-gates/t008c/gate-62a282e6.log`).
+- `a1384616` — production 2: `declares()`, and the store class and declaring
+  stage carried to the joined range.
+- `fc75fddf` — production 3: `declaration` per pre-join range, `planned` beside
+  both pushes (and the trailing-comma fix in the tests' argument splitter).
+- this commit — production 4: `State::sites` in `bind`, `pending` from
+  `dispatch` and `drew` (`production-ready`, awaiting the gate).
 
 The tests commit touches one file, `victory-7900xtx/crates/victory-gpu/src/
 cardcensus.rs`; the drain commit adds `host.rs` and takes no hunk in `draw.rs` or
@@ -174,6 +181,61 @@ pair around it is the meter closure's own (11135-11412); outside every
 five-region (11130-11132, 11134, and the early-out 11243-11412). Twelve lines
 later the five-second lines begin, as before.
 
+## Production 2-4: the class, the plan and the pendings
+
+**2 (`a1384616`).** `may_write`'s predicate becomes `declares()`, which returns
+the class instead of a bool: the union of the store classes of the views the
+translation names, `None` when the translation names its stores and this view is
+not one of them, and `Some(StoreClass::NONE)` when it cannot tell. Every call
+site passes what `may_write` returned as `true` (a view declared because
+`VICTORY_WRITE_SKIP=0` or because the shader stores nothing has no class of its
+own). `Step::GpuWrite`, `Declared` and `CardRange` carry the class and the
+stage; `Shadow::gpu_writes` takes and forwards both; the join unions the class
+over overlapping declarations and drops the stage to `None` when two of them
+disagree — an unnameable range, which is the conservative answer, never a guess.
+`picked::with` gives a range found written through a view nobody declared
+`NONE`/`None`.
+
+**3 (`fc75fddf`).** `cardcensus::declaration` once per pre-join declaration, in
+a loop over the copy's declared ranges, with the span each would take as the
+compare takes it (`CardSpan`, computed once before the loop so the loop the
+scanner looks for is the pre-join one). `cardcensus::planned` beside both
+`CardRange` pushes: the declared ranges pass the joined class and stage,
+`compared`, `covered = compared && class.covered()` and `picked: false`; the
+looked ranges pass `NONE`, `Unknown`, `class.covered()` and `true`, and say so —
+nothing declared them.
+
+**4 (this commit).** `State::sites` sums T008a's `StoredView::sites` over the
+stages `bind` binds, and `State::stage` was set there in 2; `State::dispatch`
+passes `Some(groups × group size, saturating)` and `State::drew` passes `None`,
+per copy, from `HostList::take_declared` — a per-list set of the copies the
+command declared through, drained by each command and at the start of `bind` so
+a dropped command leaves none behind.
+
+**The encoding, and why it is not a census type.** `StoreClass` (T008a) and
+`Option<bool>` (`Some(true)` compute, `Some(false)` pixel, `None` unnameable)
+are what a build without the feature can hold: no `cardcensus` item is
+reachable outside a `#[cfg(feature = "diagnostics")]` line, so the module, its
+`Stage` and its call sites compile out exactly as T008b left them.
+`State::sites` and `Deferred::declared` are `cfg`-gated fields (`#[derive(Default)]`
+takes them with the feature, as `State::user` already does); `CardRange`'s two
+census fields cannot be gated — a struct literal cannot carry `cfg` — so they
+are inert in production and carry `#[cfg_attr(not(feature = "diagnostics"),
+allow(dead_code))]` rather than a warning.
+
+**The one test-side edit.** `arguments()` counted the trailing comma a
+rustfmt-shaped multi-line call carries as an empty argument (9 where the call
+takes 8). It now drops empty trailing arguments, so `planned(...)` written over
+several lines has its eight. No pin changed — the arity assertions are still 8
+and 4, and the drain's own scanner never used the helper.
+
+**What it does not bound.** A stage whose stores the translator could not name
+contributes no sites, so that command's ceiling is a *floor*; a dispatch whose
+shader states no group size counts one thread a group; the looked and
+picked-written ranges are `NONE`/`None` by construction, so they land in
+`unknown view`. The line's `marks at most` is therefore an upper bound only
+where every bound stage named its stores.
+
 ## Not pinned, and why
 
 - **`DYNAMIC_AT`.** A computed descriptor index needs a flag argument `planned`
@@ -242,18 +304,29 @@ focused filter is 18 tests from this commit, and 18/18 needs 1-5.
 
 ## State
 
-`tests-ready -> RED-proven -> production-ready` for commit 1. The cards are
-measured (each of the nine fails without its production change; four still do),
-and the drain call with its attribute deletion is committed on its own, so the
-contract now runs rather than being skipped. The lane is **not** mergeable: the
-class/stage plumbing and the `planned`/`declaration`/`pending` sites are commits
-2-4, and none of them starts before this commit's focused run is in hand.
+`tests-ready -> RED-proven -> production-ready` — commits 1-4 are in, each
+pushed, and the round waits on one gate. `GREEN` is the orchestrator's word, not
+this lane's: nothing here was built, so the only compile evidence is the
+reasoning in this note and the source contracts the tests apply.
 
-Next gate: the focused `cardcensus` filter on the Windows target — **14 passed,
-4 failed, 0 ignored**. The drain contract runs and passes; the four source cards
-fail exactly as they did at `915ffe07`; and
-`the_contract_accepts_the_real_source_with_the_call` still passes with the call
-in the source and no `#[ignore]` naming this ticket left in the module. The
-non-feature full serial is unchanged from `3bb4f956`: the call is
-`#[cfg(feature = "diagnostics")]`, so a build without the feature compiles it
-out and the module with it.
+Next gate: the focused `cardcensus` filter on the Windows target — **18 passed,
+0 failed, 0 ignored**. What each of the four previously-failing cards should
+now find:
+
+- `the_plan_counts_every_joined_range_with_its_own_class_and_stage` —
+  `host.rs:5265` (the declared ranges' block, 5249-5289) and `host.rs:5314`
+  (the looked ranges' block, 5296-5325), one `planned` beside each push, 8
+  arguments each;
+- `the_pre_join_side_is_declared_before_the_join` — `host.rs:5226`, in the
+  zip loop at 5219-5227, which holds no `shadow.card_span(`;
+- `a_draw_and_a_dispatch_each_count_their_pendings_once` —
+  `draw.rs:3261` (`fn dispatch`, `Some(invocations)`) and `draw.rs:4414`
+  (`fn drew`, `None`), with `bind` summing the sites;
+- `the_census_key_is_the_span_traffic_records` — `planned` and `declaration`
+  keyed `shadow.span()`, and traffic's two sites (`host.rs:5125`, `5595`)
+  unchanged on the same span.
+
+The non-feature full serial is unchanged from `3bb4f956`: every `cardcensus`
+reference is inside a `#[cfg(feature = "diagnostics")]` statement or block, and
+the two new fields production carries (`CardRange::class`, `::compute`) are
+inert and allowed dead there.
