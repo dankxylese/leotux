@@ -252,7 +252,7 @@ The minimal capture, on top of `2baf0b9b` (the single-bracket format fix is unto
 | `on_write` | `7883` | `let mut came = Tail::default(); offlock/fallback = GiveBack::None` beside `passes`; the tail arm passes `Some(&mut came)` |
 | off-lock branch | `8046` | `offlock = GiveBack::Refused` on the refusal path (`Back` is not assigned: a resumed store leaves no record — dead store, see §10.3) |
 | fallback branch | `8085` | `fallback = GiveBack::Refused` on the one-view refusal path; the `if one_view && make_writable(..)` is split into `if one_view { if make_writable(..) { … return } fallback = Refused }` — same order, same calls |
-| records | `8544`, `8597` | `terminal_at`/`terminal_decline` take the three values and copy them in; the four non-tail sites pass `Tail::NotRun, GiveBack::None, GiveBack::None`, `fallback-refused` passes its own locals |
+| records | `8544`, `8597` | `terminal_at`/`terminal_decline` take the three values and copy them in; non-tail records use `Tail::NotRun` and their current locals (defaults `None`/`None`; `fallback-refused` can carry an off-lock refusal) |
 | `Marks::of` | `8507` | the field list `marks_of` had, as an associated fn so the capture can read it under a lock it already holds; `marks_of` is now `Marks::of(&g, block)` with `known` unchanged |
 
 ### 10.2 What each test must read now (predicted, not claimed)
@@ -333,11 +333,23 @@ Three detached production mutations each failed their target test and were then 
 - dropped `entry` capture: `a_reguard_between_attempts…` exits 101
   (`review-gates/t042/mutate-drop-entry.log`);
 - dropped `refused` capture: same test exits 101 (`mutate-drop-refused.log`);
-- snapshot overwritten **after** the open: same test exits 101, proving the pre-open
-  `protected+clean`/`desynced=false` assertion is not vacuous
-  (`mutate-post-open-snapshot.log`).
+- snapshot overwritten **after** the open: same test exits 101 on the exact pre-open
+  `protected+clean`/`desynced=false` assertion (`mutate-post-open-snapshot-valid.log`).
+  The earlier `mutate-post-open-snapshot.log` was a compile failure, not a measured kill,
+  and is superseded by this compiling mutation;
+- swapped `offlock`/`fallback` assignment sites: the existing
+  `a_failed_give_back_declines_instead_of_faulting_again` exits 101
+  (`mutate-swap-post-loop-sites.log`). Its new `(None, Refused)` assertion closes the
+  site-attribution gap and passes on the unmutated tree (`asymmetric-fallback-green.log`).
 
-The tree was restored after each and is clean at `cddae4c2`.
+The orchestrator used the same small-fix exception for the two added assertions in
+`a_failed_give_back_declines_instead_of_faulting_again`: an existing real-path test, no
+new public behavior, and a swap mutation proving the new assertion discriminates. The
+first post-open mutation's compile failure was not counted as evidence; the valid
+compiling mutation above replaces it.
+
+Every mutation was reverted. The only follow-up code change is that asymmetric test
+assertion; production behavior is unchanged.
 
 The first full serial invocation used the unprefixed environment and reported
 **578/11/43**: the eleven are the established host-backed CBV/exact-fill no-device

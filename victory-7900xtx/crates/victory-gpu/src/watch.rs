@@ -11537,6 +11537,7 @@ mod tests {
         const SIZE: usize = 2 * BLOCK;
         let _seams = seams::armed();
         let (_views, view, gap) = window_left_read_only();
+        forget_terminal();
         let at = gap * BLOCK + 48;
         let probe = DecliningProbe::arm(view, view + SIZE);
         seams::arm_failed_give_back(gap);
@@ -11550,6 +11551,13 @@ mod tests {
         // SAFETY: the store the probe's open let through.
         assert_eq!(unsafe { (at as *const u32).read() }, 0x3333_3333);
         assert!(writable(at), "and the probe made the page writable, once");
+        let record = terminal_in_test().expect("the refusal left a terminal record");
+        assert_eq!(record.gate, Gate::Tail, "the fallback's refusal falls through to the tail");
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::None, GiveBack::Refused),
+            "the fallback alone refused: the two post-loop sites cannot be swapped"
+        );
         drop(probe);
     }
 
