@@ -473,3 +473,24 @@ own runs are to be repeated):
   unchanged (the two established descriptor exposure failures, no new name).
 
 Both logs under `run-dirs/review-gates/t008b/`.
+
+## Central gates at 1d53de4e (orchestrator, measured)
+
+- Focused `--features diagnostics`: **12 passed, 0 failed, 1 ignored** (the
+  ignored one is the drain contract that T008c's call un-ignores and the
+  self-extinguishing assertion protects).
+- Non-feature full serial: **563 passed, 4 failed, 43 ignored**, the two
+  established descriptor exposure failures plus the two watch view-placement
+  fixtures (`a_merged_call_is_split_by_a_block_shown_at_another_view`,
+  `a_view_guarded_again_is_protected_in_as_few_calls_as_its_runs`, both
+  `no 4194304-byte view in one shard`). The same pair fails in the T008a
+  worktree's older base under a fresh build and passes focused: it is the known
+  allocator-placement instability T004's `one_view_at_piece` fixes, not this
+  lane.
+- Proof this lane cannot be the cause: the non-feature test binary the gate runs
+  (`victory_gpu-8c29ef6a6745f80e.exe`) contains **zero** occurrences of the
+  string `card census per frame`; the diagnostics binary
+  (`victory_gpu-4634acdd423abdcf.exe`) contains three. The module is compiled
+  out of the gated binary (`cfg(all(windows, feature = "diagnostics"))`).
+- Merge order: T008b merges after T004, whose helper fix removes the
+  placement pair; the merged-master gate is the lane's integration gate.
