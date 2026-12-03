@@ -9963,6 +9963,47 @@ mod tests {
         panic!("no two-block view in one shard");
     }
 
+    /// A view is one shard's however the address space sits around it: each
+    /// round shifts the start a null base would get — a view of a size that is
+    /// not a piece's multiple, kept mapped — and both placement fixtures still
+    /// come back with a start of the piece's and their blocks one region's.
+    ///
+    /// (This is the state T004's 2 MiB title view left the suite in: a start
+    /// moved half a piece off, and a retry — which asks for the block it has
+    /// just given back — answering with that same start eight times. The
+    /// alignment is what a null base never promises: one start in sixty-four
+    /// is a piece's, so the first round's shift of three blocks already leaves
+    /// a start that fails it.)
+    #[test]
+    fn a_view_is_one_shard_however_the_address_space_is_shifted() {
+        let mut kept = Vec::new();
+        for blocks in 3..=10usize {
+            // A view of three blocks, four, …: never a piece's multiple, and
+            // kept mapped, so the start the next null-base view would get is
+            // moved by an offset that is not the piece's.
+            let bytes = blocks * BLOCK;
+            let (section, view) = one_view(bytes);
+            kept.push(Views::take(section, &[(view, bytes)]));
+            let (section, view) = one_view_one_shard(PIECE);
+            assert_eq!(
+                view % PIECE,
+                0,
+                "a 4 MiB view at {view:#x} after a {bytes}-byte shift: its start is not one piece's"
+            );
+            assert_eq!(
+                shard_of(view / BLOCK),
+                shard_of(view / BLOCK + PIECE / BLOCK - 1),
+                "a 4 MiB view at {view:#x}: its first and last block are two regions'"
+            );
+            let _ = Views::take(section, &[(view, PIECE)]);
+            let (section, one, two) = two_views_of_one_page();
+            assert_eq!(one % PIECE, 0, "the page's two-block view at {one:#x}: its start is not one piece's");
+            assert_eq!(shard_of(one / BLOCK), shard_of(one / BLOCK + 1), "the page's two blocks, two regions");
+            let _ = Views::take(section, &[(one, 2 * BLOCK), (two, BLOCK)]);
+        }
+        assert_eq!(kept.len(), 8, "eight shifts, all kept mapped");
+    }
+
     /// Two views of one page of a pagefile section, in **different shards**:
     /// one placeholder reservation of eight shard regions, cut down to two
     /// 64 KiB placeholders — the second as many whole regions on as its
