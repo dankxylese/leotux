@@ -9907,13 +9907,14 @@ mod tests {
     /// placeholder could be reserved.
     ///
     /// The start is the point. [`one_view`] asks for a view at a null base and
-    /// gets the granularity-aligned start the allocator has free, which is a
-    /// piece's only where the address space happens to be: a view of more than
-    /// a block is one region's only from a piece-aligned start (the region is
-    /// sixteen pieces). So the start is chosen here instead of hoped for — a
-    /// placeholder of two pieces is reserved, cut down to the one piece inside
-    /// it that is piece-aligned, and the section mapped into that, the idiom
-    /// of [`two_views_in_different_shards`] for the other reason.
+    /// gets the granularity-aligned start the allocator has free; a view is one
+    /// region's only from a start as aligned as its own size, and nothing
+    /// finer than a granularity is promised. A piece-aligned start serves every
+    /// view this suite asks for at once, the region being sixteen pieces. So
+    /// the start is chosen here instead of hoped for — a placeholder of two
+    /// pieces is reserved, cut down to the one piece inside it that is
+    /// piece-aligned, and the section mapped into that, the idiom of
+    /// [`two_views_in_different_shards`] for the other reason.
     fn one_view_at_piece(bytes: usize) -> Option<(usize, usize)> {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{
@@ -9923,8 +9924,7 @@ mod tests {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         assert!(bytes <= PIECE, "a {bytes}-byte view is more than one piece");
         // SAFETY: a placeholder and a section of ours; the piece kept is the
-        // view's and goes with it ([`Views`]), which releases what is left of
-        // the placeholder too.
+        // view's, and its placeholder goes with it ([`Views`] unmaps the view).
         unsafe {
             let hole = VirtualAlloc2(
                 GetCurrentProcess(),
