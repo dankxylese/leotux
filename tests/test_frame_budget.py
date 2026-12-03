@@ -12,9 +12,11 @@ CLI contract under test (single source of truth for the implementation)
   python -I scripts/frame_budget.py TRACE --json
   python -I scripts/frame_budget.py OLD NEW --json
   python -I scripts/frame_budget.py TRACE [--world-draws N] [--require-world]
-  exit 0  report produced
+  python -I scripts/frame_budget.py TRACE --journal-gate
+  exit 0  report produced (a STOP verdict is a finding, not an error)
   exit 2  unusable input: no recognized frame or telemetry samples at all, or
-          --require-world on a menu-only trace (no sample reaches the draws floor)
+          --require-world on a menu-only trace (no sample reaches the draws floor),
+          or --journal-gate on a trace whose inputs cannot settle the gate
 
 Single-trace JSON: {"trace": {...}, "metrics": {"<name>[<scope>]": {...}}}
   trace:  {"path", "sha256", "fps_samples", "clock_samples",
@@ -84,6 +86,73 @@ fixed divisor -- 5, or 5 s / 1 s, or the run's mean fps -- recovers the
 per-frame value. The reference traces under run-dirs/ show 3-5 lines per
 completed drain; adjacent drains measure 0. Neither is a hard bound in either
 direction.
+
+Card census (T008d, pinned): the host prints "card census per frame: ..." once
+per meter interval -- the tick whose own frames divide it -- followed by one
+line per copy (at most eight, heaviest by declared pieces), each keyed
+"0x..+0x.." in traffic's own form. It is the per-frame view of what the compare
+pays for, per key, which the declaration block cannot give (T036).
+
+  card.census.<term>[per_frame.last30]         the frame-wide ("head") line
+  card.census.<term>[per_frame.last30.<key>]   one copy's line
+      "per_frame": true. Head terms: copies, declarations, declared, compared,
+      covered, marks, marks_compute, marks_pixel_unbounded, unknown_view,
+      unknown_stage, other_class, not_compared. Copy terms: pieces,
+      declarations, compared, picked, covered, covered_compute (cs),
+      covered_pixel (ps), marks, marks_unbounded (+gfx prints 1, else 0),
+      pre_join, pre_join_pieces, unknown_view, unknown_stage, other_class,
+      not_compared. Counts as printed (already divided by the tick's frames);
+      nothing is rescaled. Each record carries "tick_samples": [1, ...], the
+      meter ticks its sample drained over, measured in the trace.
+
+  A census line is a sample only when it is one tick's drain, and the trace
+  proves that by cadence: the card-clock line prints on every meter tick, so a
+  census line with exactly one clock line since the previous census line
+  drained exactly one tick. Anything else is refused, never divided into
+  shape: zero clock lines is "no divisor tick" (two prints in one tick, or the
+  first print of a capture), two or more is "not one meter tick" (a print
+  moved into the five-second block accumulates a multi-tick count and divides
+  it by one tick's frames -- T036's bug, inflated by the drain's width).
+      trace.census = {"ticks", "accepted",
+                      "refused": {"no_divisor_tick", "not_one_tick"}, "keys"}
+  present only when the trace carries a census line at all, so a trace without
+  one reports exactly what it did before. A trace whose every census line is
+  refused still reports (exit 0) with an empty series (n 0, median null): the
+  refusal is data, and only --journal-gate refuses to answer (exit 2) without
+  an accepted sample.
+
+Journal gate (--journal-gate, pinned): answers T008/T007's question from one
+run -- would a dword journal undercut the compare? -- over one key, the first
+copy line (the heaviest by declared pieces), with the terms of
+run-dirs/fleet/t008-findings.md section 5:
+
+  d         D >= 0.60        the key's covered pieces / its declared pieces
+  u         U <= 0.25        (unknown view + unknown stage) / declared
+  p_f       P >= 10 * F      P / F
+  p_floor   P >= 1024        P
+  p_t       P / T >= 0.25    P / T
+  m         M <= P / 4       M / (P / 4)
+  m_compute compute share of covered >= 0.80 and pixel share <= 0.20
+  d_p10     D p10 >= 0.50    10th percentile of the key's per-tick D
+
+  P = median key compared pieces/frame (card.census.compared, the key's scope),
+  T = median card.pieces_compared, M = the key's marks ceiling/frame,
+  D = median per-tick covered/declared, d_p10 = sorted[int(0.1*(n-1))] of the
+  same per-tick values, and F = the key's fetched pieces/frame from the traffic
+  line of the same key ("X MB up in A different pieces, Y MB fetched in B, C of
+  them both ways"): traffic divides bytes per frame soundly but prints the
+  piece count over its whole window, so F = Y MB * 1e6 / 65536 (the 64 KiB
+  piece the count is in) and B is kept as f_pieces_window for provenance --
+  which is how section 5's own "F is about 24 pieces" was read.
+  Every term is reported with its value, its threshold and its text, so a STOP
+  names what failed and never collapses to a boolean: "journal_gate":
+  {"verdict": "GO" | "STOP", "key", "failed": [...], "samples": {...},
+   "terms": {"<id>": {"term", "value", "threshold", "ok"}}}. Verdict GO only
+  when every term holds. The gate refuses (exit 2, naming the input) instead of
+  defaulting: no accepted census sample, no card.pieces_compared, no traffic
+  line for the key (the traffic block names only its eight heaviest, so the
+  key may not be there), or fetched pieces with 0.00 fetched MB (the text then
+  cannot settle the per-frame count).
 
 Statistics (pinned): median = statistics.median; p90 = sorted[int(0.9*(n-1))].
 
@@ -195,6 +264,94 @@ REQUIRED_TEXT = [
     "pair = latest preceding FPS",
     "drained = per_frame false: totals over meter lines, never a rate",
 ]
+
+# ------------------------------------------------------------ card census (T008d)
+# The key the census and traffic lines both print, in traffic's own form.
+CENSUS_KEY = "0x88af0000+0xae00000"
+CENSUS_OTHER_KEY = "0x10000+0x200000"
+
+# The terms each census line prints. The head line totals the tick; a copy line
+# is one key's share of it. Names are the report's, not the line's wording.
+CENSUS_HEAD_TERMS = (
+    "copies",
+    "declarations",
+    "declared",
+    "compared",
+    "covered",
+    "marks",
+    "marks_compute",
+    "marks_pixel_unbounded",
+    "unknown_view",
+    "unknown_stage",
+    "other_class",
+    "not_compared",
+)
+CENSUS_COPY_TERMS = (
+    "pieces",
+    "declarations",
+    "compared",
+    "picked",
+    "covered",
+    "covered_compute",
+    "covered_pixel",
+    "marks",
+    "marks_unbounded",
+    "pre_join",
+    "pre_join_pieces",
+    "unknown_view",
+    "unknown_stage",
+    "other_class",
+    "not_compared",
+)
+
+# section 5's gate: the term, as it is named in the report. Every one of these
+# must appear in "journal_gate"; a term that silently disappeared would let a
+# run pass on the ones that are left.
+GATE_TERMS = {
+    "d": "D >= 0.60",
+    "u": "U <= 0.25",
+    "p_f": "P >= 10 * F",
+    "p_floor": "P >= 1024",
+    "p_t": "P / T >= 0.25",
+    "m": "M <= P / 4",
+    "m_compute": "compute share of covered >= 0.80 and pixel share <= 0.20",
+    "d_p10": "D p10 >= 0.50",
+}
+
+# One tick of the census for the gate's key: 78,400 of 80,000 declared pieces
+# covered (D 0.98), 1,000 of them an unknown view (U 0.0125), 79,700 compared
+# (P), and 353 compute marks a frame (M). Coherent on its own: the four
+# fallback buckets plus the covered pieces are the declared pieces, and the
+# covered split is the covered count.
+GATE_TICK = {
+    "pieces": 80000,
+    "compared": 79700,
+    "covered": 78400,
+    "covered_compute": 78300,
+    "covered_pixel": 100,
+    "unknown_view": 1000,
+    "unknown_stage": 0,
+    "other_class": 300,
+    "not_compared": 300,
+    "marks": 353,
+}
+# T: the every-tick CARD_STATS compare, and F: the key's fetched pieces a
+# frame -- 0.66 MB of 64 KiB pieces is 10.07, so P is 7,900 times F.
+GATE_T_PIECES = 100000
+GATE_FETCHED_MB = "0.66"
+GATE_FETCHED_PIECES = 10
+
+
+def gate_tick(**overrides):
+    """One gate fixture tick, ``GATE_TICK`` with ``overrides`` applied."""
+    tick = dict(GATE_TICK)
+    tick.update(overrides)
+    return tick
+
+
+def census_key_scope(key):
+    """The metric scope a copy's census series is stored under."""
+    return PER_FRAME_SCOPE + "." + key
 
 
 # ---------------------------------------------------------------- fixture text
@@ -318,6 +475,94 @@ def card_passes_line(index=0):
         "our passes over copies in the card's memory per frame: 0 hash passes "
         "over 0 pieces after ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 "
         "joins them: now off), 2 compare passes",
+    )
+
+
+def census_head(copies, declarations, declared, declared_mb, compared,
+                compared_mb, covered_pieces, fallback_pieces, unknown_view,
+                unknown_stage, other_class, not_compared, marks, marks_compute,
+                marks_unbounded, index=0):
+    """The census head line: one meter tick's totals, per frame.
+
+    Every percentage and every ``MB`` here is what the host already divided by
+    the tick's own frames; the parser reads the counts, which are the numbers
+    that must add up (the four fallback buckets plus the covered pieces are the
+    declared pieces, per frame and per copy).
+    """
+    declared = max(declared, 1)
+    copies_text = "copy" if copies == 1 else "copies"
+    declarations_text = "declaration" if declarations == 1 else "declarations"
+    message = (
+        "card census per frame: %d %s, %d %s, %d pieces declared (%s MB), "
+        "%d compared (%s MB); journal-covered %.1f%% (%d pieces), fallback "
+        "%.1f%% (%d pieces: unknown view %d, unknown stage %d, other class "
+        "%d, not compared %d); marks at most %d (compute %d, pixel unbounded "
+        "%d); the most:"
+        % (copies, copies_text, declarations, declarations_text, declared,
+           declared_mb, compared, compared_mb,
+           100.0 * covered_pieces / declared, covered_pieces,
+           100.0 * fallback_pieces / declared, fallback_pieces, unknown_view,
+           unknown_stage, other_class, not_compared, marks, marks_compute,
+           marks_unbounded)
+    )
+    return _plain(index, "victory_gpu::cardcensus", message)
+
+
+def census_copy(key, pieces, declarations, compared, picked, covered,
+                covered_compute, covered_pixel, marks, stages, pre_join,
+                pre_join_pieces, classes, unknown_view, unknown_stage,
+                other_class, not_compared, unbounded=0, marker=False, index=0):
+    """One copy's census line, keyed ``0x..+0x..`` as traffic prints it.
+
+    ``classes`` is the pre-join class group (``"dword 27, atomic 1, none 1"``),
+    or ``None`` for a copy with no pre-join record, which the host prints as
+    ``pre-join 0 (no declarations recorded)``. ``unbounded`` non-zero puts the
+    ``+gfx`` that says no marks ceiling covers this copy. ``marker`` appends
+    the ``(VICTORY_CARD_CENSUS)`` the last line of the block carries.
+    """
+    declarations_text = "declaration" if declarations == 1 else "declarations"
+    pre = (
+        "%d pieces: %s" % (pre_join_pieces, classes)
+        if classes is not None else "no declarations recorded"
+    )
+    message = (
+        "  %s: %d pieces, %d %s, %d compared, %d picked, %d%% covered "
+        "(cs %d/ps %d), marks<=%d%s, stages %s, pre-join %d (%s), fallback %d "
+        "(view %d, stage %d, class %d, not compared %d)%s"
+        % (key, pieces, declarations, declarations_text, compared, picked,
+           (100 * covered + pieces // 2) // pieces if pieces else 0,
+           covered_compute, covered_pixel, marks,
+           "+gfx" if unbounded else "", stages, pre_join, pre,
+           unknown_view + unknown_stage + other_class + not_compared,
+           unknown_view, unknown_stage, other_class, not_compared,
+           " (VICTORY_CARD_CENSUS)" if marker else "")
+    )
+    return _plain(index, "victory_gpu::cardcensus", message)
+
+
+def traffic_head(index=0):
+    """The traffic block's own head: it names the copies that follow."""
+    return _plain(
+        index, "victory_gpu::host::traffic",
+        "bytes of host copies over the bus per frame: 1.6 MB up (0.0 of "
+        "copies nothing was fetched from), 0.0 MB fetched (1.6 of copies "
+        "nothing was sent up to), 3 copies; the most:",
+    )
+
+
+def traffic_copy(key, up_mb, up_pieces, fetched_mb, fetched_pieces, both=0,
+                 index=0):
+    """One traffic copy line: the same key the census prints.
+
+    ``up_pieces`` and ``fetched_pieces`` are counts over the block's whole
+    window, while ``up_mb``/``fetched_mb`` are per frame, which is why the
+    gate reads the key's fetched pieces a frame from the bytes.
+    """
+    return _plain(
+        index, "victory_gpu::host::traffic",
+        "  %s: %s MB up in %d different pieces, %s MB fetched in %d, %d of "
+        "them both ways" % (key, up_mb, up_pieces, fetched_mb, fetched_pieces,
+                            both),
     )
 
 
@@ -972,6 +1217,422 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertEqual(report["trace"]["fps_samples"], 1)
         drained = metric(report, "compare.whole_pieces", DRAINED_SCOPE)
         self.assertEqual(drained["drain_frame_samples"], [3])
+
+    # ------------------------------------------------------- 13: card census
+
+    def test_13_card_census_is_per_tick(self):
+        """The census is one tick's drain: stored per frame, and only that.
+
+        The host prints it where it drains -- once per meter interval, divided
+        by that interval's own frames -- so every sample is a rate. A print
+        that cannot be tied to exactly one meter tick is refused rather than
+        rescaled (T036), and the refusal is counted, never guessed.
+        """
+        ticks = [
+            (1000, 900, 800, 100, 353),
+            (3000, 2900, 2800, 100, 353),
+            (2000, 1900, 1800, 100, 353),
+        ]
+        lines = []
+        for i, (pieces, compared, covered, view, marks) in enumerate(ticks):
+            # The tick's own marker: the card clock prints on every meter tick.
+            lines.append(clock_line("33.3", 50, "20.0", index=i))
+            declared = pieces + 100
+            lines.append(census_head(
+                copies=2, declarations=2, declared=declared,
+                declared_mb="%.1f" % (declared * 65536.0 / 1e6),
+                compared=compared + 100,
+                compared_mb="%.1f" % ((compared + 100) * 65536.0 / 1e6),
+                covered_pieces=covered + 100,
+                fallback_pieces=declared - covered - 100,
+                unknown_view=view, unknown_stage=0, other_class=0,
+                not_compared=declared - covered - 100 - view,
+                marks=marks, marks_compute=marks, marks_unbounded=1,
+                index=i))
+            lines.append(census_copy(
+                CENSUS_KEY, pieces, 1, compared, 0, covered, covered, 0,
+                marks, "cs", 1, pieces, "dword 1",
+                view, 0, 0, pieces - covered - view, index=i))
+            # The light copy: all of it picked, covered by a pixel stage, and
+            # with no pre-join record, which the host closes with an aside.
+            lines.append(census_copy(
+                CENSUS_OTHER_KEY, 100, 1, 100, 100, 100, 0, 100, 0, "gfx",
+                0, 0, None, 0, 0, 0, 0, unbounded=1,
+                marker=(i == len(ticks) - 1), index=i))
+        path = self.trace("census-per-tick.log", lines)
+        report = self.report(path, "--json")
+
+        census = report["trace"]["census"]
+        self.assertEqual(census["ticks"], 3)
+        self.assertEqual(census["accepted"], 3)
+        self.assertEqual(census["refused"],
+                         {"no_divisor_tick": 0, "not_one_tick": 0})
+        self.assertEqual(census["keys"], [CENSUS_KEY, CENSUS_OTHER_KEY])
+
+        head = metric(report, "card.census.compared", PER_FRAME_SCOPE)
+        self.assertIs(head.get("per_frame"), True,
+                      "the every-tick census drain is a per-frame basis")
+        self.assertEqual(head["n"], 3)
+        self.assertEqual(head["median"], 2000)
+        self.assertEqual(head.get("tick_samples"), [1, 1, 1],
+                         "each sample must say the one meter tick it drained")
+
+        key_scope = census_key_scope(CENSUS_KEY)
+        single = metric(report, "card.census.compared", key_scope)
+        self.assertIs(single.get("per_frame"), True)
+        self.assertEqual(single["n"], 3)
+        self.assertEqual(single["median"], 1900)
+        self.assertEqual(single.get("tick_samples"), [1, 1, 1])
+        self.assertIn(CENSUS_KEY, metric_key(report, "card.census.compared",
+                                             key_scope),
+                      "a copy's series is stored under its own key")
+
+        # Every printed term, on both lines: a term the line carries and the
+        # report drops cannot be gated on later.
+        for term in CENSUS_HEAD_TERMS:
+            with self.subTest(head_term=term):
+                record = metric(report, "card.census." + term, PER_FRAME_SCOPE)
+                self.assertEqual(record["n"], 3)
+                self.assertIs(record.get("per_frame"), True)
+                self.assertEqual(record.get("tick_samples"), [1, 1, 1])
+        for term in CENSUS_COPY_TERMS:
+            with self.subTest(copy_term=term):
+                record = metric(report, "card.census." + term, key_scope)
+                self.assertEqual(record["n"], 3)
+                self.assertIs(record.get("per_frame"), True)
+
+        self.assertEqual(
+            metric(report, "card.census.copies", PER_FRAME_SCOPE)["median"], 2)
+        self.assertEqual(
+            metric(report, "card.census.marks_pixel_unbounded",
+                   PER_FRAME_SCOPE)["median"], 1)
+        self.assertEqual(
+            metric(report, "card.census.covered_compute", key_scope)["median"],
+            1800)
+        self.assertEqual(
+            metric(report, "card.census.covered_pixel", key_scope)["median"], 0)
+        other_scope = census_key_scope(CENSUS_OTHER_KEY)
+        self.assertEqual(
+            metric(report, "card.census.pre_join", other_scope)["median"], 0,
+            "a copy with no pre-join record is a zero, not a missing record")
+        self.assertEqual(
+            metric(report, "card.census.marks_unbounded", other_scope)["median"],
+            1, "+gfx says no marks ceiling covers the copy")
+        self.assertEqual(
+            metric(report, "card.census.marks_unbounded", key_scope)["median"],
+            0)
+
+        text = self.run_tool(path)
+        self.assertEqual(text.returncode, 0, text.stderr or text.stdout)
+        self.assertIn("card.census.compared[per_frame.last30", text.stdout)
+        self.assertIn(CENSUS_KEY, text.stdout)
+
+        # A print with no divisor tick of its own: two census lines in one
+        # meter tick. The second is refused, and its number never reaches the
+        # series -- 1000, 3000 and 5000 are the accepted ticks.
+        def block(index, compared):
+            out = [census_head(
+                copies=1, declarations=1, declared=compared,
+                declared_mb="%.1f" % (compared * 65536.0 / 1e6),
+                compared=compared,
+                compared_mb="%.1f" % (compared * 65536.0 / 1e6),
+                covered_pieces=compared, fallback_pieces=0, unknown_view=0,
+                unknown_stage=0, other_class=0, not_compared=0, marks=0,
+                marks_compute=0, marks_unbounded=0, index=index)]
+            out.append(census_copy(
+                CENSUS_KEY, compared, 1, compared, 0, compared, compared, 0,
+                0, "cs", 1, compared, "dword 1", 0, 0, 0, 0, index=index))
+            return out
+
+        lines = [clock_line("33.3", 50, "20.0", index=0)]
+        lines.extend(block(0, 1000))
+        lines.extend(block(0, 999999))
+        lines.append(clock_line("33.3", 50, "20.0", index=1))
+        lines.extend(block(1, 3000))
+        lines.append(clock_line("33.3", 50, "20.0", index=2))
+        lines.extend(block(2, 5000))
+        report = self.report(self.trace("census-missing-tick.log", lines),
+                             "--json")
+
+        census = report["trace"]["census"]
+        self.assertEqual(census["accepted"], 3)
+        self.assertEqual(census["refused"],
+                         {"no_divisor_tick": 1, "not_one_tick": 0})
+        refused = metric(report, "card.census.compared", PER_FRAME_SCOPE)
+        self.assertEqual(refused["n"], 3)
+        self.assertEqual(refused["median"], 3000,
+                         "a refused print is not counted, divided or guessed: "
+                         "1000, 3000 and 5000 are the accepted ticks")
+
+        # And a trace with no census line reports exactly what it did before:
+        # no card.census metric, no census block, no refusal to read.
+        plain = self.trace(
+            "no-census.log",
+            [clock_line("33.3", 50, "20.0", index=i) for i in range(2)]
+            + [frame_line("30.0", "33.3", 3000, index=i) for i in range(3)])
+        report = self.report(plain, "--json")
+        self.assertEqual(
+            [key for key in report["metrics"] if key.startswith("card.census.")],
+            [], "a trace without a census line must not invent the series")
+        self.assertNotIn("census", report["trace"])
+
+    # ------------------------------------ 14: a drained census cannot pass
+
+    def census_cadence_trace(self, name, meter_frames, drains, every_tick=False):
+        """The real meter layout, with the census where the host prints it.
+
+        A card-clock line on every tick, and the census block either on every
+        tick (``every_tick``: what T008c must do, beside ``late_line``) or only
+        where the five-second block runs. The second shape is what a print
+        moved inside ``if five`` -- or put behind an ``if !five { return; }``
+        -- produces, and it is T036's bug: a multi-tick accumulation divided by
+        one tick's frames.
+        """
+        lines = []
+        for i, frames in enumerate(meter_frames):
+            lines.append(clock_line("35.0", 50, "20.0", index=i))
+            if not every_tick and i not in drains:
+                continue
+            lines.append(frame_line("%.1f" % frames, "%.1f" % (1000.0 / frames),
+                                    3000, index=i))
+            lines.append(census_head(
+                copies=1, declarations=1, declared=80000,
+                declared_mb="5249.4", compared=79700, compared_mb="5229.8",
+                covered_pieces=78400, fallback_pieces=1600, unknown_view=1000,
+                unknown_stage=0, other_class=300, not_compared=300,
+                marks=353, marks_compute=353, marks_unbounded=0, index=i))
+            lines.append(census_copy(
+                CENSUS_KEY, 80000, 1, 79700, 0, 78400, 78300, 100, 353, "cs",
+                29, 79700, "dword 27, atomic 1, none 1", 1000, 0, 300, 300,
+                marker=True, index=i))
+            if i in drains:
+                lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=i))
+                lines.append(compare_line(129052, "8457.6", 132, "8.6",
+                                          index=i))
+        return self.trace(name, lines)
+
+    def test_14_the_census_cannot_pass_on_a_drained_basis(self):
+        """A census print in the five-second block is refused, not averaged in.
+
+        Same bug class as T036: a counter drained inside ``if five`` collects
+        several meter ticks and is divided by the frames of one. The census
+        line cannot say which it is, so the trace's cadence decides -- the
+        print must sit on its own meter tick. Here it sits only on the
+        five-second lines, so nothing is accepted, and the gate refuses to
+        answer rather than reading an inflated rate.
+        """
+        meter_frames = [14, 14, 15, 13, 10, 15, 14, 5, 14, 16, 15, 13]
+        drains = {4, 9}
+        five = self.census_cadence_trace("census-in-five.log", meter_frames,
+                                         drains)
+        report = self.report(five, "--json")
+
+        census = report["trace"]["census"]
+        self.assertEqual(census["ticks"], len(meter_frames))
+        self.assertEqual(census["accepted"], 0,
+                         "a print covering several meter ticks is not a rate")
+        self.assertEqual(census["refused"],
+                         {"no_divisor_tick": 0, "not_one_tick": len(drains)})
+        drained = metric(report, "card.census.compared", PER_FRAME_SCOPE)
+        self.assertEqual(drained["n"], 0, "drain samples must be zero")
+        self.assertIsNone(drained["median"],
+                          "an empty series is null, never a fabricated zero")
+        self.assertIs(drained.get("per_frame"), True)
+
+        gate = self.run_tool(five, "--journal-gate")
+        self.assertEqual(gate.returncode, 2, gate.stderr or gate.stdout)
+        message = (gate.stderr or "") + (gate.stdout or "")
+        self.assertIn("census", message.lower())
+        self.assertIn("refused", message.lower(),
+                      "the refusal must say what it refused: %r" % message)
+
+        # The control that says the fixture decides, not the scanner: the same
+        # ticks with the print on every tick are accepted, one per tick.
+        every = self.census_cadence_trace("census-every-tick.log",
+                                          meter_frames, drains,
+                                          every_tick=True)
+        report = self.report(every, "--json")
+        self.assertEqual(report["trace"]["census"]["accepted"],
+                         len(meter_frames))
+        accepted = metric(report, "card.census.compared", PER_FRAME_SCOPE)
+        self.assertEqual(accepted["n"], len(meter_frames))
+        self.assertEqual(accepted["median"], 79700)
+
+    # ------------------------------------------- 15: the journal gate, named
+
+    def journal_trace(self, name, ticks=None, t_pieces=GATE_T_PIECES,
+                      fetched_mb=GATE_FETCHED_MB,
+                      fetched_pieces=GATE_FETCHED_PIECES, traffic=True):
+        """A trace carrying the gate's three inputs for ``CENSUS_KEY``.
+
+        ``ticks`` is one dict per meter tick of the key's census numbers (see
+        ``GATE_TICK``); the CARD_STATS line supplies ``T`` and the traffic
+        block supplies ``F``.
+        """
+        if ticks is None:
+            ticks = [dict(GATE_TICK) for _ in range(3)]
+        lines = []
+        for i, tick in enumerate(ticks):
+            pieces = tick["pieces"]
+            fallback = (tick["unknown_view"] + tick["unknown_stage"]
+                        + tick["other_class"] + tick["not_compared"])
+            lines.append(clock_line("35.0", 50, "20.0", index=i))
+            lines.append(frame_line("15.0", "66.7", 3000, index=i))
+            lines.append(census_head(
+                copies=1, declarations=1, declared=pieces,
+                declared_mb="%.1f" % (pieces * 65536.0 / 1e6),
+                compared=tick["compared"],
+                compared_mb="%.1f" % (tick["compared"] * 65536.0 / 1e6),
+                covered_pieces=tick["covered"], fallback_pieces=fallback,
+                unknown_view=tick["unknown_view"],
+                unknown_stage=tick["unknown_stage"],
+                other_class=tick["other_class"],
+                not_compared=tick["not_compared"], marks=tick["marks"],
+                marks_compute=tick["marks"], marks_unbounded=0, index=i))
+            lines.append(census_copy(
+                CENSUS_KEY, pieces, 1, tick["compared"], 0, tick["covered"],
+                tick["covered_compute"], tick["covered_pixel"], tick["marks"],
+                "cs", 1, pieces, "dword 1", tick["unknown_view"],
+                tick["unknown_stage"], tick["other_class"],
+                tick["not_compared"], marker=True, index=i))
+        lines.append(card_stats_line(t_pieces, index=90))
+        if traffic:
+            lines.append(traffic_head(index=91))
+            lines.append(traffic_copy(CENSUS_KEY, "1.55", 2781, fetched_mb,
+                                      fetched_pieces, index=91))
+        return self.trace(name, lines)
+
+    def test_15_the_journal_gate_is_computable(self):
+        """One run, one key, every term of section 5 named: GO or STOP.
+
+        The gate exists so a run's journal decision is arithmetic over its own
+        trace rather than a judgement: each term is reported with the value
+        and the bound it was compared against, a STOP names every term that
+        failed and never collapses to a boolean, and an input the text cannot
+        settle refuses the question instead of defaulting it.
+        """
+        path = self.journal_trace("gate-go.log")
+        report = self.report(path, "--json", "--journal-gate")
+        gate = report["journal_gate"]
+        self.assertEqual(gate["verdict"], "GO", gate)
+        self.assertEqual(gate["failed"], [])
+        self.assertEqual(gate["key"], CENSUS_KEY,
+                         "the gate names the one key it answered for")
+        self.assertEqual(set(gate["terms"]), set(GATE_TERMS),
+                         "every term must be reported, so none passes unseen")
+        for term, name in GATE_TERMS.items():
+            with self.subTest(term=term):
+                record = gate["terms"][term]
+                self.assertEqual(record["term"], name)
+                self.assertIs(record["ok"], True, record)
+
+        samples = gate["samples"]
+        self.assertEqual(samples["p"], 79700)
+        self.assertEqual(samples["t"], GATE_T_PIECES)
+        self.assertAlmostEqual(samples["f"],
+                               float(GATE_FETCHED_MB) * 1e6 / 65536.0,
+                               places=2)
+        self.assertAlmostEqual(samples["d"], 78400 / 80000.0, places=4)
+        self.assertAlmostEqual(samples["u"], 1000 / 80000.0, places=4)
+        self.assertEqual(samples["m"], 353)
+        self.assertAlmostEqual(samples["d_p10"], 0.98, places=4)
+
+        text = self.run_tool(path, "--journal-gate")
+        self.assertEqual(text.returncode, 0, text.stderr or text.stdout)
+        self.assertIn("journal gate: GO", text.stdout)
+        for name in GATE_TERMS.values():
+            self.assertIn(name, text.stdout,
+                          "text mode must print every term it judged")
+
+        # D one step below its floor: STOP, and D is the term named.
+        weaker = gate_tick(covered=47000, covered_compute=47000,
+                           covered_pixel=0, other_class=0, not_compared=32000)
+        path = self.journal_trace("gate-d.log", [weaker] * 3)
+        gate = self.report(path, "--json", "--journal-gate")["journal_gate"]
+        self.assertEqual(gate["verdict"], "STOP")
+        self.assertEqual(gate["failed"], ["d"],
+                         "only D moved; a term that fails on its own must be "
+                         "the only one named")
+        self.assertIs(gate["terms"]["d"]["ok"], False)
+        self.assertAlmostEqual(gate["terms"]["d"]["value"], 47000 / 80000.0,
+                               places=4)
+        self.assertAlmostEqual(gate["terms"]["d"]["threshold"], 0.60, places=4)
+        self.assertLess(gate["terms"]["d"]["value"],
+                        gate["terms"]["d"]["threshold"])
+        text = self.run_tool(path, "--journal-gate")
+        self.assertEqual(text.returncode, 0,
+                         "a STOP is a finding, not a usage error")
+        self.assertIn("journal gate: STOP", text.stdout)
+        self.assertIn("D >= 0.60", text.stdout,
+                      "the STOP must name the term, not just the verdict")
+
+        # Every other term, as its own control: one trace each, failing that
+        # term and nothing else. A term that silently disappeared, or that can
+        # never fail, would leave the run passing on the terms that remain.
+        controls = (
+            ("u", [gate_tick(covered=54000, covered_compute=54000,
+                             covered_pixel=0, unknown_view=24000,
+                             other_class=1700, not_compared=300)] * 3,
+             GATE_T_PIECES, GATE_FETCHED_MB, GATE_FETCHED_PIECES),
+            # 600 MB of 64 KiB pieces a frame is 9,155: P is under ten times F.
+            ("p_f", None, GATE_T_PIECES, "600.00", 9000),
+            ("p_floor", [gate_tick(pieces=1000, compared=900, covered=900,
+                                   covered_compute=900, covered_pixel=0,
+                                   unknown_view=100, other_class=0,
+                                   not_compared=0, marks=200)] * 3,
+             3000, GATE_FETCHED_MB, GATE_FETCHED_PIECES),
+            ("p_t", None, 400000, GATE_FETCHED_MB, GATE_FETCHED_PIECES),
+            ("m", [gate_tick(marks=25000)] * 3, GATE_T_PIECES,
+             GATE_FETCHED_MB, GATE_FETCHED_PIECES),
+            ("m_compute", [gate_tick(covered_compute=40000,
+                                     covered_pixel=38400)] * 3,
+             GATE_T_PIECES, GATE_FETCHED_MB, GATE_FETCHED_PIECES),
+            # Nine ticks at 0.98 and one at 0.45: the median holds, the tenth
+            # percentile does not.
+            ("d_p10", [gate_tick(covered=36000, covered_compute=36000,
+                                 covered_pixel=0, other_class=43000,
+                                 not_compared=0)]
+             + [dict(GATE_TICK) for _ in range(9)],
+             GATE_T_PIECES, GATE_FETCHED_MB, GATE_FETCHED_PIECES),
+        )
+        for term, ticks, t_pieces, fetched_mb, fetched_pieces in controls:
+            with self.subTest(term=term):
+                path = self.journal_trace("gate-%s.log" % term, ticks,
+                                          t_pieces=t_pieces,
+                                          fetched_mb=fetched_mb,
+                                          fetched_pieces=fetched_pieces)
+                gate = self.report(path, "--json", "--journal-gate")["journal_gate"]
+                self.assertEqual(gate["verdict"], "STOP", gate)
+                self.assertEqual(gate["failed"], [term],
+                                 "%s must fail alone, not %s"
+                                 % (term, gate["failed"]))
+                self.assertIs(gate["terms"][term]["ok"], False,
+                              gate["terms"][term])
+
+        # Inputs the text cannot settle are refused, never defaulted: a key
+        # traffic did not name is not F = 0, and fetched pieces with no bytes
+        # is not a count the bytes can carry.
+        without = self.journal_trace("gate-no-traffic.log", traffic=False)
+        proc = self.run_tool(without, "--journal-gate")
+        self.assertEqual(proc.returncode, 2, proc.stderr or proc.stdout)
+        self.assertIn("traffic",
+                      ((proc.stderr or "") + (proc.stdout or "")).lower())
+
+        contradicting = self.journal_trace("gate-fetch.log", fetched_mb="0.00",
+                                           fetched_pieces=10)
+        proc = self.run_tool(contradicting, "--journal-gate")
+        self.assertEqual(proc.returncode, 2, proc.stderr or proc.stdout)
+        self.assertIn("fetched",
+                      ((proc.stderr or "") + (proc.stdout or "")).lower())
+
+        # Opt-in: without the flag the report is what it was (track_run.py
+        # reads parse_trace's metrics and must not see a new verdict).
+        plain = self.run_tool(contradicting, "--json")
+        self.assertEqual(plain.returncode, 0, plain.stderr or plain.stdout)
+        self.assertNotIn("journal_gate", json.loads(plain.stdout))
+        self.assertEqual(
+            [key for key in json.loads(plain.stdout)["metrics"]
+             if "journal" in key], [])
 
 
 if __name__ == "__main__":
