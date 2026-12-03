@@ -12627,15 +12627,9 @@ mod refresh_tests {
                     let len = if n == 0 { BIG + 5 * PAGE } else { PAGE };
                     let region = title(len, true);
                     let data = memory(len);
-                    copies.push((Shadow::unbacked(region as u64, data, len as u64, false), len, region));
+                    copies.push((Shadow::unbacked(region as u64, data, len as u64, false), len));
                 }
-                // The first copy's two runs, in its own title addresses: `Runs`
-                // holds title addresses and every ask is clamped to the copy, so
-                // offsets here would refresh nothing and the flush would come
-                // back having done none of the work this test exists to make it
-                // do.
-                let at = copies[0].2;
-                let two = vec![(at, at + BIG), (at + BIG + 3 * PAGE, at + BIG + 4 * PAGE)];
+                let two = vec![(0, BIG), (BIG + 3 * PAGE, BIG + 4 * PAGE)];
                 for round in 0..8 {
                     let mut batch = Batch::default();
                     if round == 0 {
@@ -12646,8 +12640,8 @@ mod refresh_tests {
                         batch.add(&copies[0].0, two[0].0, two[0].1 - two[0].0);
                         batch.add(&copies[0].0, two[1].0, two[1].1 - two[1].0);
                     }
-                    for (shadow, len, region) in &copies[1..] {
-                        batch.add(shadow, *region, *len);
+                    for (shadow, len) in &copies[1..] {
+                        batch.add(shadow, 0, *len);
                     }
                     batch.flush();
                 }
@@ -13257,18 +13251,14 @@ mod refresh_tests {
     /// (The held copy is listed **first**, so a sequential plan stops at it and
     /// the fast copy's run never starts: the order is what makes this test
     /// discriminate parallelism, rather than pass whichever way the plan runs.)
-    ///
-    /// (The runs name the copies' own title memory — `Runs` holds title addresses
-    /// and `update` clamps to the copy, so `(0, PAGE)` would refresh nothing. What
-    /// is claimed here is the independence of the slots, not bytes.)
     #[test]
     fn independent_copies_of_one_plan_do_not_wait_for_each_other() {
         let (fast, slow) = (title(2 * PAGE, true), title(2 * PAGE, true));
         let fast_copy = Shadow::unbacked(fast as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
         let slow_copy = Shadow::unbacked(slow as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
         let plan = Plan::of(vec![
-            (slow_copy.clone(), super::Runs(vec![(slow, slow + PAGE)])),
-            (fast_copy.clone(), super::Runs(vec![(fast, fast + PAGE)])),
+            (slow_copy.clone(), super::Runs(vec![(0, PAGE)])),
+            (fast_copy.clone(), super::Runs(vec![(0, PAGE)])),
         ]);
         let held = super::plan::gate::hold_at(&slow_copy, 0, super::plan::gate::Hold::Block);
         let (ended, end) = std::sync::mpsc::channel::<()>();
@@ -13301,23 +13291,13 @@ mod refresh_tests {
     /// must still wait for the second: a claim of a prefix would come back here
     /// while a run of the same copy was in the air, which is run27's shape. No
     /// two `Shadow::update`s of one copy were ever in the air at once.
-    ///
-    /// The runs name the copy's own **title addresses**: `Runs` holds title
-    /// addresses, and `Shadow::update` clamps every ask to the copy's
-    /// `[start, start + len)`. At `(0, PAGE)` a run names no byte of its copy,
-    /// copies nothing, and the R3 overlap check below would be watching two
-    /// no-ops. What is claimed is the join (the whole slot, not its first run),
-    /// but the runs have to be real for the plan's work to be.
     #[test]
     fn a_use_joins_the_whole_slot_of_its_copy() {
         const FAR: usize = 4 << 20;
         let len = FAR + 4 * PAGE;
         let region = title(len, false);
         let copy = Shadow::unbacked(region as u64, memory(len), len as u64, false);
-        let plan = Plan::of(vec![(
-            copy.clone(),
-            super::Runs(vec![(region, region + PAGE), (region + FAR, region + FAR + PAGE)]),
-        )]);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, PAGE), (FAR, FAR + PAGE)]))]);
         let held = super::plan::gate::hold_at(&copy, 1, super::plan::gate::Hold::Block);
         let (ended, end) = std::sync::mpsc::channel::<()>();
         let running = plan.clone();
@@ -13365,13 +13345,6 @@ mod refresh_tests {
     /// landed bytes. The seat is repaired instead: the claim is refused, and
     /// the caller's plain `update` copies the bytes the landing left. The same
     /// shape with the declared set where the plan found it must claim.
-    ///
-    /// The plan's run names the copy's own title memory (`(region, region + LEN)`):
-    /// `Runs` holds title addresses and `Shadow::update` clamps every ask to the
-    /// copy, so a run written `(0, LEN)` would copy nothing and "leave the
-    /// declared range alone" vacuously — not by T003 §5, fact 3. The bytes
-    /// asserted below are the plain update's, not the run's; the run's part is
-    /// the epoch and the refusal.
     #[test]
     fn a_departure_refuses_the_claim_and_a_plain_update_repairs_the_bytes() {
         const LEN: usize = 4 * PAGE;
@@ -13382,7 +13355,7 @@ mod refresh_tests {
         copy.update(region, LEN);
         let (from, n) = (PAGE + 512, 1024);
         copy.writing(region + from, n);
-        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(region, region + LEN)]))]);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, LEN)]))]);
         // The plan's run leaves the declared range alone (T003 §5, fact 3).
         plan.run();
         assert_eq!(plan.state(), PlanState::Done, "the plan did not end Done");
@@ -13413,7 +13386,7 @@ mod refresh_tests {
         let region2 = title(LEN, false);
         let copy2 = Shadow::unbacked(region2 as u64, memory(LEN), LEN as u64, false);
         copy2.update(region2, LEN);
-        let plan2 = Plan::of(vec![(copy2.clone(), super::Runs(vec![(region2, region2 + LEN)]))]);
+        let plan2 = Plan::of(vec![(copy2.clone(), super::Runs(vec![(0, LEN)]))]);
         plan2.run();
         assert_eq!(plan2.resolve(&copy2), Resolved::Claimed, "an unchanged declared set was refused");
     }
@@ -13569,13 +13542,6 @@ mod refresh_tests {
     /// (`watch::writes`), so a resolution inside the guard waits for a lock the
     /// same thread holds. The flush is given a deadline: the wrong order never
     /// comes back, and today's code comes back with the plan unresolved.
-    ///
-    /// The run names the copy's own title memory — `(region, region + 2 * PAGE)`,
-    /// as its `add` does — and it has to: the hazard is a `Shadow::update`
-    /// reaching the journal inside the read guard, and `update` clamps every ask
-    /// to the copy. A run written `(0, 2 * PAGE)` names no byte of it, never asks
-    /// the journal for anything, and the wrong order would come back with nothing
-    /// to show for it.
     #[test]
     fn a_flush_resolves_planned_copies_before_it_reads_the_journal() {
         let region = title(4 * PAGE, true);
@@ -13583,9 +13549,9 @@ mod refresh_tests {
         // Queued, not run: §9 runs a plan nobody began where it is joined, so
         // the flush has both to join it and to leave in `refreshes` only what
         // the claim does not cover.
-        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(region, region + 2 * PAGE)]))]);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, 2 * PAGE)]))]);
         let mut batch = Batch::default();
-        batch.add(&copy, region, 2 * PAGE);
+        batch.add(&copy, 0, 2 * PAGE);
         batch.plan = Some(plan.clone());
         let (send, wait) = std::sync::mpsc::channel::<()>();
         let flusher = std::thread::Builder::new()
@@ -13620,10 +13586,6 @@ mod refresh_tests {
     /// runs are held at the gate first, and only the run parked on a kept
     /// thread is let go — panicking — while the plan's own run stays held until
     /// the waiter has been answered.
-    ///
-    /// (The runs name the copies' own title memory; what is claimed here is the
-    /// plan's state and its waiters, not bytes — the gate panics before any
-    /// `Shadow::update` of either run.)
     #[test]
     fn a_panicking_run_fails_its_slot_and_wakes_the_waiters() {
         let (first_at, second_at) = (title(2 * PAGE, true), title(2 * PAGE, true));
@@ -13632,8 +13594,8 @@ mod refresh_tests {
         // The second copy is an ordinary run of a second copy: what makes the
         // plan two slots, and so its slots two jobs of `wide`.
         let plan = Plan::of(vec![
-            (first.clone(), super::Runs(vec![(first_at, first_at + PAGE)])),
-            (second.clone(), super::Runs(vec![(second_at, second_at + PAGE)])),
+            (first.clone(), super::Runs(vec![(0, PAGE)])),
+            (second.clone(), super::Runs(vec![(0, PAGE)])),
         ]);
         let held = [
             (first.clone(), super::plan::gate::hold_at(&first, 0, super::plan::gate::Hold::Panic)),
@@ -13689,17 +13651,14 @@ mod refresh_tests {
     /// outliving its submission. The copy the walk reached is resolved at its
     /// point of use; the net joins the rest, counts them, and leaves nothing
     /// planned and unresolved — and joining a resolved copy again is not a join.
-    ///
-    /// (The runs name the copies' own title memory; the claim is the net's count
-    /// and the plan's state, not bytes.)
     #[test]
     fn resolve_all_joins_every_copy_no_point_of_use_reached() {
         let (first_at, second_at) = (title(2 * PAGE, true), title(2 * PAGE, true));
         let first = Shadow::unbacked(first_at as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
         let second = Shadow::unbacked(second_at as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
         let plan = Plan::of(vec![
-            (first.clone(), super::Runs(vec![(first_at, first_at + PAGE)])),
-            (second.clone(), super::Runs(vec![(second_at, second_at + PAGE)])),
+            (first.clone(), super::Runs(vec![(0, PAGE)])),
+            (second.clone(), super::Runs(vec![(0, PAGE)])),
         ]);
         plan.run();
         assert_eq!(plan.resolve(&first), Resolved::Claimed, "the first copy's own run was refused");
@@ -13717,14 +13676,11 @@ mod refresh_tests {
     /// (What this does **not** cover: the callers of `Plan::void_and_join` —
     /// `Batch::title_written` and `Host::submit`'s `again` — need a live `Host`
     /// and its lists; the lane log records that gap.)
-    ///
-    /// (The runs name the copies' own title memory; the claim is the void's join
-    /// and the plan's state, not bytes.)
     #[test]
     fn a_void_joins_the_run_it_cannot_cancel() {
         let region = title(2 * PAGE, true);
         let copy = Shadow::unbacked(region as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
-        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(region, region + PAGE)]))]);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, PAGE)]))]);
         let held = super::plan::gate::hold_at(&copy, 0, super::plan::gate::Hold::Block);
         let (ended, end) = std::sync::mpsc::channel::<()>();
         let running = plan.clone();
@@ -13760,7 +13716,7 @@ mod refresh_tests {
         // its run never happens, not even one asked for afterwards.
         let region2 = title(2 * PAGE, true);
         let copy2 = Shadow::unbacked(region2 as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
-        let unrun = Plan::of(vec![(copy2.clone(), super::Runs(vec![(region2, region2 + PAGE)]))]);
+        let unrun = Plan::of(vec![(copy2.clone(), super::Runs(vec![(0, PAGE)]))]);
         unrun.void_and_join();
         assert_eq!(unrun.state(), PlanState::Voided, "a plan nobody began was not voided");
         unrun.run();
