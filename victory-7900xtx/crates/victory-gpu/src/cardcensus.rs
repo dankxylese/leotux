@@ -2128,8 +2128,10 @@ mod tests {
             args.push(text[from..comma].trim().to_string());
             from = comma + 1;
         }
-        if args.len() == 1 && args[0].is_empty() {
-            args.clear();
+        // A trailing comma is not an argument: `f(a, b,)` takes two, and a
+        // multi-line call is written that way.
+        while args.last().is_some_and(|a| a.is_empty()) {
+            args.pop();
         }
         Some(args)
     }

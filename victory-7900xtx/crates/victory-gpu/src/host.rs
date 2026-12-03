@@ -5203,6 +5203,21 @@ impl Host {
         // results go behind those of plans still in the air.
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
+            // Each declaration before the join, as the compare would take it:
+            // the count the plan cannot see, and what the join takes out.
+            #[cfg(feature = "diagnostics")]
+            let as_compared: Vec<Option<crate::shadow::CardSpan>> =
+                ranges.iter().map(|r| shadow.card_span(r.0, r.1)).collect();
+            #[cfg(feature = "diagnostics")]
+            for ((_, _, class, compute), span) in ranges.iter().zip(&as_compared) {
+                let stage = match compute {
+                    Some(true) => crate::cardcensus::Stage::Compute,
+                    Some(false) => crate::cardcensus::Stage::Graphics,
+                    None => crate::cardcensus::Stage::Unknown,
+                };
+                let pieces = span.map_or(0, |s| u64::from(s.pieces));
+                crate::cardcensus::declaration(shadow.span(), *class, stage, pieces);
+            }
             let mut sorted = ranges.clone();
             sorted.sort_unstable_by_key(|r| (r.0, r.1));
             // Overlapping declarations are one range; its class is the union
@@ -5224,11 +5239,32 @@ impl Host {
             // size at all) or a whole-buffer view of it declares.
             let (copy_start, copy_len) = shadow.span();
             let end = (copy_start + copy_len) as usize;
-            for (from, to, class, stage) in spans {
+            for (from, to, class, compute) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
                 let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                // One joined range: its declarations' class and stage, what
+                // the compare pays for, and what a dword journal would cover.
+                #[cfg(feature = "diagnostics")]
+                let covered = compared && class.covered();
+                #[cfg(feature = "diagnostics")]
+                let stage = match compute {
+                    Some(true) => crate::cardcensus::Stage::Compute,
+                    Some(false) => crate::cardcensus::Stage::Graphics,
+                    None => crate::cardcensus::Stage::Unknown,
+                };
+                #[cfg(feature = "diagnostics")]
+                crate::cardcensus::planned(
+                    shadow.span(),
+                    1,
+                    span.pieces,
+                    compared,
+                    covered,
+                    false,
+                    class,
+                    stage,
+                );
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
@@ -5238,7 +5274,7 @@ impl Host {
                     picked: false,
                     whole: to >= end,
                     class,
-                    compute: stage,
+                    compute,
                 });
                 if compared {
                     at += span.pieces;
@@ -5265,6 +5301,19 @@ impl Host {
                     class,
                     compute: None,
                 });
+                #[cfg(feature = "diagnostics")]
+                let stage = crate::cardcensus::Stage::Unknown;
+                #[cfg(feature = "diagnostics")]
+                crate::cardcensus::planned(
+                    shadow.span(),
+                    1,
+                    span.pieces,
+                    true,
+                    class.covered(),
+                    true,
+                    class,
+                    stage,
+                );
                 at += span.pieces;
             }
         }
