@@ -13224,20 +13224,24 @@ mod refresh_tests {
         false
     }
 
-    /// T003 §12, independent ranges; §7. One plan, two copies: the second is
-    /// held at the gate, and the first must be refreshed and its claim resolved
-    /// while the second has not run. A plan that did its slots one after the
-    /// other would leave the first at zero for ever, and a claim that reached
+    /// T003 §12, independent ranges; §7. One plan, two copies: the first is
+    /// held at the gate, and the second must be refreshed and its claim resolved
+    /// while the first has not run. A plan that did its slots one after the
+    /// other would leave the second at zero for ever, and a claim that reached
     /// across copies would wait for the held one — both are the single
     /// submission-wide wait T004 exists to remove.
+    ///
+    /// (The held copy is listed **first**, so a sequential plan stops at it and
+    /// the fast copy's run never starts: the order is what makes this test
+    /// discriminate parallelism, rather than pass whichever way the plan runs.)
     #[test]
     fn independent_copies_of_one_plan_do_not_wait_for_each_other() {
         let (fast, slow) = (title(2 * PAGE, true), title(2 * PAGE, true));
         let fast_copy = Shadow::unbacked(fast as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
         let slow_copy = Shadow::unbacked(slow as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
         let plan = Plan::of(vec![
-            (fast_copy.clone(), super::Runs(vec![(0, PAGE)])),
             (slow_copy.clone(), super::Runs(vec![(0, PAGE)])),
+            (fast_copy.clone(), super::Runs(vec![(0, PAGE)])),
         ]);
         let held = super::plan::gate::hold_at(&slow_copy, 0, super::plan::gate::Hold::Block);
         let (ended, end) = std::sync::mpsc::channel::<()>();
@@ -13576,6 +13580,63 @@ mod refresh_tests {
         assert_eq!(plan.resolve_all(), 1, "the net did not count the copy no point of use reached");
         assert_eq!(plan.resolve_all(), 0, "a copy already resolved was joined twice");
         assert_eq!(plan.state(), PlanState::Done, "the net left the plan unfinished");
+    }
+
+    /// T003 §10 R1 and §11.2 steps 4 and 6: a void is paired with a join. A plan
+    /// whose run is in the air is not `Voided` until that run is over — a void
+    /// cannot cancel work already running, and a copy left half-refreshed is
+    /// exactly what the join is for — while a plan nobody began is voided at
+    /// once and never runs.
+    ///
+    /// (What this does **not** cover: the callers of `Plan::void_and_join` —
+    /// `Batch::title_written` and `Host::submit`'s `again` — need a live `Host`
+    /// and its lists; the lane log records that gap.)
+    #[test]
+    fn a_void_joins_the_run_it_cannot_cancel() {
+        let region = title(2 * PAGE, true);
+        let copy = Shadow::unbacked(region as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, PAGE)]))]);
+        let held = super::plan::gate::hold_at(&copy, 0, super::plan::gate::Hold::Block);
+        let (ended, end) = std::sync::mpsc::channel::<()>();
+        let running = plan.clone();
+        let worker = std::thread::Builder::new()
+            .name("test: a plan to be voided".into())
+            .spawn(move || {
+                running.run();
+                let _ = ended.send(());
+            })
+            .expect("a test thread");
+        assert!(wait_at_gate(&held, &end), "the plan never reached the gate: does `Plan::run` consult `gate::at`?");
+        let (send, wait) = std::sync::mpsc::channel();
+        let voiding = plan.clone();
+        let voider = std::thread::Builder::new()
+            .name("test: a void of a plan in the air".into())
+            .spawn(move || {
+                voiding.void_and_join();
+                let _ = send.send(());
+            })
+            .expect("a test thread");
+        assert!(
+            wait.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "the void came back while a run of the plan was in the air: it was not joined"
+        );
+        held.release();
+        wait.recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the void did not come back after the plan's run: it never joined it");
+        worker.join().expect("the plan's thread");
+        voider.join().expect("the void's thread");
+        assert_eq!(plan.done_runs(&copy), Some(1), "the void came back before the run was done");
+        assert_eq!(plan.state(), PlanState::Voided, "a joined plan that was voided is not Voided");
+        // A plan nobody began: nothing in the air, so nothing to wait for — and
+        // its run never happens, not even one asked for afterwards.
+        let region2 = title(2 * PAGE, true);
+        let copy2 = Shadow::unbacked(region2 as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+        let unrun = Plan::of(vec![(copy2.clone(), super::Runs(vec![(0, PAGE)]))]);
+        unrun.void_and_join();
+        assert_eq!(unrun.state(), PlanState::Voided, "a plan nobody began was not voided");
+        unrun.run();
+        assert_eq!(unrun.done_runs(&copy2), Some(0), "a voided plan's run happened");
+        assert_eq!(unrun.state(), PlanState::Voided, "a voided plan was run anyway");
     }
 }
 
