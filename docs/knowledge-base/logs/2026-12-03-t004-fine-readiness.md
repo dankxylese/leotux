@@ -1172,3 +1172,27 @@ corrected test is still the orchestrator's to measure. No runtime candidate, no
 merge and no FPS claim follows from these deterministic results.
 The shared `docs/knowledge-base/TODO.md`, `strategy.md` and `closed-paths.md` were
 not edited.
+
+## Central gates at 38b8cc92 (measured)
+
+- Four focused tests GREEN: `a_second_use_after_a_landing_keeps_its_own_refresh`,
+  `independent_copies_of_one_plan_do_not_wait_for_each_other`,
+  `a_void_joins_the_run_it_cannot_cancel`,
+  `shadow::epoch_tests::the_epoch_moves_for_a_new_range_and_not_for_a_held_one`.
+- Mutation: dropping `&& shadow.pending_epoch() == slot.pending_epoch()` from
+  `Batch::resolve` kills the corrected test at `host.rs:13473` with "a run queued
+  after the copy's first use was dropped: the landing moved the copy's declared
+  set, so the claim no longer describes its bytes and the second use's own
+  refresh must stay"; restored control GREEN.
+- The byte assertion's unreachability was measured twice before it was dropped:
+  at `630915a1` the test failed at `host.rs:13466` with the copy still zero, and a
+  probe that added `copy.writing(region + FROM, N)` after `copy_back_done` failed
+  the same way — the landing ends the page's write, so the flush's light path is
+  right to call the span clean. The `judge_run` witness proves the queued run was
+  consumed instead.
+- Full prefixed serial: **573 passed, 2 failed, 43 ignored**; the two failures are
+  the established descriptor exposure pair and no new name appears
+  (`run-dirs/review-gates/t004/full-38b8cc92-serial-prefixed.log`).
+
+The first verdict's substantive finding is closed; a second independent verdict
+and the merged-master gate follow.
