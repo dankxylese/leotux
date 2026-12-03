@@ -354,7 +354,10 @@ pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: S
 /// block's (§2.4).
 ///
 /// Called with the census off, the map is still drained and dropped: the
-/// growth is bounded whether or not the line is printed.
+/// growth is bounded whether or not the line is printed, and the cost of the
+/// tick's declarations and pendings — one lock and one map entry each — was
+/// paid before this call either way. The switch saves the line, not the
+/// counters.
 pub(crate) fn line(frames: f64) {
     for text in drained(frames) {
         tracing::info!("{text}");
