@@ -737,3 +737,22 @@ section of this log disagrees with it:
   every gate input resolves through the `(n=K)` label or its absence; text mode
   prints `ticks`, every term with its value and bound, the detail of a term that
   reads more than one number, and the `F = 0` caveat.
+
+## Integration (orchestrator, 2026-12-03)
+
+Merged into master at `5a55f662` (`merge: T008d's census report and journal gate
+into master`), after three verdicts: FAIL (the §5 special STOPs were missing and
+the lane's own GO fixture was `declarations == 1`; a capture's first print could
+be accepted with no divisor; P/M/D/U spanned the whole run while T was last-30),
+PASS WITH NOTES (those closed in the dangerous direction; `pixel_only`
+over-refused on a trace of pixel coverage), PASS WITH NOTES (cosmetic only). The
+substantive corrections and the cosmetic pass are each their own commit; the
+last was `c706754f`.
+
+Measured at the merged head: `python -I tests/test_frame_budget.py` → 21 tests
+OK; `test_track_run` 24, `test_i18n_index` 9, `test_ci_registration` 14 OK;
+`python -m compileall` clean. No Rust file is in the diff, so the victory-gpu
+serial is unaffected by this merge; T008c's merged-master serial (602/2/43) is
+the standing baseline. The gate reads both fallback labels (`not compared` and
+T008c's `no twin`), so the two tickets can merge in either order. The gate's
+first real run (run107) is not built or queued.

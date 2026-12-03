@@ -603,3 +603,32 @@ the `cfg`-gated `class`/`compute` bindings produced there (`host.rs` around the
 join and the looked loop) are silenced with the crate's own
 `#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]`, so the
 non-feature build's warnings are the pre-existing three again.
+
+## Integration (orchestrator, 2026-12-03)
+
+Merged into master at `1b1e2b13` (`merge: T008c's card census declaration/plan
+plumbing into master`), after four independent verdicts: FAIL (class-blind
+dedupe), FAIL (`StoreClass::NONE` as the OR identity), FAIL (`picked::with`
+swallowing an unclassed range), PASS WITH NOTES (no reachable fail-open, three
+cosmetic notes). Each substantive round was corrected and re-gated, and each fix
+is pinned by a test the orchestrator killed by mutation:
+
+- class-aware dedupe key -> `host::tests::one_extent_through_two_classes_is_two_steps`
+  fails at `host.rs:1403` when the key's class+stage are zeroed
+  (`run-dirs/review-gates/t008c/mutation-stepkey.log`);
+- `NONE` absorbing in the join -> `host::tests::a_range_s_class_is_the_union_of_its_declarations`
+  fails at `host.rs:1462` ("left: DWORD") with `last.2.or(class)` restored
+  (`mutation-none-absorb.log`);
+- `picked::add_range` comparing the whole tuple -> `picked::tests::a_picked_range_is_never_swallowed_by_a_classed_one`
+  fails with "the picked range was swallowed" with the extent-only predicate
+  restored (`mutation-picked-extent.log`).
+
+Merged-master gate: prefixed full serial **602 passed, 2 failed, 43 ignored**,
+the two established descriptor exposure failures and no new name
+(`run-dirs/review-gates/t008c/merged-master-1b1e2b13.log`). Focused cardcensus
+18/0/0; the two host seam tests and the picked test 1/0/0 each. No
+`victory-shader` file is in the diff, so the emitted code is unchanged; the
+non-diagnostics build gains only the wider `Step::GpuWrite` and the extra
+idempotent step walk. T008d (the parser and the §5 gate) merged separately at
+`5a55f662` and reads both fallback labels. The gate run itself (run107) is not
+built or queued, and no journal production is authorized before it passes.

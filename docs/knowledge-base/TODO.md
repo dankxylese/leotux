@@ -251,6 +251,25 @@ emitted-SPIR-V change is authorized. The D/U/P/T/F/M gate must pass in a later
 separately approved diagnostics run before any journal code; arbitrary compare
 savings are not assumed.
 
+Integration 2026-12-03: **T008c is merged at `1b1e2b13`** (declaration/plan
+plumbing: `planned` beside both plan pushes, `declaration` per pre-join
+declaration, `pending` from `State::dispatch`/`drew`, class+stage through
+`Step::GpuWrite`/`Declared`/`CardRange`, and the meter drain with the T008b
+`#[ignore]` deleted). Four verdicts; the three substantive ones were fail-open
+layers of one class chain, each fixed and pinned by a test killed by mutation:
+the list's dedupe key is class+stage-aware, `StoreClass::NONE` is absorbing in
+the join (not its OR identity), and `picked::with` adds a picked range beside a
+classed one instead of swallowing it. **T008d is merged at `5a55f662`**
+(`scripts/frame_budget.py` parses `card.census.*` and `trace.census` with four
+refusal reasons, and `--journal-gate` answers §5 with eleven terms including
+the three special STOPs; it accepts both fallback labels). Merged-master gate
+602/2/43, the two established descriptor failures; frame_budget 21, tracker 24,
+i18n 9, CI-registration 14. The D/U/P/T/F/M arm (run107) is still not built or
+queued, and no journal production is authorized until it passes. Note for that
+run: the class-aware join makes extents that also carry an unclassed
+(looked/picked) declaration read `unknown view`, so the first run's `D` will
+sit below what the old plumbing implied for placed and planned-copy extents.
+
 ## [x] T009 — Batch one dominant tiny-fill shape
 
 Closed as a measured NO-GO on 2026-12-03; no production change or runtime run.
