@@ -7055,6 +7055,11 @@ pub(crate) fn changes() -> u64 {
 pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> bool {
     let mut since = since;
     for _ in 0..4 {
+        // (Tests only: what another thread finished between two attempts — a
+        // change of mapping and, if the test asked, a re-guard of the block —
+        // [`seams::between_attempts`]. Nothing is armed in a run.)
+        #[cfg(test)]
+        seams::between_attempts();
         let now = change_done();
         if now == since {
             return false;
@@ -8341,8 +8346,10 @@ impl Tail {
 /// `desynced` fallback's.
 ///
 /// On a record only `None` and `Refused` are reachable — a `Back` resumes the
-/// store, so a line that prints one is the capture being wrong.
-#[cfg_attr(not(test), allow(dead_code))]
+/// store, so a line that prints one is the capture being wrong. `Back` is kept
+/// for that: the word exists so a broken capture shows as `back` rather than as
+/// a plausible `none`, and nothing constructs it.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) enum GiveBack {
     /// Not tried, or the branch's condition was not met.
@@ -9030,6 +9037,10 @@ mod seams {
         /// `IN_FLIGHT` bits are cleared, before the note ([`after_call`]): the
         /// claim is held for the whole of it.
         static AFTER_CALL: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+        /// The closure run between the attempts of [`super::again_after_change`],
+        /// once per try and before the count is read ([`between_attempts`]):
+        /// what another thread does in that gap.
+        static BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
         /// The block whose protection call Windows is to refuse (0: none):
         /// the span's call answers "no", as a page it may not change does, and
         /// what the asking took is left for the give-back ([`call_refused`]).
@@ -9118,6 +9129,30 @@ mod seams {
         if let Some(mut f) = armed {
             f(from, to);
         }
+    }
+
+    /// A closure run between the attempts of [`super::again_after_change`], once
+    /// per try and before the count is read: what another thread did in that
+    /// gap — finish a change of mapping ([`note_change`]) and, if the test
+    /// likes, guard the block again. Armed for the rest of the test; [`Armed`]
+    /// clears it however the test ends.
+    pub(super) fn arm_between_attempts(f: impl FnMut() + 'static) {
+        BETWEEN.with(|armed| *armed.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn between_attempts() {
+        BETWEEN.with(|armed| {
+            if let Some(f) = armed.borrow_mut().as_mut() {
+                f();
+            }
+        });
+    }
+
+    /// A change of mapping finished: `CHANGES` as [`super::Remapping`]'s end
+    /// leaves it (a start and an end, so the count is even again), which is
+    /// what `again_after_change` reads and waits on.
+    pub(super) fn note_change() {
+        super::CHANGES.fetch_add(2, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A protection call Windows refuses, for the next span holding `block`:
@@ -9242,6 +9277,7 @@ mod seams {
         WATCHED.set(0);
         IN_WINDOW.with(|armed| *armed.borrow_mut() = None);
         AFTER_CALL.with(|armed| *armed.borrow_mut() = None);
+        BETWEEN.with(|armed| *armed.borrow_mut() = None);
         REFUSED.set(0);
         ONE_VIEW.set(None);
         CALLS.with(|calls| calls.borrow_mut().clear());
@@ -14120,6 +14156,553 @@ mod tests {
         assert!(writable(at), "opened");
         assert_eq!(terminals_in_test(), 0, "a store the guards took is no terminal record");
         assert!(terminal_in_test().is_none(), "nor a record's state");
+        drop(probe);
+    }
+
+    // -----------------------------------------------------------------------
+    // T042 — what `came_back` answered at the tail, one attempt at a time.
+    // The capture is inert: `Terminal.came` is `NotRun` on every record, so the
+    // tail tests below fail on the missing capture and read `NotRun` — their
+    // assertions do not change with the call site. The two controls (a gate
+    // before the tail, and a write the fallback takes) are green before and
+    // after it, and are what say the capture is only the tail's.
+    // -----------------------------------------------------------------------
+
+    /// T042's contract: the capture's shape, one word a gate and one a bound,
+    /// and the words a record's line carries of it. No fault and no handler —
+    /// a `Tail` built by hand, read back through [`Terminal::line`].
+    #[test]
+    fn a_tail_capture_names_its_attempts_and_what_each_saw() {
+        assert_eq!(ATTEMPTS, 5, "one open, and `again_after_change`'s four");
+        assert_eq!(Tail::default(), Tail::NotRun, "a gate that never reaches the tail says so");
+        assert_eq!(
+            Attempt::default(),
+            Attempt { entry: false, desynced: false, opened: 0, refused: false },
+            "an attempt is all-false before anything fills it, and `opened` is a count, not a flag"
+        );
+        let mut attempts = [Attempt::default(); ATTEMPTS];
+        attempts[1] = Attempt { entry: true, desynced: false, opened: 0, refused: true };
+        let record = Terminal {
+            at: 0x89fc_ffe8,
+            block: 0x89fc,
+            gate: Gate::Tail,
+            loops: 3,
+            opened: 0,
+            refused: false,
+            writable: false,
+            bit: false,
+            in_flight: false,
+            marks: Marks::default(),
+            regions_all: false,
+            regions_any: true,
+            elsewhere: 0,
+            changes: 4,
+            thread: 7,
+            came: Tail::Opened {
+                made: 2,
+                ended: Ended::NoChange,
+                attempts,
+                // (The read before the second attempt's open: the entry it
+                // consumed and `clean` are still there, and the record the
+                // refusal makes is not — the dig's first sample, §10.4.)
+                marks_at: Snapshot {
+                    marks: Marks { known: true, protected: true, clean: true, ..Marks::default() },
+                    watched: true,
+                    in_flight: false,
+                },
+            },
+            offlock: GiveBack::None,
+            fallback: GiveBack::None,
+        };
+        let line = record.line();
+        for word in [
+            "came_back=2/5",
+            "ended=no-change",
+            "attempts=[1:none entry=0 desynced=0][2:refused entry=1 desynced=0]",
+            "came_opened=0,0",
+            "marks_at=2{known=true protected=true clean=true",
+            "watched=true",
+            "in-flight=false}",
+            "offlock=none",
+            "fallback=none",
+        ] {
+            assert!(line.contains(word), "the line does not say {word}: {line}");
+        }
+        assert_eq!(Ended::NoChange.id(), "no-change", "one word for the wait that found no change");
+        assert_eq!(Ended::Four.id(), "four-tries", "and one for the wait that spent its four tries");
+        assert_eq!(Tail::NotOpened.summary(), "came_back=not-opened(changing)", "a thread changing the mapping says why it read nothing");
+        assert_eq!(Tail::NotRun.summary(), "came_back=n/a(gate)", "a gate before the tail says it has no capture");
+        assert!(
+            Terminal { came: Tail::default(), ..record }.line().contains("came_back=n/a(gate)"),
+            "and a record that carries the default prints it, not an empty capture"
+        );
+    }
+
+    /// T042, the plain tail: a page of a tracked view read-only with nothing of
+    /// the guards' ever having opened it, and no change of mapping to wait for.
+    /// `came_back` makes one `open`, which finds no entry and no record and is
+    /// refused nothing. Before the capture this test reads `NotRun`.
+    #[test]
+    fn a_tail_decline_with_no_change_records_the_one_attempt_it_made() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        assert_eq!(protection_of(view), PAGE_READONLY);
+        // (The premises, before the store: nothing of the guards' holds it, and
+        // no change of mapping is armed, so the wait has nothing to find.)
+        assert!(!PROTECTED.all(block, block + 1), "the premise: no bit of ours");
+        assert!(!guarded(block, |g| g.protected.contains(block)), "the premise: no entry");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "the premise: no refused record");
+        assert!(
+            !guarded(
+                block,
+                |g| g.held.contains(block) || g.absent.contains(block) || g.foreign.contains(&block) || g.aliased.contains(block)
+            ),
+            "the premise: no hole, no other's memory and no alias — the state the read is asserted to see whole"
+        );
+        assert!(!watched(block), "the premise: not the journal's block");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0001) };
+        assert_eq!(probe.declined(), 1, "no open before it: not the guards' to take");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 1, "one `open`, and no change of mapping to ask again after");
+        assert_eq!(ended, Ended::NoChange, "it stopped because no change came, not at its four tries");
+        assert_eq!(
+            attempts[0],
+            Attempt::default(),
+            "the open found no entry and no refused record, asked for nothing and was refused nothing"
+        );
+        assert_eq!(
+            marks_at,
+            Snapshot { marks: Marks { known: true, ..Marks::default() }, ..Snapshot::default() },
+            "the read saw nothing of the guards' — `known`, not unknown — and no call or journal block"
+        );
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::None, GiveBack::None),
+            "neither post-loop give-back was tried: there was no bit and no record for them"
+        );
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        drop(probe);
+    }
+
+    /// T042, the bound: a change of mapping finished between every two attempts,
+    /// so `came_back` looks five times (the first open and the wait's four) and
+    /// finds the same nothing. The reason it stopped is the four tries, and a
+    /// reader must not take five attempts for five changes of state.
+    #[test]
+    fn a_tail_decline_after_four_changes_records_five_attempts_and_why_it_stopped() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        // (One change of mapping between each pair of attempts: what another
+        // thread's finished change leaves behind, four times.)
+        seams::arm_between_attempts(|| seams::note_change());
+        assert!(!PROTECTED.all(block, block + 1), "the premise: no bit of ours");
+        assert!(!guarded(block, |g| g.protected.contains(block)), "the premise: no entry");
+        assert!(
+            !guarded(
+                block,
+                |g| g.held.contains(block) || g.absent.contains(block) || g.foreign.contains(&block) || g.aliased.contains(block)
+            ),
+            "the premise: no hole, no other's memory and no alias — the state the read is asserted to see whole"
+        );
+        assert!(!watched(block), "the premise: not the journal's block");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0002) };
+        assert_eq!(probe.declined(), 1, "the page is no more the guards' on the fifth look than on the first");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 5, "one open and four in the wait: 1 + 4, the whole buffer");
+        assert_eq!(ended, Ended::Four, "it stopped at its four tries, not for want of a change");
+        assert!(
+            attempts.iter().all(|attempt| *attempt == Attempt::default()),
+            "every attempt found the same nothing: {:?}",
+            attempts
+        );
+        assert_eq!(
+            marks_at,
+            Snapshot { marks: Marks { known: true, ..Marks::default() }, ..Snapshot::default() },
+            "the last read too: the five attempts changed nothing"
+        );
+        // (The capture is the record's, not the guards': no bit, no entry, no
+        // record and no protection was written by reading it.)
+        assert!(!PROTECTED.all(block, block + 1), "the capture wrote no bit");
+        assert!(!guarded(block, |g| g.protected.contains(block)), "nor an entry");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "nor a refused record");
+        drop(probe);
+    }
+
+    /// T042, a re-guard between two attempts: a change of mapping finishes and a
+    /// refresh guards the block again — the bit, the entry and `clean` — so the
+    /// second attempt is the one that holds the entry, and its give-back is
+    /// refused. That is why the capture says *which* attempt rather than
+    /// assuming the first: attempt 1 found nothing, attempt 2 refused.
+    ///
+    /// The snapshot is the read **before** the open, so it still carries the
+    /// entry and `clean` the refused open consumed, and not the `desynced`
+    /// record the refusal makes (`record.marks`, taken after, has that).
+    #[test]
+    fn a_reguard_between_attempts_is_the_attempt_that_holds_the_entry_and_refuses() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        // (Between the first attempt and the second: a change of mapping
+        // finished, the block is guarded again under the lock as a refresh
+        // guards it, and the give-back the second attempt makes is refused. No
+        // assertion in here: this runs inside the guards' handler.)
+        let reguarded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = std::rc::Rc::clone(&reguarded);
+        let round = std::rc::Rc::new(std::cell::Cell::new(false));
+        let told = std::rc::Rc::clone(&round);
+        seams::arm_between_attempts(move || {
+            // (Once: the second look is the one after the re-guard, and the
+            // third must find no further change.)
+            if told.replace(true) {
+                return;
+            }
+            seams::note_change();
+            seams::arm_failed_give_back(block);
+            flag.set(guard(view, view + BLOCK).is_some());
+        });
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0003) };
+        assert!(reguarded.get(), "the re-guard between attempts did not take: the fixture, not the record");
+        assert_eq!(probe.declined(), 1, "the second attempt's give-back is refused: the store is declined");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 2, "the open before the re-guard, and the one after it");
+        assert_eq!(ended, Ended::NoChange, "the re-guard's change was the only one: the third look found none");
+        assert_eq!(attempts[0], Attempt::default(), "the first attempt: no entry, nothing asked");
+        assert_eq!(
+            attempts[1],
+            Attempt { entry: true, desynced: false, opened: 0, refused: true },
+            "the second attempt held the re-guard's entry, and Windows refused its give-back"
+        );
+        assert_eq!(
+            marks_at,
+            Snapshot {
+                marks: Marks { known: true, protected: true, clean: true, ..Marks::default() },
+                ..Snapshot::default()
+            },
+            "the read before the open: the entry and `clean` it consumed are still in it, and the refusal's record is not"
+        );
+        assert!(
+            !record.marks.protected && !record.marks.clean && record.marks.desynced,
+            "after the refusal: the entry and `clean` gone, its record made: {:?}",
+            record.marks
+        );
+        drop(probe);
+    }
+
+    /// T042, the attempt after a refusal: the entry is gone (the refusal took
+    /// it) and the `desynced` record it made is what the next read finds. One
+    /// sample of that state cannot say who refused, or when — which is the
+    /// whole reason the capture is the list and not the last look.
+    #[test]
+    fn the_refusal_of_one_attempt_is_the_record_the_next_attempt_reads() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        // (Round one: a change, a re-guard, and the give-back refused — attempt
+        // 2. Round two: a change and nothing else, so attempt 3 reads what
+        // attempt 2 left.)
+        let round = std::rc::Rc::new(std::cell::Cell::new(0u8));
+        let told = std::rc::Rc::clone(&round);
+        let reguarded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = std::rc::Rc::clone(&reguarded);
+        seams::arm_between_attempts(move || match told.get() {
+            0 => {
+                seams::note_change();
+                seams::arm_failed_give_back(block);
+                flag.set(guard(view, view + BLOCK).is_some());
+                told.set(1);
+            }
+            1 => {
+                seams::note_change();
+                told.set(2);
+            }
+            _ => {}
+        });
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0004) };
+        assert!(reguarded.get(), "the re-guard between attempts did not take: the fixture, not the record");
+        assert_eq!(probe.declined(), 1, "read-only still, and the refused attempt left no entry: declined");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 3, "the first open, the re-guard's, and the look after the refusal");
+        assert_eq!(ended, Ended::NoChange, "the second change was the last: the fourth look found none");
+        assert_eq!(attempts[0], Attempt::default(), "the first attempt: no entry, nothing asked");
+        assert_eq!(
+            attempts[1],
+            Attempt { entry: true, desynced: false, opened: 0, refused: true },
+            "the attempt that held the entry and was refused"
+        );
+        assert_eq!(
+            attempts[2],
+            Attempt { entry: false, desynced: true, opened: 0, refused: false },
+            "the attempt after it: no entry left, and the record the refusal made is what it reads"
+        );
+        assert!(
+            marks_at.marks.desynced && !marks_at.marks.protected && !marks_at.marks.clean,
+            "the last read is the third attempt's: the refusal's record, no entry, no `clean`: {:?}",
+            marks_at
+        );
+        drop(probe);
+    }
+
+    /// T042, E2 — a record nothing in this dispatch asked for. The block is the
+    /// journal's, which `desynced_block` refuses ("not the guards' to open"), so
+    /// the fallback is skipped; there is no bit, so the off-lock branch is
+    /// skipped; and every attempt finds no entry and the older record. Neither
+    /// post-loop local was tried, and the attempt does not date the record.
+    #[test]
+    fn a_record_the_fallback_skips_is_read_by_the_attempt_and_nothing_is_asked() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (_views, view, gap) = window_left_read_only();
+        let at = gap * BLOCK + 16;
+        // (The journal's block: the fallback refuses it by `watched` alone, and
+        // the state was made through the protection path, not by hand.)
+        seams::arm_watched(gap);
+        assert!(!PROTECTED.all(gap, gap + 1), "the premise: no bit of ours for the off-lock branch");
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: read-only");
+        assert!(guarded(gap, |g| g.desynced.contains(&gap)), "the premise: the older record is there");
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view; the probe opens the page the guards decline.
+        unsafe { (at as *mut u32).write(0x7420_0005) };
+        assert_eq!(probe.declined(), 1, "the record is not one the guards open a store by");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 1, "no change of mapping to wait for: one open");
+        assert_eq!(ended, Ended::NoChange);
+        assert_eq!(
+            attempts[0],
+            Attempt { entry: false, desynced: true, opened: 0, refused: false },
+            "no entry, the older record, and nothing asked"
+        );
+        assert!(
+            marks_at.marks.desynced && marks_at.watched && !marks_at.in_flight,
+            "the read is the record's, on the journal's block, with no call in flight: {:?}",
+            marks_at
+        );
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::None, GiveBack::None),
+            "neither post-loop give-back was tried: no bit for one, the journal's block for the other"
+        );
+        drop(probe);
+    }
+
+    /// T042, E5 — both post-loop give-backs tried and refused. The off-lock
+    /// rescue's give-back is refused (the bit goes with the attempt, and the
+    /// record is made), which leaves the block uniformly read-only, so the
+    /// `desynced` fallback takes it and is refused too. The attempts after them
+    /// find no entry and the record those refusals made; the two words name the
+    /// sites the attempts cannot.
+    #[test]
+    fn both_post_loop_give_backs_refused_are_named_beside_the_attempts() {
+        if !protect_off_lock() || !protect_fallback() {
+            eprintln!("VICTORY_PROTECT_OFFLOCK or VICTORY_PROTECT_FALLBACK is 0: the two branches this test is about are not reached");
+            return;
+        }
+        let _seams = seams::armed();
+        // (The state the off-lock rescue is for: a plan's `PROTECTED` bit with
+        // its shard entry dropped before the give-back — the same fixture
+        // `a_refused_give_back_in_the_off_lock_branch_records_the_block` builds.)
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert!(PROTECTED.all(block, block + 1), "the bit of the plan's protection");
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+            g.clean.remove(block);
+        }
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: read-only");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "the premise: no record yet");
+        // (The off-lock rescue's give-back refused, then the fallback's after it.)
+        seams::arm_failed_give_back_twice(block);
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x7420_0006) };
+        assert_eq!(probe.declined(), 1, "read-only still: the store is declined, not resumed");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::Refused, GiveBack::Refused),
+            "both post-loop give-backs were tried and refused (T042): the sites the attempts cannot name"
+        );
+        assert!(
+            matches!(record.came, Tail::Opened { .. }),
+            "a tail decline must carry the attempts `came_back` made (T042); got {:?}",
+            record.came
+        );
+        let Tail::Opened { made, ended, attempts, marks_at } = record.came else {
+            unreachable!("asserted just above")
+        };
+        assert_eq!(made, 1, "no change of mapping to wait for: one open");
+        assert_eq!(ended, Ended::NoChange);
+        assert_eq!(
+            attempts[0],
+            Attempt { entry: false, desynced: true, opened: 0, refused: false },
+            "the refusals were before it: no entry to open, and their record is what it reads"
+        );
+        assert!(marks_at.marks.desynced && !marks_at.watched && !marks_at.in_flight, "{:?}", marks_at);
+        drop(probe);
+    }
+
+    /// T042, the thread changing the mapping: `came_back` answers before it
+    /// reads anything (waiting for the change would be waiting for itself), so
+    /// the record says `not-opened(changing)` and carries no marks. The state it
+    /// would have read is not there to fake: no read was made.
+    #[test]
+    fn a_tail_decline_on_the_thread_changing_the_mapping_reads_no_attempt() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert!(is_view(view, view + BLOCK), "a tracked view");
+        assert!(set_read_only(block, block + 1), "made read-only");
+        assert_eq!(protection_of(view), PAGE_READONLY);
+        // (This thread is the one changing the mapping, as the runtime's thread
+        // is when its own write faults inside the change.)
+        let remapping = title_memory_remapping();
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (view as *mut u32).write(0x7420_0007) };
+        assert_eq!(probe.declined(), 1, "no open before it: not the guards' to take");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::Tail, "the premise: the tail is the gate that reached `came_back`");
+        assert_eq!(
+            record.came,
+            Tail::NotOpened,
+            "a thread inside a change of mapping is not made to wait for it, and its attempt is not read (T042)"
+        );
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        drop(probe);
+        drop(remapping);
+    }
+
+    /// T042's control on the gates before the tail: the every-view return is
+    /// past the loop and before both post-loop branches, so it carries no
+    /// capture (`n/a(gate)`) and neither give-back word. Green before and after
+    /// the tail's call site: a capture filled here would be the record claiming
+    /// an attempt no `came_back` made.
+    #[test]
+    fn a_decline_before_the_tail_carries_no_capture() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (section, view) = one_view_one_shard(BLOCK);
+        let _views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        let at = view + 16;
+        assert!(guard(view, view + BLOCK).is_some(), "a view");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "clean, so nothing to plan");
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: guarded and read-only");
+        seams::arm_failed_give_back_always(block);
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view; the probe opens the page once the guards decline.
+        unsafe { (at as *mut u32).write(0x7420_0008) };
+        assert_eq!(probe.declined(), 1, "the loop's open and its all-view repair both refuse");
+        let record = terminal_in_test().expect("the decline left a record (T041)");
+        assert_eq!(record.gate, Gate::EveryViewRefused, "the premise: the gate before the tail's `came_back`");
+        assert_eq!(
+            record.came,
+            Tail::NotRun,
+            "a gate that never reaches the tail's `came_back` carries no capture (T042)"
+        );
+        assert_eq!(
+            (record.offlock, record.fallback),
+            (GiveBack::None, GiveBack::None),
+            "the every-view return is before both post-loop branches"
+        );
+        drop(probe);
+    }
+
+    /// T042's control on a store the guards take: the fallback opens the block
+    /// and the write goes on, so there is no decline and no record at all. A
+    /// capture here would be a capture of a store, not of a decline.
+    #[test]
+    fn a_write_the_fallback_takes_leaves_no_tail_capture() {
+        const SIZE: usize = 2 * BLOCK;
+        let _seams = seams::armed();
+        let (_views, view, gap) = window_left_read_only();
+        forget_terminal();
+        let at = gap * BLOCK + 16;
+        let probe = DecliningProbe::arm(view, view + SIZE);
+        // SAFETY: the view, opened by the handler's fallback.
+        unsafe { (at as *mut u32).write(0x7420_0009) };
+        assert_eq!(probe.declined(), 0, "the fallback takes the write: a decline here is the run70/75 crash");
+        assert!(writable(at), "opened");
+        assert!(terminal_in_test().is_none(), "a store the guards took is no decline and carries no capture");
+        assert_eq!(terminals_in_test(), 0, "nor a record's count");
         drop(probe);
     }
 }
