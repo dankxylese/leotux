@@ -145,7 +145,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
         match item {
             Late::Run(flight) => {
                 for (shadow, ranges) in &flight.back {
-                    out.extend(ranges.iter().map(|&(from, to)| Writer {
+                    out.extend(ranges.iter().map(|&(from, to, ..)| Writer {
                         shadow: Some(shadow.clone()),
                         from,
                         to,

@@ -15,8 +15,13 @@ merge). Commits, pushed to `origin`:
   both pushes (and the trailing-comma fix in the tests' argument splitter).
 - `5714520c` — production 4: `State::sites` in `bind`, `pending` from
   `dispatch` and `drew`.
-- this commit — the callers of `gpu_writes` outside `draw.rs` (the compile
-  break commit 2 left in four submodules), and the log. `production-ready`,
+- `ff4f618c`, `f349f808`, `76a56553`, `bf606f62` — the callers of
+  `gpu_writes` outside `draw.rs` (the compile break commit 2 left in four
+  submodules), the imports to match, the log's line numbers, and the ranges'
+  readers.
+- this commit — the ten call sites the first compile found
+  (`draw/texback_test.rs`, `host/card_steps.rs`, `host/upcheck.rs`, and
+  `u64::from(span.pieces)` at the two plan sites). `production-ready`,
   awaiting the gate.
 
 The tests commit touches one file, `victory-7900xtx/crates/victory-gpu/src/
@@ -261,6 +266,40 @@ shader states no group size counts one thread a group; the looked and
 picked-written ranges are `NONE`/`None` by construction, so they land in
 `unknown view`. The line's `marks at most` is therefore an upper bound only
 where every bound stage named its stores.
+
+## Gate at `bf606f62`: ten call sites, fixed
+
+The Windows compile failed with ten errors, all of them call sites the arity
+changes reached and the repair passes above missed — not the scanners' work:
+
+- `draw/texback_test.rs:86, 95, 113, 165` — `readable` takes five arguments
+  now; the fixtures passed four, with `true` where the class belongs. Each gets
+  `Some(StoreClass::NONE)` there (a view declared with no class: these are
+  textures, and `readable`'s class only reaches `gpu_writes` for buffers) and
+  `None` for the stage, which these fixtures do not have. The fourth argument
+  is not shuffled into the fifth: `true` meant "declared", and `Some(NONE)` is
+  what "declared, no class" is now.
+- `host/card_steps.rs:148` and `host/upcheck.rs:333` — `|&(from, to, ..)|` /
+  `|&(a, b, ..)|`: the range element grew two fields.
+- `host/upcheck.rs:334` — **the decision**: map to the pair at the call site
+  (`ranges.iter().map(|&(a, b, ..)| (a, b))`) rather than widen `join_ranges`.
+  `join_ranges` is production: its other callers hand it plain pairs and its
+  output feeds `touches` and the `Line::written` that every refresh asks; the
+  upcheck asks which refreshes read what a flight writes, and never reads a
+  class. Widening it would carry a census field through the refresh path for
+  no reader, which is the opposite of what this ticket is for.
+- `host/upcheck.rs:393` — `Step::GpuWrite(_, at, len, ..)`.
+- `host.rs:5280` and `5329` — `u64::from(span.pieces)`: `CardSpan::pieces` is a
+  `u32` and `planned` takes `u64`. **`planned`'s signature is not changed** —
+  the module's arity is the contract the tests pin.
+
+The second sweep (`gpu_writes`, `Step::GpuWrite`, `join_ranges`, `readable`,
+`defer_gpu_write`, `take_declared`, `declares`, `copy_back_done`,
+`picked::with`) was run over every `.rs` in the crate, with each call's
+arguments counted: all 15 `gpu_writes` calls are 5, all six `readable` calls in
+`draw.rs` and the four fixtures are 5, every `join_ranges` is 2, every
+`Step::GpuWrite` pattern is five-wide or `..`, and `readable(` in
+`indirect.rs`/`replay/hook.rs`/`texture.rs` are other functions of that name.
 
 ## Not pinned, and why
 

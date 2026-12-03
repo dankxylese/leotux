@@ -330,8 +330,12 @@ pub(super) fn reads(runs: &[&HostList]) {
     for item in &super::line().line {
         if let Late::Run(flight) = item {
             for (shadow, ranges) in &flight.back {
-                writes.extend(ranges.iter().map(|&(a, b)| (shadow.clone(), a, b)));
-                join_ranges(&mut all, ranges.iter().copied());
+                writes.extend(ranges.iter().map(|&(a, b, ..)| (shadow.clone(), a, b)));
+                // The ends only: this asks which refreshes read what a flight
+                // writes, and `join_ranges` and the `meets` scan below are the
+                // production pair form. The class does not survive, and is not
+                // read here.
+                join_ranges(&mut all, ranges.iter().map(|&(a, b, ..)| (a, b)));
             }
         }
     }
@@ -390,7 +394,7 @@ pub(super) fn order(runs: &[&HostList]) {
         for step in &list.deferred().copies {
             match step {
                 Step::Refresh(_, at, len) => read.push((*at, *at + *len)),
-                Step::GpuWrite(_, at, len) => written.push((*at, *at + *len)),
+                Step::GpuWrite(_, at, len, ..) => written.push((*at, *at + *len)),
                 &Step::Copy(dst, src, len) => {
                     let mut say = |what: &'static str, range: (usize, usize)| {
                         let e = misplaced.1.entry((what, len, dst)).or_default();

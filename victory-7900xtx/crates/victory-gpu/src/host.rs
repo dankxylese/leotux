@@ -5277,7 +5277,7 @@ impl Host {
                 crate::cardcensus::planned(
                     shadow.span(),
                     1,
-                    span.pieces,
+                    u64::from(span.pieces),
                     compared,
                     covered,
                     false,
@@ -5326,7 +5326,7 @@ impl Host {
                 crate::cardcensus::planned(
                     shadow.span(),
                     1,
-                    span.pieces,
+                    u64::from(span.pieces),
                     true,
                     class.covered(),
                     true,

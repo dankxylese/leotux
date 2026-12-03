@@ -1,5 +1,7 @@
 use super::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+
+use victory_shader::emit::store::StoreClass;
 use windows::core::IUnknown;
 
 fn texture(slices: u16, mips: u16, layout: D3D12_TEXTURE_LAYOUT) -> IUnknown {
@@ -83,7 +85,15 @@ fn water_readback_preserves_texels_outside_bound_uavs() {
     let list = host.new_list().unwrap();
     let subset = Some(array_view(0, 1, 2));
     for view in [None, subset, subset, Some(array_view(0, 4, u32::MAX))] {
-        readable(&list, ResourceType::Uav, &View::Unordered(owner.as_raw() as usize, 0, view), true);
+        // Declared; these are textures, so there is no store class and no
+        // stage a census could name.
+        readable(
+            &list,
+            ResourceType::Uav,
+            &View::Unordered(owner.as_raw() as usize, 0, view),
+            Some(StoreClass::NONE),
+            None,
+        );
     }
     list.close();
     host.execute(&[&list]);
@@ -92,7 +102,13 @@ fn water_readback_preserves_texels_outside_bound_uavs() {
     assert_eq!(crate::texback::landed_counts(), [3, 9, 8, 14, 5]);
 
     let list = host.new_list().unwrap();
-    readable(&list, ResourceType::Uav, &View::Unordered(owner.as_raw() as usize, 0, subset), true);
+    readable(
+        &list,
+        ResourceType::Uav,
+        &View::Unordered(owner.as_raw() as usize, 0, subset),
+        Some(StoreClass::NONE),
+        None,
+    );
     list.close();
     let (_, at, size) = crate::resource::title_texture(owner.as_raw().cast()).unwrap();
     crate::texback::remapped(at, size);
@@ -110,7 +126,13 @@ fn water_readback_preserves_texels_outside_bound_uavs() {
     unsafe { (at as *mut u8).write_bytes(0x5a, size) };
     for _ in 0..2 {
         let list = host.new_list().unwrap();
-        readable(&list, ResourceType::Uav, &View::Unordered(title as usize, 0, None), true);
+        readable(
+            &list,
+            ResourceType::Uav,
+            &View::Unordered(title as usize, 0, None),
+            Some(StoreClass::NONE),
+            None,
+        );
         list.close();
         assert_eq!(list.recorded_texture_readbacks(), 0);
         host.execute(&[&list]);
@@ -166,7 +188,8 @@ fn verify_readback(host: &crate::host::Host, slices: u16) {
                     &list,
                     ResourceType::Uav,
                     &View::Unordered(title as usize, 0, *words),
-                    true,
+                    Some(StoreClass::NONE),
+                    None,
                 );
             }
             // SAFETY: the views describe this live UAV texture. Keep both
