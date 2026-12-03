@@ -422,4 +422,60 @@ answer are identical, and that the old spelling still carries its 300 pieces.
 A label change that dropped, merged or double-counted the bucket fails it, and
 so does one that renames the stored term.
 
-Expected now: `python -I tests/test_frame_budget.py` -> **Ran 16 tests, OK**.
+Expected at that head: `python -I tests/test_frame_budget.py` -> **Ran 16
+tests, OK**. Measured: 3 failures -- the resolver bug below, not the label.
+
+## Gate result at `26a34c4e`: one resolver bug, one test that looked too wide
+
+`python -I tests/test_frame_budget.py` -> **Ran 16 tests, FAILED (failures=3)**
+(`review-gates/t008d/green-26a34c4e.log`); test_13, test_15 and test_16. The
+other three gate files stayed at 24 / 9 / 14. The accessor fix measured clean;
+the label work was never reached, which is why it had no verdict of its own.
+
+**1. `metric_median` could not find a short series (production).**
+`scoped_key` puts the count *inside* the brackets --
+`card.pieces_compared[per_frame.last30(n=1)]` -- and the resolver searched for
+a prefix built from the whole name, `...[per_frame.last30](`, with the bracket
+in the middle of it. That can never match, so every lookup of a series shorter
+than its window returned `None`: test_15 and test_16 died at T with "no
+card.pieces_compared samples" while the trace plainly carried the line, and U,
+D, p10 and every census term would have gone the same way. Fixed in the
+resolver, not at the call site:
+
+    def metric_median(metrics, name):
+        exact = metrics.get(name)
+        if exact is not None:
+            return exact["median"]
+        stem = name[:-1] if name.endswith("]") else name
+        for key, record in metrics.items():
+            if key.startswith(stem + "(") and key.endswith("]"):
+                return record["median"]
+        return None
+
+The `endswith("]")` keeps the match to whole keys rather than to a name that
+merely shares a prefix.
+
+**The shape that hid it**: every fixture in this file is short (1-3 samples) and
+every production run is long (30+), so the *suffix* branch was the only branch
+the tests exercised, and the exact branch was the only one production would have
+taken. Both were wrong in opposite directions, and the gate caught the pair.
+`test_17_a_short_series_still_resolves` pins it from the short side for good: a
+one-tick fixture and a three-tick one must produce identical `samples` and
+`terms`, `T` must be found under the `(n=1)` label, and the label assertions
+require the fixture to actually carry `(n=1)`. A resolver that needs 30 samples
+fails it, and so does one that only handles a full window.
+
+**2. test_13 asserted the word, not the series (test).** `assertNotIn("census",
+quiet_text.stdout)` matched the trace's own path (`.../census-quiet-text.log`)
+that the report prints on its first line. It now asserts the absence of
+`card.census.` and of `census per frame` -- the series and the line -- and of
+`journal gate`, with a comment saying why the path is not the thing to look
+for. The report is unchanged: it is right to name its input.
+
+**3. test_16, re-checked rather than assumed.** It was blocked by (1) and never
+reached its label assertions. It now also requires both spellings to print the
+same `not_compared` lines in text mode, so a rename that leaked into the report's
+own wording fails as well as one that moved a number.
+
+Expected now: `python -I tests/test_frame_budget.py` -> **Ran 17 tests, OK**
+(the sixteen above plus `test_17_a_short_series_still_resolves`).
