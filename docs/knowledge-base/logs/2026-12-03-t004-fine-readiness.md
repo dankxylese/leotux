@@ -610,9 +610,12 @@ cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windo
 ```
 
 Expected at `36409f6c` (code identical to `df2b8671`): step 1 **2 passed**; step
-2 **1 passed**; step 3 **3 passed**; step 4 **569 passed, 2 failed, 43
+2 **1 passed**; step 3 **3 passed**; step 4 **570 passed, 2 failed, 43
 ignored** — the two established descriptor runner-exposure failures and nothing
-else (568 at `full-48f544fc-skip-panic.log` plus the one new fixture test).
+else (568 at `full-48f544fc-skip-panic.log` plus the corrected panic test and the
+one new fixture test). *Corrected 2026-12-03: this read 569 and named one test of
+the two; the measured 570 at `8ff0c96e` is the count, and the off-by-one is
+recorded in the review section below.*
 
 Lane state: **`production-ready`** — production is as measured at `2ea9f51d`
 (the panic test's correction is test-only, and the mutation is now killed); the
@@ -794,3 +797,199 @@ view does not alias a plain view under this Wine.
 
 No runtime candidate, integration or FPS claim follows from these deterministic
 results; runtime keep/revert remains T017's.
+
+## Review findings: the second point of use re-applied a stale claim
+
+An independent verifier returned one substantive finding on the production stage,
+two cheap test gaps, a coverage gap and cosmetic items. The substantive one is
+fixed here; all of it was deterministic-review work — **nothing was executed**:
+no Windows test binary, no Wine, no game, no build beyond the compile check
+recorded at the end.
+
+### Finding 1 (substantive): `drop_claimed` at a second use, after the copy moved
+
+`Batch::resolve` (`host.rs`, then 10264–10270) dropped the runs a claim covered
+whenever `Plan::resolve` answered `Claimed`, and `Plan::resolve` (`plan.rs`,
+284–288) returns the **recorded** first answer without re-deciding. So a run
+queued **after** the copy's first use was suppressed by a claim made before it:
+
+- the plan's slot recorded the copy's `pending_epoch` when the plan was made;
+- the first use joined the slot, claimed it, and dropped the runs the plan's
+  runs covered — correct, those bytes are the plan's;
+- a flight then landed on a range the copy had declared: `copy_back_done`
+  (`shadow.rs`, 4672–4690) clears the declaration and bumps `pending_epoch`, but
+  it does not touch the copy's bytes — the copy still holds what it held before
+  the landing;
+- the walk queued a refresh for a span inside the claim, and the second use
+  resolved `Claimed` again (the recorded answer) and dropped it.
+
+The copy then reads the landed range **stale, silently**: no counter, no panic,
+and the plan is `Done`, so every diagnostic says the copy is current. The epoch
+was checked on the first resolve only (`plan.rs`, 311), which contradicts R2's
+contract — a point of use that finds the copy moved claims nothing. The inline
+path has the guard by construction: `flush_one` drops the copy's `ahead` memo at
+its first use (`host.rs`, "What is in front of all the steps was, up to here"),
+so nothing queued after it can be answered from the earlier spread. The plan's
+claim had no equivalent.
+
+**The fix** (`2a273cb9`): `Batch::resolve` applies `drop_claimed` only while
+`shadow.pending_epoch() == slot.pending_epoch()` (`host.rs:10287`). The plan's
+*answer* still stands — a second use is answered `Claimed` as the first was — but
+what the answer entitles the caller to drop is re-checked at every use, and a use
+that finds the copy moved keeps its own run.
+
+**The test**, committed alone first (`60302a1f`):
+`host::refresh_tests::a_second_use_after_a_landing_keeps_its_own_refresh`
+(`host.rs:13393`). One copy, one plan, a declared range before the plan; the
+first use claims and drops the run; a `copy_back_done` moves the epoch and leaves
+the landing's bytes in title memory; the second use queues a run inside the claim
+and resolves. Asserts, in order: the epoch moved; the second answer is the
+recorded `Claimed`; the queued run **survives**; and after `batch.flush()` the
+copy holds the landed bytes, which no run of the plan ever took.
+
+**Predicted RED without the guard** — remove the
+`&& shadow.pending_epoch() == slot.pending_epoch()` condition:
+
+```
+thread 'host::refresh_tests::a_second_use_after_a_landing_keeps_its_own_refresh' panicked at
+crates/victory-gpu/src/host.rs:…:
+a run queued after the copy's first use was dropped: the landing moved the copy's
+declared set, so the claim no longer describes its bytes and the second use's own
+refresh must stay
+```
+
+With that assertion taken out as well (a cross-check, not a gate), the byte
+assertion is the one that fails:
+`the second use's refresh did not run: the copy still holds what the landing replaced`.
+With the guard the test is GREEN: the run survives and the flush copies the
+landing's bytes.
+
+### Finding 2: the independence test did not discriminate parallelism
+
+`independent_copies_of_one_plan_do_not_wait_for_each_other` listed the fast copy
+first, so a plan that did its slots one after the other also passed it. The held
+copy is now listed first (`9848e57c`): a sequential plan stops at it and the fast
+copy's run never starts, so the `within(…)` on `done_runs(fast) == 1` fails. No
+other line of the test changed.
+
+### Finding 3 (coverage): who calls `void_and_join`
+
+`Plan::void_and_join` now has a deterministic test,
+`host::refresh_tests::a_void_joins_the_run_it_cannot_cancel` (`9848e57c`): a run
+held at the gate, a `void_and_join` on another thread that must **not** come back
+while that run is in the air (300 ms), then — after the release — the run done
+and the state `Voided`; and a plan nobody began, voided at once, whose later
+`run()` does nothing.
+
+**Still unproven, exactly:** the two callers of it through `Host::submit`.
+`Batch::title_written`'s void-after-flush (`host.rs`, `fn title_written`) and
+`submit`'s `again` path (the `void_and_join_plan()` before `batch.again(textures)`
+and the inline redo after it) need a live `Host`, its lists and a device; there is
+no deterministic test of them in this bed, and none was added. What is covered is
+the operation (`Run`ing plan waits and ends `Voided`; `Queued` plan is voided
+without running) and, by the six discriminating tests, the resolve side. A
+regression that, say, dropped the `void_and_join_plan()` before `again` would not
+be caught here; the plan's epoch at each point of use is what keeps that
+survivable, and that is a design argument, not a measurement.
+
+### Finding 4: the `writing` epoch bump had no witness
+
+Only `copy_back_done`'s bump was pinned; removing `writing`'s (`shadow.rs`,
+4367/4393) — the **unsound** direction, which refuses claims that should stand —
+passed every test in the bed. `shadow::epoch_tests::the_epoch_moves_for_a_new_range_and_not_for_a_held_one`
+(`shadow.rs:8895`, with the doc and the `#[allow(dead_code)]` on `pending_epoch`
+cleaned up) now asserts four facts: declaring a range the set does not hold moves
+the epoch; declaring one it holds again does not; a done-with range the copy never
+held does not move it; a range that leaves the set does.
+
+### Cosmetic `5`: the two plan counters
+
+- `plan_count(3, 1)` was called in **both** `Plan::run`'s outer catch and
+  `Plan::slot_runs`'s per-run catch, so a plan of two panicking slots counted two
+  failures. It is now counted once, in `run`'s tail, whenever the plan ends
+  `Failed` — one a plan, however many of its runs panicked.
+- `plan_count(4, 1)` ("joined at a point of use") was called by every first
+  resolution, `resolve_all`'s and `resolve_planned`'s included. It moved to
+  `flush_one`, the one real point of use; the net's joins stay `plan_count(5, 1)`.
+  `plan_count`'s doc now says both.
+
+Both are `#[cfg(feature = "diagnostics")]` numbers; no behaviour depends on them.
+
+### Cosmetic `6`: the plan queue's doc
+
+`beside::Planned`'s doc said the count is "outstanding from the spawn until its
+worker has run it — including the one popped and running"; `serve_plan`
+decrements on pop. Corrected (`a46c4173`): `there` counts what is **in** the queue
+(for `spin`), and the outstanding plan — the running one included — is `LAST`'s
+state, which is what `spawn_plan`'s backpressure reads.
+
+### Cosmetic `7`: a helper that disarmed what its caller armed
+
+`two_views_of_one_page_one_region` (`watch.rs:10082`) mapped its first view
+through `one_view`, which calls `seams::disarm()` — the trap the orchestrator had
+already removed from `two_views_of_one_page`. Its user arms a seam only after it
+today, so it passed, but the helper must not depend on that. It now maps both
+views plainly itself (`a46c4173`), with the aliasing rule unchanged: both are
+plain null-base views, and the pair of blocks, not the start, is what is chosen.
+
+### Cosmetic `8`: the log's count, and the stale allowance
+
+- The predicted full-serial count at `36409f6c` read **569**; the measured 570 at
+  `8ff0c96e` (same code) is right — 568 from `full-48f544fc-skip-panic.log` plus
+  the corrected panic test and the new placement test, one each. The prediction
+  above is corrected and annotated.
+- `Shadow::pending_epoch` kept `#[allow(dead_code)]` and the doc "nothing in
+  production reads it until T004's production stage does", long after both readers
+  landed. Both are gone (`bf271efd`).
+
+## What the orchestrator runs (Windows target, from `victory-7900xtx/`)
+
+```
+# 1. the new epoch test (expect 1 passed)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact host::refresh_tests::a_second_use_after_a_landing_keeps_its_own_refresh
+# 2. the mutation: in crates/victory-gpu/src/host.rs, Batch::resolve, drop the
+#    `&& shadow.pending_epoch() == slot.pending_epoch()` of the `if let`, nothing
+#    else → expect the RED quoted above; restore → 1 GREEN again (control)
+# 3. the other two new tests (expect 2 passed)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact \
+  host::refresh_tests::independent_copies_of_one_plan_do_not_wait_for_each_other \
+  host::refresh_tests::a_void_joins_the_run_it_cannot_cancel
+# 4. the epoch rule both ways (expect 1 passed)
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- \
+  --test-threads=1 --exact shadow::epoch_tests::the_epoch_moves_for_a_new_range_and_not_for_a_held_one
+#    and its mutation: bump without the `pending.contains(&range)` early return in
+#    Shadow::writing → expect "re-declaring a range the set holds moved the epoch"
+# 5. the six discriminating tests and the nine controls of the RED table (§Tests
+#    above), unchanged
+# 6. the eight view fixtures of the `8ff0c96e` gate, unchanged (the helper edit of
+#    cosmetic 7 is in one of them)
+# 7. the full prefixed serial gate
+cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1
+```
+
+Expected: steps 1, 3, 4 as annotated; step 7 **573 passed, 2 failed, 43
+ignored** — 570 at `8ff0c96e` plus the three tests added here, with the two
+established descriptor runner-exposure failures and nothing else. The switch
+control (`VICTORY_REFRESH_AHEAD=0 VICTORY_REFRESH_FRONT=1`) is still 6/6 for the
+six discriminating tests; the three new ones never read the switch — they drive
+`Plan` and `Shadow` directly — so they pass under either setting.
+
+## Build check run here
+
+`CARGO_BUILD_JOBS=1 nice -n 19 cargo test --no-run --profile diag -p victory-gpu
+--lib --locked --target x86_64-pc-windows-msvc` → `Finished diag profile in 1m
+30s`, `victory-gpu (lib test) generated 6 warnings` (the same six as at
+`8ff0c96e`; `pending_epoch` losing its allowance adds none), and the same
+executable path, `target/x86_64-pc-windows-msvc/diag/deps/victory_gpu-8c29ef6a6745f80e.exe`.
+Nothing was executed. `cargo fmt --check` still cannot gate (the tree is not
+rustfmt-clean, and the pinned toolchain has no rustfmt component here); `git diff
+--check` is clean.
+
+Lane state: **`production-ready`**, returned from review with its substantive
+finding closed. The focused GREEN, the two mutations, the switch control, the full
+serial gate and a fresh independent verdict are the orchestrator's. No runtime
+candidate, no merge and no FPS claim follows from these deterministic results.
+The shared `docs/knowledge-base/TODO.md`, `strategy.md` and `closed-paths.md` were
+not edited.
