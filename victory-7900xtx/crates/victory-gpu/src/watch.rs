@@ -8093,7 +8093,7 @@ impl Gate {
 /// the record was taken: the record never waits for it, so the memberships are
 /// then unknown rather than false. A gate the record names with `known` false is
 /// one decided on a shard another thread was in, which is itself worth reading.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Marks {
     pub(crate) known: bool,
     pub(crate) protected: bool,
@@ -8135,6 +8135,16 @@ pub(crate) struct Terminal {
     pub(crate) elsewhere: usize,
     pub(crate) changes: u64,
     pub(crate) thread: u32,
+    /// What `came_back` answered, per attempt (T042). `NotRun` on every gate
+    /// that does not reach the tail's `came_back`; the tail's own capture is
+    /// `Opened` (or `NotOpened` for the thread changing the mapping).
+    pub(crate) came: Tail,
+    /// The off-lock rescue's give-back (T042): `none` on a record — a `back`
+    /// resumes the store, so a record that prints one is the capture being
+    /// wrong, not a run shape.
+    pub(crate) offlock: GiveBack,
+    /// The `desynced` fallback's give-back (T042), read as `offlock` is.
+    pub(crate) fallback: GiveBack,
 }
 
 impl Terminal {
@@ -8147,7 +8157,7 @@ impl Terminal {
         format!(
             "gate={} at={:#x} page={:#x} block={:#x} off={:#x} loops={} opened={} refused={} writable={} bit={} \
              in-flight={} regions={}/{} elsewhere={} changes={} thread={} marks={{known={} protected={} clean={} \
-             absent={} held={} desynced={} foreign={} left-alone={} aliased={}}}",
+             absent={} held={} desynced={} foreign={} left-alone={} aliased={}}} {} offlock={} fallback={}",
             self.gate.id(),
             self.at,
             // (`PAGE` here is the 64 KiB block, and the block has a field of its own: the page is the 4 KiB one.)
@@ -8174,7 +8184,183 @@ impl Terminal {
             marks.foreign,
             marks.left_alone,
             marks.aliased,
+            self.came.summary(),
+            self.offlock.id(),
+            self.fallback.id(),
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T042 — what `came_back` answered, one attempt at a time.
+//
+// At `gate=tail` the dispatch's last act is `came_back(at, true)`, and it makes
+// one to five opens (run100's dig §5, §10). Each of them throws its answer away:
+// `open` keeps `open_fault`'s `here` and drops `refused_any`, and nothing keeps
+// which attempt held the block's entry or which one found the refusal's record.
+// The record then says only `gate=tail`, so no antecedent family is excluded.
+//
+// This is the contract for the capture: fixed size, no allocation, no new lock,
+// no wait, no state, and no decision. The attempt is read inside the shard lock
+// `open_fault` already holds, **before** the open removes `clean`/`protected`
+// and before a refusal records `desynced` — so the memberships are what the
+// attempt *found*, not what it left. **Nothing fills it yet**: the call sites
+// are the next commit, so a test that drives a tail decline reads `NotRun` and
+// fails on the missing capture, not on a missing type.
+// ---------------------------------------------------------------------------
+
+/// One `open` of `came_back`'s: `at..at + 1`, one block.
+///
+/// On a record an attempt is either `refused` (its own entry was there and the
+/// give-back Windows answered no to) or `none` (no entry, so nothing was asked):
+/// `entry` with neither is the entailment broken, and `opened` is printed beside
+/// them so a broken one shows as a contradiction rather than as a plausible line.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    /// `g.protected.contains(block)` at this attempt's locked read — the same
+    /// bit `Marks::protected` carries for that read, kept per attempt because
+    /// the marks themselves are kept for the last one only.
+    pub(crate) entry: bool,
+    /// `g.desynced.contains(&block)` at the same read.
+    pub(crate) desynced: bool,
+    /// `open_fault`'s `here`: 0 or 1 for a one-block range.
+    pub(crate) opened: u8,
+    /// `open_fault`'s `refused_any`, which `open` discards.
+    pub(crate) refused: bool,
+}
+
+/// `Marks`, plus the two predicates the desynced fallback reads that `Marks`
+/// lacks ([`desynced_block`]'s `watched` and `IN_FLIGHT`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub(crate) marks: Marks,
+    pub(crate) watched: bool,
+    pub(crate) in_flight: bool,
+}
+
+/// `came_back`'s `open`, once per call: the first, and `again_after_change`'s four.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const ATTEMPTS: usize = 5;
+
+/// Why `again_after_change` stopped: no new change of mapping to wait for, or
+/// its four tries spent.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// `change_done() == since`: the pages were not away for a change.
+    #[default]
+    NoChange,
+    /// Four changes, four more attempts, and still nothing: the bound, not the
+    /// absence of a change, is what ended it.
+    Four,
+}
+
+impl Ended {
+    fn id(self) -> &'static str {
+        match self {
+            Ended::NoChange => "no-change",
+            Ended::Four => "four-tries",
+        }
+    }
+}
+
+/// What `came_back` answered: the attempts it made (or why it read none).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum Tail {
+    /// A gate that never reaches the tail's `came_back`: `n/a(gate)`.
+    #[default]
+    NotRun,
+    /// This thread is the one changing the mapping (`CHANGING`): `there()` never
+    /// ran, so there was no read and there are no marks.
+    NotOpened,
+    Opened {
+        /// The attempts made, 1 to [`ATTEMPTS`].
+        made: u8,
+        ended: Ended,
+        attempts: [Attempt; ATTEMPTS],
+        /// The last attempt's read, labelled with its ordinal: the marks, and
+        /// the two fallback predicates, of the state the last open found.
+        marks_at: Snapshot,
+    },
+}
+
+impl Tail {
+    /// The capture's words on the record's line. `n/a(gate)` where no
+    /// `came_back` ran, `not-opened(changing)` where none was read, and
+    /// otherwise the attempts over the bound, why the wait stopped, what each
+    /// attempt saw and asked, and the last read's state.
+    fn summary(&self) -> String {
+        let Tail::Opened { made, ended, attempts, marks_at } = self else {
+            return match self {
+                Tail::NotRun => "came_back=n/a(gate)".to_owned(),
+                _ => "came_back=not-opened(changing)".to_owned(),
+            };
+        };
+        let mut line = format!("came_back={made}/{ATTEMPTS} ended={}", ended.id());
+        line.push_str(" attempts=[");
+        for (ordinal, attempt) in attempts.iter().take(usize::from(*made)).enumerate() {
+            line.push_str(&format!(
+                "[{}:{} entry={} desynced={}]",
+                ordinal + 1,
+                if attempt.refused { "refused" } else { "none" },
+                u8::from(attempt.entry),
+                u8::from(attempt.desynced),
+            ));
+        }
+        line.push_str("] came_opened=");
+        for (ordinal, attempt) in attempts.iter().take(usize::from(*made)).enumerate() {
+            if ordinal != 0 {
+                line.push(',');
+            }
+            line.push_str(&attempt.opened.to_string());
+        }
+        let marks = marks_at.marks;
+        line.push_str(&format!(
+            " marks_at={made}{{known={} protected={} clean={} absent={} held={} desynced={} foreign={} left-alone={} aliased={} \
+             watched={} in-flight={}}}",
+            marks.known,
+            marks.protected,
+            marks.clean,
+            marks.absent,
+            marks.held,
+            marks.desynced,
+            marks.foreign,
+            marks.left_alone,
+            marks.aliased,
+            marks_at.watched,
+            marks_at.in_flight,
+        ));
+        line
+    }
+}
+
+/// One post-loop give-back of the handler's: the off-lock rescue's or the
+/// `desynced` fallback's.
+///
+/// On a record only `None` and `Refused` are reachable — a `Back` resumes the
+/// store, so a line that prints one is the capture being wrong.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum GiveBack {
+    /// Not tried, or the branch's condition was not met.
+    #[default]
+    None,
+    /// Tried and the write access came back: the store went on.
+    Back,
+    /// Tried and Windows refused: the bit is gone and `desynced` was recorded.
+    Refused,
+}
+
+impl GiveBack {
+    fn id(self) -> &'static str {
+        match self {
+            GiveBack::None => "none",
+            GiveBack::Back => "back",
+            GiveBack::Refused => "refused",
+        }
     }
 }
 
@@ -8229,6 +8415,11 @@ fn terminal_at(at: usize, block: usize, gate: Gate, loops: u8, opened: usize, re
         changes: changes(),
         // SAFETY: a question about this thread.
         thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+        // (T042: nothing fills the capture yet — the tail's call site is the
+        // next commit — so a record carries the two defaults and says so.)
+        came: Tail::default(),
+        offlock: GiveBack::None,
+        fallback: GiveBack::None,
     };
     keep_terminal(&terminal);
     terminal
@@ -13754,6 +13945,12 @@ mod tests {
             elsewhere: 0,
             changes: 4,
             thread: 7,
+            // (T042's fields: nothing fills the capture yet — the tail's call
+            // site is a later commit — and a record that never reached
+            // `came_back` says so.)
+            came: Tail::default(),
+            offlock: GiveBack::None,
+            fallback: GiveBack::None,
         };
         let line = record.line();
         for field in [
