@@ -442,6 +442,7 @@ def parse_trace(path, world_draws):
     census_head_series = {term: [] for term in CENSUS_HEAD_TERMS}
     census_copy_series = {}
     census_keys = []
+    census_last_seen = {}
     census_accepted = 0
     census_refused = {"no_divisor_tick": 0, "not_one_tick": 0,
                       "unreadable_copy": 0, "inconsistent": 0}
@@ -478,10 +479,11 @@ def parse_trace(path, world_draws):
                 census_keys.append(key)
             for term in CENSUS_COPY_TERMS:
                 census_copy_series[key][term].append(entry[term])
+            census_last_seen[key] = census_accepted
 
     # The window the report prints and the gate reads: one population, so a run
     # longer than thirty ticks cannot answer from all of them and print thirty.
-    census_window = {"head": {}, "copies": {}, "keys": []}
+    census_window = {"head": {}, "copies": {}, "keys": [], "last": {}}
     for term in CENSUS_HEAD_TERMS:
         census_window["head"][term] = census_head_series[term][-CENSUS_WINDOW:]
     for key in census_keys:
@@ -490,6 +492,7 @@ def parse_trace(path, world_draws):
             term: series[term][-CENSUS_WINDOW:] for term in CENSUS_COPY_TERMS
         }
         census_window["keys"].append(key)
+        census_window["last"][key] = census_last_seen[key]
 
     telemetry_samples = sum(
         len(values)
@@ -662,14 +665,17 @@ def gate_term(name, value, threshold, ok, detail=None):
 def journal_gate(analysis):
     """Section 5's journal decision, from one run's own printed lines.
 
-    Every input is read from the window the report prints -- the last
-    `CENSUS_WINDOW` accepted ticks, and the last `CENSUS_WINDOW` traffic
-    blocks -- so a run longer than the window cannot answer from one population
-    and print another. Every input is named where it comes from, so a STOP can
-    be traced to a number rather than to a judgement, and an input the text
-    cannot settle raises ReportError (exit 2) instead of being defaulted into a
-    pass. Section 5's three special STOPs are terms like any other, so each
-    names itself in `failed`.
+    Every input is read from the window the report prints, so a run longer than
+    the window cannot answer from one population and print another: the head
+    terms are the last `CENSUS_WINDOW` accepted ticks, a key's terms are that
+    key's own last `CENSUS_WINDOW` appearances (a copy that left the top eight
+    for a while has fewer), and T and F take their own last `CENSUS_WINDOW`
+    samples. The gate answers for the key with the most of those appearances,
+    ties to the one seen most recently. Every input is named where it comes
+    from, so a STOP can be traced to a number rather than to a judgement, and
+    an input the text cannot settle raises ReportError (exit 2) instead of
+    being defaulted into a pass. Section 5's three special STOPs are terms like
+    any other, so each names itself in `failed`.
     """
     census = analysis["census"]
     refused = census["refused"]
@@ -690,12 +696,13 @@ def journal_gate(analysis):
             "the accepted card census samples name no copy: the gate is read "
             "from a copy line, and this trace printed none"
         )
-    # The key with the most accepted prints in the window, ties to the first
-    # seen (the heaviest of the first tick): a key that dropped out of the
-    # top eight early must not answer for a window it is barely in.
+    # The key with the most accepted prints in the window -- a key that dropped
+    # out of the top eight early must not answer for a window it is barely in --
+    # ties to the one seen most recently (it describes the run's later state),
+    # and only then to the first seen, which is the heaviest of the first tick.
     key = max(window["keys"],
               key=lambda name: (len(window["copies"][name]["pieces"]),
-                                -window["keys"].index(name)))
+                                window["last"][name]))
     copies = window["copies"][key]
 
     metrics = analysis["report"]["metrics"]
@@ -844,12 +851,14 @@ def journal_gate_text(gate):
                 ("ticks", "p", "t", "f", "d", "d_p10", "u", "m")))
     lines.append("  failed: " + (", ".join(gate["failed"]) or "none"))
     lines.append(
-        "  all inputs are the last %d accepted ticks (T and F: their own last "
-        "%d); F = the traffic line's fetched MB a frame over the 64 KiB piece"
-        % (CENSUS_WINDOW, CENSUS_WINDOW))
+        "  the head window is the last %d accepted ticks; a key's window is its "
+        "own last %d appearances (T and F: their own last %d samples)"
+        % (CENSUS_WINDOW, CENSUS_WINDOW, CENSUS_WINDOW))
     lines.append(
-        "  the key is the one with the most accepted prints in that window, "
-        "and `ticks` is how many it saw there")
+        "  the gate answers for the key with the most of those appearances, "
+        "ties to the one seen most recently; `ticks` is what it saw")
+    lines.append(
+        "  F = the traffic line's fetched MB a frame over the 64 KiB piece")
     lines.append(
         "  F = 0 (no fetched piece on this key) makes p_f vacuous: it holds at "
         "any P, so read P and P/T beside it")

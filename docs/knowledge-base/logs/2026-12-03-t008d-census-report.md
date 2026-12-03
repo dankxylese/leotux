@@ -6,8 +6,10 @@ merge). Scope: `scripts/frame_budget.py` + `tests/test_frame_budget.py` only.
 **This round is tests only.** No parser, no build, no test run: the orchestrator
 measures the intentional RED and the controls.
 
-State: `production-ready` -- the parser is committed and unmeasured; `GREEN`
-only once the orchestrator has run the gate.
+State: `production-ready` -- the parser and its tests are committed; the gates
+measured green at `e998b61b` (20 tests) and the closing round is unmeasured.
+`GREEN` on this head once the orchestrator has run the gate; the contract the
+shipped code implements is summarised under "Final state" at the end.
 
 Numbering: `run-dirs/fleet/t008-findings.md` §4 calls these report tests 12-14;
 `tests/test_frame_budget.py` already ends at `test_12`, so the file's own
@@ -44,12 +46,17 @@ print with no tick of its own. Both are refused, counted, and dropped:
     trace.census = {"ticks", "accepted",
                     "refused": {"no_divisor_tick", "not_one_tick"}, "keys"}
 
+*(Superseded: the shipped shape has four refusal reasons -- `no_divisor_tick`,
+`not_one_tick`, `unreadable_copy`, `inconsistent`. See "Final state" at the end
+of this log.)*
+
 present only when the trace carries a census line, so a trace without one
 reports byte-identically to today (tests 01-12, and `track_run.py`, are
 untouched by construction).
 
-**`--journal-gate`** computes §5's terms over one key -- the first copy line,
-the heaviest by declared pieces -- and reports each with its value and its
+**`--journal-gate`** computes §5's terms over one key -- *(superseded: the key
+is the one with the most accepted prints in the window, ties to the one seen
+most recently; see "Final state")*, and reports each with its value and its
 bound: `d`, `u`, `p_f`, `p_floor`, `p_t`, `m`, `m_compute`, `d_p10`. Verdict
 `GO` only when every term holds; otherwise `STOP` with `failed` listing each
 term that did not, so a STOP can never collapse to a boolean. `P` = median key
@@ -84,11 +91,15 @@ trace with no census line: no `card.census.*` metric and no `census` block.
 clock on every tick, and the census block only where the five-second block
 runs (12 ticks, drains at 4 and 9). That is what a print moved inside `if five`
 -- or put behind an `if !five { return; }` -- produces. Pins: 12 ticks,
-`accepted` 0, `refused.not_one_tick` 2, the series present with `n` 0 and
-`median` null (an empty series is null, never a zero), report exit 0, and
-`--journal-gate` exit 2 with a message naming the census refusal. The control
-in the same test is the same 12 ticks with a print on **every** tick: 12
-accepted, `n` 12, median 79700 -- so the fixture, not the scanner, decides.
+`accepted` 0, `refused.not_one_tick` 2 *(superseded: with the capture's first
+print always refused, the test now pins `no_divisor_tick` 1 and
+`not_one_tick` `len(drains) - 1` = 1; see "Final state")*, the series present
+with `n` 0 and `median` null (an empty series is null, never a zero), report
+exit 0, and `--journal-gate` exit 2 with a message naming the census refusal.
+The control in the same test is the same 12 ticks with a print on **every**
+tick: 12 accepted, `n` 12, median 79700 *(superseded: 11 accepted, `n` 11 --
+the first print of a capture has no divisor; median 79700 unchanged)* -- so the
+fixture, not the scanner, decides.
 
 ### test_15_the_journal_gate_is_computable
 
@@ -319,8 +330,9 @@ census line cannot move a number it is not part of.
    cannot be named, not what a typical tick looks like; F is the median over
    the traffic blocks of `fetched MB * 1e6 / 65536`.
 3. **The gate's key is the first key in first-seen order among accepted
-   prints** -- the census sorts its copies by declared pieces, so that is the
-   heaviest copy of the first accepted tick.
+   prints** -- *(superseded: the key is the one with the most accepted prints
+   in the window, ties to the one seen most recently, and only then to the first
+   seen; see "Final state")*.
 4. **`keys` lists keys from accepted prints only**, so a fully refused census
    reports `keys: []` beside `accepted: 0` rather than naming copies it never
    used.
@@ -630,13 +642,17 @@ beside the value, so a STOP traces to the numbers judged:
     compute share of covered > 0 (coverage is not pixel-only): value=0.9949
     threshold=0.0 holds (compute share 0.9949, pixel share 0.0051, marks unbounded 1)
 
+*(Superseded twice: the `+gfx` clause this example justified was removed in the
+next round, and `number_text` prints the full float -- `value=0.9948979591836735`
+-- not four places. See "Final state".)*
+
 ### N3 -- the key, and how many ticks it saw
 
 `window["keys"][0]` was the first key ever accepted, whose window series could
 be short while the run moved on. The gate now takes the key with the most
-accepted prints in the window (ties to the first seen, the heaviest of the first
-tick), and text mode prints `ticks=` in the samples line and says which key the
-answer is for.
+accepted prints in the window, and text mode prints `ticks=` in the samples line
+and says which key the answer is for. *(Corrected in the closing round: ties go
+to the key seen most recently, not to the first seen -- see "Final state".)*
 
 ### N4 -- `f_pieces_window` from the same window
 
@@ -663,15 +679,61 @@ Every gate log under `run-dirs/review-gates/t008d/` and the head it measured:
 
 | log | head | result |
 |---|---|---|
-| `red-tests-only.log` | `d75d4370` | 2 failures + 1 error; test 13 was a setup failure (fixture had no sample the parser read) |
-| `red-tests-only-corrected.log` | `a7102520` | 1 failure + 2 errors: the intended RED |
-| `green-test_frame_budget.log` | `c0c77102` | 3 failures: `IndexError: no such group` in the head accessor |
-| `green-26a34c4e.log` | `26a34c4e` | 3 failures: the `(n=K)` resolver and test 13's word-wide assertion |
-| (this head) | -- | not yet measured |
+| `red-tests-only.log` | `d75d4370` | 15 tests: 2 failures + 1 error; test 13 was a setup failure (fixture had no sample the parser read) |
+| `red-tests-only-corrected.log` | `a7102520` | 15 tests: 1 failure + 2 errors, the intended RED |
+| `green-test_frame_budget.log` | `c0c77102` | 15 tests: 3 failures, `IndexError: no such group` in the head accessor |
+| `green-26a34c4e.log` | `26a34c4e` | 16 tests: 3 failures, the `(n=K)` resolver and test 13's word-wide assertion |
+| `green-e21d0b7e.log` | `e21d0b7e` | 17 tests: **OK** (the gate was green here; the S1-S3 findings came from a review of the same head, not from this run) |
+| `green-7a5e9d5f.log` | `7a5e9d5f` | 18 tests: **OK** (green; N1-N8 came from a review of the same head) |
+| `green-e998b61b.log` | `e998b61b` | 20 tests: **OK** (green; the six closing notes came from a review of the same head) |
+| `green-test_track_run.log` | -- | 24 tests: OK |
+| `green-test_i18n_index.log` | -- | 9 tests: OK |
+| `green-test_ci_registration.log` | -- | 14 tests: OK |
+| `green-<this head>.log` | this head | not yet run; expected **21 tests, OK** |
+
+The three per-file logs carry no head either, and their files do not change with
+this ticket, so they are head-independent within the lane. A review verdict and
+a gate are separate documents: a green gate at a head says the tests pass, not
+that the design is accepted, which is why `e21d0b7e`, `7a5e9d5f` and
+`e998b61b` each read green here and then drew findings from a review.
 
 Convention from here: a gate log is named `green-<head>.log` / `red-<head>.log`
 so the file and the commit it measured cannot separate.
 
-Expected now: `python -I tests/test_frame_budget.py` -> **Ran 20 tests, OK**
-(the eighteen above plus `test_19_a_pixel_share_does_not_stop_a_compute_covered_key`
-and `test_20_pixel_only_coverage_stops_the_gate`).
+Expected now: `python -I tests/test_frame_budget.py` -> **Ran 21 tests, OK**
+(the twenty above plus `test_21_the_census_lines_must_agree_and_name_a_copy`).
+
+## Final state
+
+The contract the shipped `scripts/frame_budget.py` implements, where any earlier
+section of this log disagrees with it:
+
+- **Refusals.** `trace.census.refused` has four reasons and only these:
+  `no_divisor_tick` (the capture's first print, or two prints in one tick),
+  `not_one_tick` (two or more meter ticks between prints), `unreadable_copy` (a
+  copy line the pattern cannot read -- its whole print is refused) and
+  `inconsistent` (more copy lines than the head counted, or a copy declaring
+  more than the tick's whole). A refused print is counted and dropped, never
+  rescaled.
+- **The window.** The head terms are the last 30 accepted ticks. A key's terms
+  are that key's **own** last 30 appearances, which can be fewer: a copy that
+  left the top eight for part of the run has a shorter series, and its window
+  is the tail of its own appearances, not the run's last 30 ticks. T and F take
+  their own last 30 samples. A run longer than the window therefore answers and
+  prints from one population per series, which is what section 5 needs; the
+  head's population and a key's population need not be the same ticks, and the
+  text says so.
+- **The key.** The one with the most accepted prints in its own window; ties go
+  to the one seen **most recently** (it describes the run's later state), and
+  only then to the first seen (the heaviest of the first tick). `samples.ticks`
+  prints how many the answered key had, and text mode states the rule.
+- **The terms.** Eight numeric (`d`, `u`, `p_f`, `p_floor`, `p_t`, `m`,
+  `m_compute`, `d_p10`) and three special STOPs (`joined`, `workload`,
+  `pixel_only`). Bounds are inclusive. `pixel_only` judges the compute share
+  alone -- `> 0` -- and reports `marks_unbounded` and the pixel share as a
+  sample and a detail; `+gfx` is not a condition, because section 5 permits a
+  pixel share up to 0.20 and `m_compute` enforces exactly that.
+- **Failures closed.** An unknown term id raises instead of inheriting a rule;
+  every gate input resolves through the `(n=K)` label or its absence; text mode
+  prints `ticks`, every term with its value and bound, the detail of a term that
+  reads more than one number, and the `F = 0` caveat.

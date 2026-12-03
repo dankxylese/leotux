@@ -137,9 +137,9 @@ pays for, per key, which the declaration block cannot give (T036).
   an accepted sample.
 
 Journal gate (--journal-gate, pinned): answers T008/T007's question from one
-run -- would a dword journal undercut the compare? -- over one key, the first
-copy line (the heaviest by declared pieces), with the terms of
-run-dirs/fleet/t008-findings.md section 5:
+run -- would a dword journal undercut the compare? -- over one key, the one with
+the most accepted prints in the window (ties to the one seen most recently),
+with the terms of run-dirs/fleet/t008-findings.md section 5:
 
   d         D >= 0.60        the key's covered pieces / its declared pieces
   u         U <= 0.25        (unknown view + unknown stage) / declared
@@ -160,9 +160,12 @@ run-dirs/fleet/t008-findings.md section 5:
 
   The last three are section 5's special STOPs; each is a term like any other,
   so a STOP names it. Bounds are inclusive: D = 0.60 and U = 0.25 hold.
-  Every input is read from the window the report prints -- the last 30 accepted
-  ticks, and T and F from their own last 30 samples -- so a run longer than the
-  window cannot answer from one population and print another.
+  Every input is read from the window the report prints, so a run longer than
+  the window cannot answer from one population and print another: the head
+  terms are the last 30 accepted ticks, a key's terms are that key's own last
+  30 appearances (a copy that left the top eight for a while has fewer), and T
+  and F take their own last 30 samples. `samples.ticks` says how many the
+  answered key had.
   P = median key compared pieces/frame (card.census.compared, the key's scope),
   T = median card.pieces_compared, M = the key's marks ceiling/frame,
   D = median per-tick covered/declared, d_p10 = sorted[int(0.1*(n-1))] of the
@@ -2101,6 +2104,89 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertIn("journal gate: STOP", text.stdout)
         self.assertIn("compute share of covered > 0", text.stdout,
                       "the STOP must name the term")
+
+    # ------------------- 21: a print is read only when its lines agree
+
+    def test_21_the_census_lines_must_agree_and_name_a_copy(self):
+        """One tick's lines must describe one tick, and a print must name a key.
+
+        A head that counts one copy and is followed by two, or a copy declaring
+        more than the tick's whole, is a print this parser does not understand:
+        it is refused as `inconsistent` rather than standing in for a sounder
+        sample. A head with no copy line is accepted -- nothing disagrees with
+        it -- but it names no key, so the gate refuses to answer.
+        """
+        def head_line(index, declared, compared, copies=1):
+            return census_head(
+                copies=copies, declarations=1, declared=declared,
+                declared_mb="%.1f" % (declared * 65536.0 / 1e6),
+                compared=compared,
+                compared_mb="%.1f" % (compared * 65536.0 / 1e6),
+                covered_pieces=compared, fallback_pieces=declared - compared,
+                unknown_view=0, unknown_stage=0, other_class=0,
+                not_compared=declared - compared, marks=0, marks_compute=0,
+                marks_unbounded=0, index=index)
+
+        def copy_line(index, pieces, key=CENSUS_KEY):
+            return census_copy(key, pieces, 1, pieces, 0, pieces, pieces, 0, 0,
+                               "cs", 1, pieces, "dword 1", 0, 0, 0, 0,
+                               index=index)
+
+        def trace_with_bad_print(name, bad):
+            """A refused first print, the bad print, then a sound one."""
+            lines = [frame_line("33.3", "30.0", 3000, index=0),
+                     clock_line("33.3", 50, "20.0", index=0)]
+            lines.extend(census_block(0, 1000))     # first print: no divisor
+            lines.append(clock_line("33.3", 50, "20.0", index=1))
+            lines.extend(bad)
+            lines.append(clock_line("33.3", 50, "20.0", index=2))
+            lines.extend(census_block(2, 3000))     # sound
+            return self.trace(name, lines)
+
+        # (a) a head that counted one copy, followed by two copy lines.
+        both = [head_line(1, 2000, 2000),
+                copy_line(1, 1000),
+                copy_line(1, 1000, key=CENSUS_OTHER_KEY)]
+        report = self.report(trace_with_bad_print("census-two-copies.log",
+                                                  both), "--json")
+        census = report["trace"]["census"]
+        self.assertEqual(census["accepted"], 1)
+        self.assertEqual(census["refused"],
+                         {"no_divisor_tick": 1, "not_one_tick": 0,
+                          "unreadable_copy": 0, "inconsistent": 1})
+        self.assertEqual(census["keys"], [CENSUS_KEY],
+                         "no key may be read from the refused print")
+        self.assertEqual(
+            metric(report, "card.census.compared", PER_FRAME_SCOPE)["median"],
+            3000, "the refused print's numbers must not be answered for")
+
+        # (b) a copy declaring more pieces than the tick's whole.
+        oversized = [head_line(1, 1000, 800), copy_line(1, 2000)]
+        report = self.report(trace_with_bad_print("census-big-copy.log",
+                                                  oversized), "--json")
+        census = report["trace"]["census"]
+        self.assertEqual(census["accepted"], 1)
+        self.assertEqual(census["refused"]["inconsistent"], 1)
+        self.assertEqual(
+            metric(report, "card.census.compared", PER_FRAME_SCOPE)["median"],
+            3000)
+
+        # (c) a head with no copy line: accepted, but it names no key, so the
+        # gate refuses to answer rather than answering for nothing.
+        lines = [clock_line("33.3", 50, "20.0", index=0)]
+        lines.extend(census_block(0, 1000))         # first print: no divisor
+        lines.append(clock_line("33.3", 50, "20.0", index=1))
+        lines.append(head_line(1, 1000, 800))
+        lines.append(card_stats_line(CARD_STATS_PER_FRAME, index=2))
+        path = self.trace("census-head-only.log", lines)
+        report = self.report(path, "--json")
+        self.assertEqual(report["trace"]["census"]["accepted"], 1)
+        self.assertEqual(report["trace"]["census"]["keys"], [])
+        gate = self.run_tool(path, "--journal-gate")
+        self.assertEqual(gate.returncode, 2, gate.stderr or gate.stdout)
+        self.assertIn("no copy",
+                      ((gate.stderr or "") + (gate.stdout or "")).lower(),
+                      "the refusal must say what it could not find")
 
 
 if __name__ == "__main__":
