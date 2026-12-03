@@ -63,9 +63,9 @@
 //! Printing, one line per interval and only when the map held something:
 //!
 //! ```text
-//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB); journal-covered 97.9% (78400 pieces), fallback 2.1% (1700 pieces: unknown view 1000, unknown stage 0, other class 400, no twin 300); marks at most 353 (compute 353, pixel unbounded 1); the most:
+//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB); journal-covered 97.8% (78300 pieces), fallback 2.2% (1800 pieces: unknown view 1100, unknown stage 0, other class 400, no twin 300); marks at most 353 (compute 353, pixel unbounded 1); the most:
 //!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered (cs 78300/ps 0), marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1), fallback 1700 (view 1000, stage 0, class 400, no twin 300)
-//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 100% covered (cs 0/ps 100), marks<=0+gfx, stages gfx, pre-join 0 (no declarations recorded), fallback 0 (view 0, stage 0, class 0, no twin 0) (VICTORY_CARD_CENSUS)
+//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 0% covered (cs 0/ps 0), marks<=0+gfx, stages ?, pre-join 0 (no declarations recorded), fallback 100 (view 100, stage 0, class 0, no twin 0) (VICTORY_CARD_CENSUS)
 //! ```
 //!
 //! `covered (cs A/ps B)` is the covered pieces split by the stage that
@@ -82,6 +82,12 @@
 //! (`dynamic index`, §2.3's fourth way, has no bucket yet: it needs a flag
 //! [`planned`] has no argument for, so it is carried to the round that changes
 //! that signature.)
+//!
+//! `no twin` is both of the plan's reasons at once — no "before" side to compare
+//! against, and no room left in the compare's results — because the plan decides
+//! with one bool (`compared`), and the two cannot be told apart without a flag
+//! [`planned`] has no argument for. `U` counts both, which is the conservative
+//! direction; the line does not pretend to separate them.
 //!
 //! Against §2.3's sketch this adds the fields the counters really have —
 //! `picked`, the covered split, the pre-join count with what it declared and of
@@ -107,6 +113,14 @@
 //! a computed index), which needs a flag [`planned`] has no argument for — it
 //! reads as whatever its class says, and §2.3's term has no count. The stage a
 //! table view declares with is `draw.rs`'s, carried to the joined range.
+//!
+//! What `marks` does not cover, and so what makes it a floor rather than a
+//! ceiling for the copies it touches: a draw's invocations (the rasterizer's),
+//! an indirect dispatch's (the argument buffer's, known only when the card runs
+//! it — `draw.rs` binds one and calls no [`pending`] for it, so its sites are
+//! dropped at the next `bind`), and a stage whose stores the translator could
+//! not name (it contributes no sites). §5's `M` is an upper bound only where
+//! every command that declared through the copy could be counted.
 
 #![allow(
     dead_code,
@@ -1768,44 +1782,46 @@ mod tests {
              so the census has no post-join side at all"
         );
 
-        // Once per joined CardRange: the call that counts a range stands in
-        // the same block as the `CardRange` it counts is pushed from — one for
-        // each push, and no call that counts something else.
+        // Once per joined range: the call that counts a range stands in the
+        // same block as the range is pushed from — one for each push in the
+        // file, and no call that counts something else. A push is read as
+        // `plan.ranges.push(` whatever it is handed: the plan is a
+        // `Vec<CardRange>`, so a push of a name is a range as much as a push of
+        // a literal, and a push outside `card_before` is a range nobody would
+        // otherwise count.
         let pairs = braces(&code(HOST));
-        let mut blocks: Vec<(usize, usize)> =
-            occurrences(&HOST[from..to], "plan.ranges.push(CardRange {")
-                .into_iter()
-                .map(|at| {
-                    let at = from + at;
-                    innermost(&pairs, at).unwrap_or_else(|| {
-                        panic!(
-                            "host.rs:{}: a CardRange is pushed outside any block",
-                            line_of(HOST, at)
-                        )
-                    })
+        let pushes = occurrences(HOST, "plan.ranges.push(");
+        assert_eq!(
+            inside.len(),
+            pushes.len(),
+            "host.rs: {} planned(...) call(s) for {} joined range push(es): one per range, \
+             beside its push",
+            inside.len(),
+            pushes.len()
+        );
+        let mut blocks: Vec<(usize, usize)> = pushes
+            .iter()
+            .map(|&at| {
+                innermost(&pairs, at).unwrap_or_else(|| {
+                    panic!(
+                        "host.rs:{}: a joined range is pushed outside any block",
+                        line_of(HOST, at)
+                    )
                 })
-                .collect();
+            })
+            .collect();
         blocks.sort_unstable();
         blocks.dedup();
-        let mut beside = 0usize;
         for &(open, close) in &blocks {
-            let pushes = occurrences(&HOST[open..close], "plan.ranges.push(CardRange {").len();
             let here = occurrences(&HOST[open..close], "cardcensus::planned(").len();
-            beside += here;
+            let there = occurrences(&HOST[open..close], "plan.ranges.push(").len();
             assert_eq!(
-                here, pushes,
-                "the block at host.rs:{} pushes {pushes} joined range(s) and plans {here} of \
-                 them: one planned(...) per CardRange, beside its push",
+                here, there,
+                "the block at host.rs:{} pushes {there} joined range(s) and plans {here} of them: \
+                 one planned(...) per range, beside its push",
                 line_of(HOST, open)
             );
         }
-        assert_eq!(
-            beside,
-            inside.len(),
-            "{beside} planned(...) call(s) stand beside a range's push, {} in card_before: one \
-             per joined range",
-            inside.len()
-        );
 
         // And each call is handed that range's own answers. An unknown view
         // must arrive as `NONE` and be counted in `unknown view`; a class or a
@@ -1909,9 +1925,12 @@ mod tests {
             "host.rs:{}: the class is the declaration's own, never a literal: {args:?}",
             line_of(HOST, at)
         );
-        // Once per declaration: in a loop of the declared ranges, before they
-        // are joined. The joined plan's own loop is the one that turns a range
-        // into the copy's `card_span`; a count taken there is the plan's.
+        // Once per declaration, before they are joined: in a loop, since one
+        // call in the per-copy block would count a copy as one declaration,
+        // and outside the join — the join is the loop that pushes the plan's
+        // ranges, so a count taken there is the plan's, not the
+        // declarations' (read structurally: nothing here names a call the
+        // join happens to make today).
         let loops = loops(HOST, (from, to));
         let (open, close) = innermost_loop(&loops, at).unwrap_or_else(|| {
             panic!(
@@ -1921,8 +1940,8 @@ mod tests {
             )
         });
         assert!(
-            !HOST[open..close].contains("shadow.card_span("),
-            "host.rs:{}: the declaration stands in the loop that builds the joined ranges: what \
+            occurrences(&HOST[open..close], "plan.ranges.push(").is_empty(),
+            "host.rs:{}: the declaration stands in the loop that pushes the joined ranges: what \
              went in before the join is what the plan cannot see",
             line_of(HOST, open)
         );
@@ -1999,7 +2018,7 @@ mod tests {
         // once whatever its stages store through.
         let (from, to) = body(DRAW, "fn bind(&mut self").expect("draw.rs: no `fn bind(`");
         assert!(
-            DRAW[from..to].contains("sites"),
+            !occurrences(&DRAW[from..to], "sites").is_empty(),
             "draw.rs: fn bind does not accumulate the store sites (`StoredView::sites`), so \
              every draw and dispatch reports none"
         );
@@ -2041,22 +2060,19 @@ mod tests {
         // the pushes: a third push without a call is a range the census never
         // counts, and a call that is not beside a push counts what the plan
         // does not make.
-        let (from, to) = body(HOST, "fn card_before(").expect("host.rs: no `fn card_before(`");
         let planned = calls(HOST, "planned");
-        let pushes = occurrences(&HOST[from..to], "plan.ranges.push(CardRange {").len();
+        let pushes = occurrences(HOST, "plan.ranges.push(");
         assert_eq!(
             planned.len(),
-            pushes,
-            "host.rs: {} planned(...) call(s) for {pushes} joined range push(es) in card_before: \
-             one per range, beside its push",
-            planned.len()
+            pushes.len(),
+            "host.rs: {} planned(...) call(s) for {} joined range push(es): one per range, \
+             beside its push",
+            planned.len(),
+            pushes.len()
         );
         let pairs = braces(&code(HOST));
         let mut blocks: Vec<(usize, usize)> =
-            occurrences(&HOST[from..to], "plan.ranges.push(CardRange {")
-                .into_iter()
-                .filter_map(|at| innermost(&pairs, from + at))
-                .collect();
+            pushes.iter().filter_map(|&at| innermost(&pairs, at)).collect();
         blocks.sort_unstable();
         blocks.dedup();
         for (at, args) in &planned {
@@ -2074,7 +2090,7 @@ mod tests {
             );
         }
         // And the pre-join side: one call, keyed the same way.
-        let call = call_in(HOST, "declaration", (from, to));
+        let call = call_in(HOST, "declaration", (0, HOST.len()));
         let (at, args) = call.unwrap_or_else(|why| panic!("host.rs: {why}"));
         assert!(
             args[0].contains("shadow.span()"),

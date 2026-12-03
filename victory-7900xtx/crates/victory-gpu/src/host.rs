@@ -1385,6 +1385,69 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// The seam `HostList::defer_gpu_write` dedupes on: one extent declared
+    /// twice through the same view and stage is one step
+    /// (`VICTORY_DECLARE_ONCE`), and through another class or stage it is
+    /// another — otherwise the join never sees the class that would have
+    /// failed closed.
+    #[test]
+    fn one_extent_through_two_classes_is_two_steps() {
+        use victory_shader::emit::store::StoreClass;
+        let mut deferred = super::Deferred::default();
+        let key = (1usize, 0x1000, 0x10);
+        assert!(super::new_step(&mut deferred, key, StoreClass::DWORD, Some(true)));
+        assert!(
+            !super::new_step(&mut deferred, key, StoreClass::DWORD, Some(true)),
+            "the same declaration twice is one step"
+        );
+        assert!(
+            super::new_step(&mut deferred, key, StoreClass::ATOMIC, Some(true)),
+            "the same extent through another class is its own step"
+        );
+        assert!(
+            super::new_step(&mut deferred, key, StoreClass::DWORD, None),
+            "and through an unnameable stage"
+        );
+        assert!(
+            super::new_step(&mut deferred, key, StoreClass::DWORD, Some(false)),
+            "and through the pixel stage"
+        );
+        assert_eq!(deferred.gpu_written.len(), 4);
+    }
+
+    /// Two declarations of one extent through different classes are one joined
+    /// range whose class is the union — and a union that holds more than the
+    /// dword family is not covered, which is what the union is for.
+    #[test]
+    fn a_range_s_class_is_the_union_of_its_declarations() {
+        use victory_shader::emit::store::StoreClass;
+        let joined = super::joined_ranges(&[
+            (0x1000, 0x2000, StoreClass::DWORD, Some(true)),
+            (0x1800, 0x3000, StoreClass::ATOMIC, Some(true)),
+        ]);
+        assert_eq!(joined.len(), 1, "{joined:?}");
+        assert_eq!(
+            joined[0],
+            (0x1000, 0x3000, StoreClass::DWORD.or(StoreClass::ATOMIC), Some(true))
+        );
+        assert!(
+            !joined[0].2.covered(),
+            "the union is not the dword family: no journal writes those bytes"
+        );
+        // The same class twice is one range of that class, still covered.
+        let joined = super::joined_ranges(&[
+            (0x1000, 0x2000, StoreClass::DWORD, Some(true)),
+            (0x1800, 0x3000, StoreClass::DWORD, Some(true)),
+        ]);
+        assert_eq!(joined, [(0x1000, 0x3000, StoreClass::DWORD, Some(true))]);
+        // Two stages that disagree leave the range unnameable.
+        let joined = super::joined_ranges(&[
+            (0x1000, 0x2000, StoreClass::DWORD, Some(true)),
+            (0x1800, 0x3000, StoreClass::DWORD, Some(false)),
+        ]);
+        assert_eq!(joined[0].3, None, "{joined:?}");
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -2613,17 +2676,6 @@ struct CardRange {
     /// whatever the draw writes of it. The rest are spans that end inside
     /// their copy. For the census ([`crate::shadow::CARD_KINDS`]).
     whole: bool,
-    /// The store class its declarations union to: what a dword journal would
-    /// cover, and the reason a piece is not covered when it does not. For the
-    /// census, which is the only reader a build without it has.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    class: StoreClass,
-    /// The stage that declared it: `Some(true)` compute, `Some(false)` the
-    /// pixel stage, `None` a stage whose stores the translator could not name
-    /// — or two declarations of it that disagree, which leaves the range
-    /// unnameable. For the census, as the `Stage` a build without it can hold.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    compute: Option<bool>,
 }
 
 impl CardPlan {
@@ -2715,9 +2767,10 @@ struct Deferred {
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
-    /// memory (host copy, address, bytes): declaring them again would
-    /// change nothing.
-    gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// memory (host copy, address, bytes, store class, stage): the same
+    /// declaration twice changes nothing, and the same extent through another
+    /// class or stage is another step ([`new_step`]).
+    gpu_written: std::collections::HashSet<(usize, usize, usize, u8, u8), std::hash::BuildHasherDefault<AddressHash>>,
     /// The copies whose ranges the list's shaders declared as written since
     /// the last take, each once: what a draw's or a dispatch's census
     /// pendings are counted against (cardcensus).
@@ -3241,6 +3294,29 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 /// what the landing path takes them as ([`Shadow::copy_back_done`]).
 fn ends(ranges: &[(usize, usize, StoreClass, Option<bool>)]) -> Vec<(usize, usize)> {
     ranges.iter().map(|r| (r.0, r.1)).collect()
+}
+
+/// One copy's declarations joined: each byte in one range, its class the union
+/// of the classes that declared it, and the one stage they agree on — two that
+/// disagree leave it unnameable (`None`), which keeps a covered piece from being
+/// claimed for a range no single stage declared.
+fn joined_ranges(
+    ranges: &[(usize, usize, StoreClass, Option<bool>)],
+) -> Vec<(usize, usize, StoreClass, Option<bool>)> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable_by_key(|r| (r.0, r.1));
+    let mut spans: Vec<(usize, usize, StoreClass, Option<bool>)> = Vec::new();
+    for &(from, to, class, stage) in &sorted {
+        match spans.last_mut() {
+            Some(last) if from <= last.1 => {
+                last.1 = last.1.max(to);
+                last.2 = last.2.or(class);
+                last.3 = if last.3 == stage { stage } else { None };
+            }
+            _ => spans.push((from, to, class, stage)),
+        }
+    }
+    spans
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
@@ -4555,6 +4631,40 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
         && (d.checked_add(all).is_some_and(|end| end <= s) || s.checked_add(all).is_some_and(|end| end <= d))
 }
 
+/// Whether a declaration of `key`'s extent (copy, address, bytes) through
+/// `class` and `stage` is a new step of the list's deferred writes
+/// ([`HostList::defer_gpu_write`]).
+///
+/// The class and the stage are part of the key. The same range declared twice
+/// through the same view and stage is one step — the dispatches of a frame
+/// declared one range thousands of times — and the same range through another
+/// class or stage is another step, which the census's join then unions. Keyed
+/// on the extent alone the first declaration would win: a `DWORD` view first
+/// and an `ATOMIC` one later would leave the class `DWORD`, and a piece no
+/// journal writes would be counted as journal-covered.
+fn new_step(
+    deferred: &mut Deferred,
+    (ptr, address, len): (usize, usize, usize),
+    class: StoreClass,
+    stage: Option<bool>,
+) -> bool {
+    deferred
+        .gpu_written
+        .insert((ptr, address, len, class.bits(), stage_of(stage)))
+}
+
+/// A declaration's stage as one key byte: `1` compute, `2` the pixel stage, `0`
+/// a stage whose stores could not be named (or none). The list's dedupe and the
+/// submission's ([`declared_writes`]) share it, so the two agree on when two
+/// declarations are the same.
+fn stage_of(stage: Option<bool>) -> u8 {
+    match stage {
+        Some(true) => 1,
+        Some(false) => 2,
+        None => 0,
+    }
+}
+
 /// See [`HostList::defer_gpu_write`].
 fn declare_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -4575,12 +4685,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
         for step in &list.deferred().copies {
             if let Step::GpuWrite(shadow, address, len, class, stage) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let which = match stage {
-                    Some(true) => 1,
-                    Some(false) => 2,
-                    None => 0,
-                };
-                if !seen.insert((key, *address, *len, class.bits(), which)) {
+                if !seen.insert((key, *address, *len, class.bits(), stage_of(*stage))) {
                     continue;
                 }
                 let i = *places.entry(key).or_insert_with(|| {
@@ -5237,22 +5342,10 @@ impl Host {
                 let pieces = span.map_or(0, |s| u64::from(s.pieces));
                 crate::cardcensus::declaration(shadow.span(), *class, stage, pieces);
             }
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable_by_key(|r| (r.0, r.1));
             // Overlapping declarations are one range; its class is the union
             // of theirs (a journal must write what any of them stores), and
             // two that disagree about the stage leave it unnameable.
-            let mut spans: Vec<(usize, usize, StoreClass, Option<bool>)> = Vec::new();
-            for &(from, to, class, stage) in &sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => {
-                        last.1 = last.1.max(to);
-                        last.2 = last.2.or(class);
-                        last.3 = if last.3 == stage { stage } else { None };
-                    }
-                    _ => spans.push((from, to, class, stage)),
-                }
-            }
+            let spans = joined_ranges(ranges);
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             // A declaration that runs to the copy's end: what a root view (no
             // size at all) or a whole-buffer view of it declares.
@@ -5292,8 +5385,6 @@ impl Host {
                     compared,
                     picked: false,
                     whole: to >= end,
-                    class,
-                    compute,
                 });
                 if compared {
                     at += span.pieces;
@@ -5317,8 +5408,6 @@ impl Host {
                     compared: true,
                     picked: true,
                     whole: false,
-                    class,
-                    compute: None,
                 });
                 #[cfg(feature = "diagnostics")]
                 let stage = crate::cardcensus::Stage::Unknown;
@@ -8350,7 +8439,7 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         #[cfg(feature = "diagnostics")]
         deferred.declared.insert(key.0, shadow.clone());
-        if deferred.gpu_written.insert(key) || !declare_once() {
+        if new_step(&mut deferred, key, class, stage) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len, class, stage));
         }
     }

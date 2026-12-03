@@ -23,8 +23,11 @@ merge). Commits, pushed to `origin`:
   (`draw/texback_test.rs`, `host/card_steps.rs`, `host/upcheck.rs`, and
   `u64::from(span.pieces)` at the two plan sites).
 - `6feb63c6` — the fixture file's imports in one sorted group.
-- this commit — the census-key card's own over-strict rule (one `planned`
-  call), rewritten to the invariant that matters. `production-ready`.
+- `935785df` — the census-key card's own over-strict rule (one `planned`
+  call), rewritten to the invariant that matters.
+- this commit — the verifier's S1 (the list's dedupe key now carries the class
+  and the stage), C1-C6, and two host tests that drive the seam.
+  `production-ready`, awaiting the verdict gate.
 
 The tests commit touches one file, `victory-7900xtx/crates/victory-gpu/src/
 cardcensus.rs`; the drain commit adds `host.rs` and takes no hunk in `draw.rs` or
@@ -328,6 +331,78 @@ now pins the invariant that actually matters:
 The traffic side is unchanged: two `traffic::moved(` sites, both on
 `shadow.span()`, and traffic's own `{start:#x}+{len:#x}`.
 
+## Verdict at `935785df`: S1, and the six cosmetic items
+
+**S1, fixed.** `HostList::defer_gpu_write` deduped on the extent alone
+(`(copy, address, len)` in `gpu_written`), and `declare_once()` is on by
+default, so inside one list segment the first declaration of an extent won: a
+second one through another view or class never became a `Step::GpuWrite`, and
+the join OR-unioned a subset — `DWORD` first and `ATOMIC` later left the class
+`DWORD`, `covered` true, and pieces no journal writes counted as covered. The
+key now carries the class's bits and the stage (`new_step`, `stage_of`), the
+same encoding `declared_writes` uses, so an identical redeclaration still
+collapses and a different class is its own step. The claim in
+`declared_writes`' comment is true at both layers now.
+
+Two host tests drive the seam without a card:
+
+- `host::tests::one_extent_through_two_classes_is_two_steps` — `new_step` on a
+  `Deferred::default()`: the same declaration twice is one step, another class
+  is its own, an unnameable stage and the pixel stage are each their own.
+  **Before the fix this fails at the `ATOMIC` assertion** (the old key returned
+  `false`), which is the regression this item is about; the seam is
+  `defer_gpu_write`'s dedupe, reached through the key function it now calls.
+- `host::tests::a_range_s_class_is_the_union_of_its_declarations` — the join
+  itself, as a function (`joined_ranges`): one extent through `DWORD` and
+  `ATOMIC` is one range whose class is the union and whose `covered` is false;
+  the same class twice stays covered; two stages that disagree leave it
+  unnameable. This one pins the union — the half S1 left untested — but it does
+  not fail before the fix, because it hands the join both declarations
+  directly. `classes_union_and_never_default_to_dword` still exercises
+  `planned`, not the join.
+
+**C1, done by dropping the fields.** `CardRange::class` and `::compute` had no
+reader: the census call stands beside the push, where the same two values are
+locals, so the fields could not be "read where the split and the veto are
+decided" — they were a second copy of the answer. Removed, with their
+`cfg_attr(allow(dead_code))`; the diagnostics gate's "fields are never read"
+warning is gone with them, and the log no longer claims a use they did not have.
+
+**C2, documented.** `no twin` holds both of the plan's reasons — no "before"
+side and no room in the results — because `card_before` decides with one bool
+(`compared = twin && room`); separating them needs a flag `planned` has no
+argument for, which is the same wall `dynamic index` hits. The module doc now
+says so, and that `U` counting both is the conservative direction.
+
+**C3, sample corrected.** A looked range is planned `NONE`/`Unknown`, so it is
+not covered; the doc's sample line showed it as `100% covered (cs 0/ps 100)`.
+It now reads `0% covered (cs 0/ps 0), stages ?, fallback 100 (view 100, …)`,
+and the head's totals follow (`78300` covered, 97.8%, fallback 1800, view 1100).
+
+**C4, recorded and flagged.** An indirect dispatch binds (so it declares and
+sets `sites`) but never calls `pending`: its counts are the argument buffer's
+and are known only when the card runs it, and nothing takes the sites before the
+next `bind` discards them. That makes `M` a floor for those copies. The module
+doc's new paragraph lists it with the other two floors (a draw's invocations, a
+stage whose stores are unnamed), and this note is the flag for T008d's reader.
+
+**C5, recorded.** `ends()` allocates one `Vec` of a copy's declared ranges per
+copy per submission on the landing path, where the old code moved the existing
+one. It cannot be a move: `hand_back`/`relay_hand_back` take `&[Declared]` and
+`Shadow::copy_back_done` wants `&[(usize, usize)]`, so the pair list has to be
+built. It sits on a path that already clones the ranges and builds the joined
+ones, so the cost is one more allocation among them, not a new order of cost.
+
+**C6, loosened.** The cards read structure now, not spellings: a push is any
+`plan.ranges.push(` (the plan is a `Vec<CardRange>`, so a push of a name is a
+range as much as a literal), counted **file-wide** so a third push outside
+`card_before` is caught; the pre-join card asks that the declaration's loop
+pushes no range rather than naming `shadow.card_span`; and the pendings card
+reads `sites` from blanked code, so the word in a comment no longer satisfies
+it. Each still fails on a real omission — a push without a `planned`, a
+`planned` off its push's block, a declaration in the join's loop, a `bind` that
+sums nothing.
+
 ## Not pinned, and why
 
 - **`DYNAMIC_AT`.** A computed descriptor index needs a flag argument `planned`
@@ -407,17 +482,21 @@ card's rule, now rewritten to count the calls against the pushes). What each of
 the four previously-failing cards finds:
 
 - `the_plan_counts_every_joined_range_with_its_own_class_and_stage` —
-  `host.rs:5277` (beside the declared ranges' push at 5287) and `host.rs:5326`
-  (beside the looked ranges' push at 5312), 8 arguments each, in each push's
+  `host.rs:5370` (beside the declared ranges' push at 5380) and `host.rs:5415`
+  (beside the looked ranges' push at 5403), 8 arguments each, in each push's
   own block;
-- `the_pre_join_side_is_declared_before_the_join` — `host.rs:5238`, in the zip
-  loop at 5231-5239, which holds no `shadow.card_span(`;
+- `the_pre_join_side_is_declared_before_the_join` — `host.rs:5343`, in the zip
+  loop at 5336-5344, which pushes no range;
 - `a_draw_and_a_dispatch_each_count_their_pendings_once` —
   `draw.rs:3261` (`fn dispatch`, `Some(invocations)`) and `draw.rs:4414`
   (`fn drew`, `None`), with `bind` summing the sites;
 - `the_census_key_is_the_span_traffic_records` — `planned` and `declaration`
-  keyed `shadow.span()`, and traffic's two sites (`host.rs:5137`, `5607`)
+  keyed `shadow.span()`, and traffic's two sites (`host.rs:5242`, `5696`)
   unchanged on the same span.
+
+(The line numbers in this section are the head of this commit; the drain is at
+`host.rs:11371` in the closure at 11344-11621, before the `if !five` at 11452,
+and `fn late_line` is 4367-4500.)
 
 The non-feature full serial is unchanged from `3bb4f956`: every `cardcensus`
 reference is inside a `#[cfg(feature = "diagnostics")]` statement or block, and
