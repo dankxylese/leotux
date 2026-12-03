@@ -124,7 +124,7 @@ with the sample's own numbers they reproduce `2026-12-03-t008b-cardcensus.md`
 §The line character for character, head and both copies, which is what makes
 the RED below unambiguous rather than a guess about the printer.
 
-## Predicted RED at this commit (tests only)
+## Predicted RED at `d75d4370` (tests only; measured result below)
 
     cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/t008d-census-report
     python -I tests/test_frame_budget.py
@@ -147,6 +147,54 @@ the RED below unambiguous rather than a guess about the printer.
   `FrameBudgetTests.report`, `tests/test_frame_budget.py:683` (its
   `assertEqual(proc.returncode, 0, ...)`), raised by the call at line 1515.
   argparse exits 2 before any report is printed.
+
+## Measured RED at `d75d4370` (orchestrator, `review-gates/t008d/red-tests-only.log`)
+
+`python -I tests/test_frame_budget.py`: **Ran 15 tests, FAILED (failures=2,
+errors=1)**; 01-12 green.
+
+- `test_14`: as predicted, `KeyError: 'census'` at `:1430`.
+- `test_15`: as predicted, argparse `unrecognized arguments: --journal-gate`
+  (exit 2) at `:683`.
+- `test_13`: **not evidence -- a setup failure.** The trace itself was refused:
+  `frame_budget.py: error: <tmp>/census-per-tick.log contains no complete FPS or
+  telemetry samples` (exit 2), from `parse_trace`'s guard at
+  `scripts/frame_budget.py:209-210` (`if not frames and not telemetry_samples`).
+  The fixture carried one card-clock line and one census block per tick and
+  nothing else, and `telemetry_samples` counts only the submit, guard, workload
+  and compare families plus `card_pieces`: the census is not among them yet,
+  which is exactly what the test exists to show -- so the trace died before a
+  census line was read.
+
+Lesson, recorded for the next fixture written here: **a fixture whose only
+lines are the series under test cannot demonstrate a missing parser.** The tool
+refuses a trace it can read nothing from, and a refusal to read is not a
+refusal of the new series. Every fixture must carry at least one sample the
+current parser already knows (`test_14`'s and `test_15`'s do: FPS, CARD_STATS
+and compare lines), so that the failure lands on the read the test is about.
+
+## Fixed at this commit (tests only): one FPS line in each of test 13's fixtures
+
+Two lines added, nothing else changed:
+
+- the per-tick fixture (3 ticks) starts with
+  `frame_line("33.3", "30.0", 3000, index=0)`;
+- the refusal fixture starts with the same line, before its first clock line.
+
+One FPS sample is the whole requirement of the guard (`frames` non-empty; a real
+trace prints that text every five seconds, so one is also the honest shape). The
+census arithmetic is untouched: ticks are counted from card-clock lines only, so
+`ticks`, `accepted`, the refusals and every median are what they were, and
+`test_14`/`test_15` are unchanged.
+
+Predicted RED now:
+
+- **test_13**: `KeyError: 'census'` at `tests/test_frame_budget.py:1270`
+  (`census = report["trace"]["census"]`) -- the trace parses (exit 0), the
+  census lines are unknown text, and the report has no block.
+- **test_14**: `KeyError: 'census'` at `:1438`.
+- **test_15**: `AssertionError: unrecognized arguments: --journal-gate` from
+  `FrameBudgetTests.report` at `:683`, called from `:1523`.
 
 ## Ambiguities in the printed format, and what the tests pin instead
 
