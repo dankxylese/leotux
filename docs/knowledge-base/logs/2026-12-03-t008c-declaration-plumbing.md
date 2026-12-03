@@ -19,10 +19,12 @@ merge). Commits, pushed to `origin`:
   `gpu_writes` outside `draw.rs` (the compile break commit 2 left in four
   submodules), the imports to match, the log's line numbers, and the ranges'
   readers.
-- this commit — the ten call sites the first compile found
+- `62840a23` — the ten call sites the first compile found
   (`draw/texback_test.rs`, `host/card_steps.rs`, `host/upcheck.rs`, and
-  `u64::from(span.pieces)` at the two plan sites). `production-ready`,
-  awaiting the gate.
+  `u64::from(span.pieces)` at the two plan sites).
+- `6feb63c6` — the fixture file's imports in one sorted group.
+- this commit — the census-key card's own over-strict rule (one `planned`
+  call), rewritten to the invariant that matters. `production-ready`.
 
 The tests commit touches one file, `victory-7900xtx/crates/victory-gpu/src/
 cardcensus.rs`; the drain commit adds `host.rs` and takes no hunk in `draw.rs` or
@@ -301,6 +303,31 @@ arguments counted: all 15 `gpu_writes` calls are 5, all six `readable` calls in
 `Step::GpuWrite` pattern is five-wide or `..`, and `readable(` in
 `indirect.rs`/`replay/hook.rs`/`texture.rs` are other functions of that name.
 
+## Gate at `6feb63c6`: it compiles, and one card was too strict
+
+The Windows build compiled and the filter ran: **17 passed, 1 failed, 0
+ignored** (`run-dirs/review-gates/t008c/gate-6feb63c6.log`). Everything the
+repairs touched is green — the four source-shape cards, the drain contract, the
+label cards.
+
+The failure was `the_census_key_is_the_span_traffic_records`, which asked
+`call_in` for **one** `planned` call and so found two. That was the card's
+mistake, not the source's: the design is one call per joined range, which is one
+in each of `card_before`'s two push loops (`host.rs:5277` in the declared
+ranges' loop, `host.rs:5326` in the looked ones). Neither call moves. The card
+now pins the invariant that actually matters:
+
+- every `cardcensus::planned(` in `host.rs` passes `shadow.span()` as its first
+  argument — read per call, the way the other scanners read a call;
+- the number of `planned` calls equals the number of `plan.ranges.push(
+  CardRange {` sites in `card_before`, so a third push without a census call is
+  a failure rather than a silently uncounted range;
+- each call's innermost block is one of those pushes' blocks, so a call that
+  counts something the plan never makes fails too.
+
+The traffic side is unchanged: two `traffic::moved(` sites, both on
+`shadow.span()`, and traffic's own `{start:#x}+{len:#x}`.
+
 ## Not pinned, and why
 
 - **`DYNAMIC_AT`.** A computed descriptor index needs a flag argument `planned`
@@ -375,8 +402,9 @@ this lane's: nothing here was built, so the only compile evidence is the
 reasoning in this note and the source contracts the tests apply.
 
 Next gate: the focused `cardcensus` filter on the Windows target — **18 passed,
-0 failed, 0 ignored**. What each of the four previously-failing cards should
-now find:
+0 failed, 0 ignored** (17/1 at `6feb63c6`, the one failure being the census-key
+card's rule, now rewritten to count the calls against the pushes). What each of
+the four previously-failing cards finds:
 
 - `the_plan_counts_every_joined_range_with_its_own_class_and_stage` —
   `host.rs:5277` (beside the declared ranges' push at 5287) and `host.rs:5326`

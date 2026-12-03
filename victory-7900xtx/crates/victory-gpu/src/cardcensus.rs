@@ -2035,17 +2035,53 @@ mod tests {
                 args[1]
             );
         }
-        // The census's own sides name it the same way.
-        for name in ["planned", "declaration"] {
-            let call = call_in(HOST, name, (0, HOST.len()));
-            let (at, args) = call.unwrap_or_else(|why| panic!("host.rs: {why}"));
+        // The census's own side names it the same way, at every call site.
+        // `planned` is made once per joined range — one call in each of
+        // `card_before`'s two push loops — so the calls are counted against
+        // the pushes: a third push without a call is a range the census never
+        // counts, and a call that is not beside a push counts what the plan
+        // does not make.
+        let (from, to) = body(HOST, "fn card_before(").expect("host.rs: no `fn card_before(`");
+        let planned = calls(HOST, "planned");
+        let pushes = occurrences(&HOST[from..to], "plan.ranges.push(CardRange {").len();
+        assert_eq!(
+            planned.len(),
+            pushes,
+            "host.rs: {} planned(...) call(s) for {pushes} joined range push(es) in card_before: \
+             one per range, beside its push",
+            planned.len()
+        );
+        let pairs = braces(&code(HOST));
+        let mut blocks: Vec<(usize, usize)> =
+            occurrences(&HOST[from..to], "plan.ranges.push(CardRange {")
+                .into_iter()
+                .filter_map(|at| innermost(&pairs, from + at))
+                .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        for (at, args) in &planned {
             assert!(
                 args[0].contains("shadow.span()"),
-                "host.rs:{}: {name} is keyed by {:?}, not the copy's span",
-                line_of(HOST, at),
+                "host.rs:{}: planned is keyed by {:?}, not the copy's span (`shadow.span()`) — \
+                 the key `traffic` records, so `F` joins this call's copy and no other",
+                line_of(HOST, *at),
                 args[0]
             );
+            assert!(
+                blocks.contains(&innermost(&pairs, *at).expect("a call is in a block")),
+                "host.rs:{}: planned does not stand in the block that pushes its joined range",
+                line_of(HOST, *at)
+            );
         }
+        // And the pre-join side: one call, keyed the same way.
+        let call = call_in(HOST, "declaration", (from, to));
+        let (at, args) = call.unwrap_or_else(|why| panic!("host.rs: {why}"));
+        assert!(
+            args[0].contains("shadow.span()"),
+            "host.rs:{}: declaration is keyed by {:?}, not the copy's span",
+            line_of(HOST, at),
+            args[0]
+        );
     }
 
     /// The body of the function whose signature starts with `signature`: from
