@@ -231,9 +231,14 @@ impl Plan {
         if ran.is_err() {
             // (The plan's own bookkeeping went: nothing of it may be claimed.)
             *state = PlanState::Failed;
-            crate::host::plan_count(3, 1);
         } else if *state == PlanState::Running {
             *state = PlanState::Done;
+        }
+        if *state == PlanState::Failed {
+            // (One a **plan**, however many of its runs panicked — `slot_runs`
+            // fails the plan too, and counting there told a two-slot plan's one
+            // failure as two.)
+            crate::host::plan_count(3, 1);
         }
         self.ended.notify_all();
     }
@@ -256,7 +261,6 @@ impl Plan {
             }));
             if ran.is_err() {
                 *lock(&self.state) = PlanState::Failed;
-                crate::host::plan_count(3, 1);
                 self.tell();
                 return;
             }
@@ -308,7 +312,6 @@ impl Plan {
             Resolved::Refused
         };
         slot.resolved.store(resolved.code(), Ordering::Release);
-        crate::host::plan_count(4, 1);
         crate::host::plan_count(resolved.code() as usize, 1);
         resolved
     }

@@ -8888,8 +8888,10 @@ pub(crate) fn plan_work(ns: u64) {
 
 /// The plan's numbers since the last frame-rate line, in BESIDE's tail
 /// (§11.5): 0 copies planned, 1 claimed, 2 refused (a declared range left),
-/// 3 failed; 4 joined at a point of use, 5 joined by the net (must be 0);
-/// 6 waits and 7 their nanoseconds; 8 runs still to do at a first join.
+/// 3 failed (**one a plan**, however many of its runs panicked); 4 joined at a
+/// point of use (a copy the walk flushed, not one the flush of all or the net
+/// reached), 5 joined by the net (must be 0); 6 waits and 7 their nanoseconds;
+/// 8 runs still to do at a first join.
 pub(crate) fn plan_count(i: usize, n: u64) {
     #[cfg(feature = "diagnostics")]
     BESIDE[11 + i].fetch_add(n, Ordering::Relaxed);
@@ -9879,7 +9881,13 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // R1–R2: the copy's whole slot is joined and its claim resolved before
         // anything of it is refreshed, declared, snapshotted or read (§10).
-        self.resolve(shadow);
+        let resolved = self.resolve(shadow);
+        // (§11.5's "joined at a use": this is the one real point of use — the
+        // flush of all and the net resolve copies no step of the walk reached,
+        // and count as joins by the net.)
+        if resolved != plan::Resolved::Absent {
+            plan_count(4, 1);
+        }
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
@@ -10262,9 +10270,22 @@ impl Batch {
             ));
         }
         if resolved == plan::Resolved::Claimed {
+            // The plan decides a copy once, and the *answer* stands: it says the
+            // plan's runs are done and nothing had moved when the first point of
+            // use asked. What the answer no longer says is that the copy's bytes
+            // are the plan's — a `copy_back_done` after the first use clears a
+            // range from the declared set, moves the epoch, and leaves the copy
+            // holding the landing's bytes, which no run of the plan took. A run
+            // queued after that first use is the copy's only refresh of them, so
+            // it is dropped only while the epoch is the slot's still (§10, R2):
+            // the same re-check the first resolve makes, made again here. (The
+            // inline path needs no such rule: `flush_one` drops the copy's
+            // `ahead` memo at its first use.)
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             let at = self.index.get(&key).copied();
-            if let (Some(at), Some(slot)) = (at, plan.slot(shadow)) {
+            if let (Some(at), Some(slot)) = (at, plan.slot(shadow))
+                && shadow.pending_epoch() == slot.pending_epoch()
+            {
                 let claim = slot.runs().clone();
                 self.refreshes[at].1.drop_claimed(&claim);
             }
