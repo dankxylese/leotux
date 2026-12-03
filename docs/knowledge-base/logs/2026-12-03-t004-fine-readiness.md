@@ -536,13 +536,17 @@ cut, `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`, `UnmapViewOfFile` on the result)
 is already exercised by `two_views_in_different_shards`, which passes under this
 Wine, so no new OS behaviour is assumed.
 
-Follow-up commit (comments only, no line of code): the two comments that
-described the failing shape said a retry "asks for the block it has just given
-back". The placement is a fresh search — the request is one granularity larger
-than the freed block, so it cannot be reused — and they now say what the
-allocator does: a retry is placed in the address space the failed attempt has
-just restored, which is why the same start comes back. Rebuilt after the edit:
-`Finished diag profile in 1m 23s`, 6 warnings, same executable path.
+Follow-up commits `6188df5e` and `36409f6c` (comments only, no line of code).
+The two comments that described the failing shape said a retry "asks for the
+block it has just given back". The placement is a fresh search — the request is
+one granularity larger than the freed block, so it cannot be reused — and they
+now say what the allocator does: a retry is placed in the address space the
+failed attempt has just restored, which is why the same start comes back. A
+self-review also tightened the start note: a view is one region's from a start
+as aligned as its own size (a 128 KiB view from a 128 KiB-aligned start would
+do), and a piece-aligned start is what serves every size this suite asks for.
+Rebuilt after each edit: `Finished diag profile in 1m 23s` and `1m 18s`, 6
+warnings, the same executable path.
 
 No production line changes: `Plan`, `Batch`, `beside`, `watch`'s guards and
 `shadow` are byte-for-byte as at `48f544fc`; every edit is in the test module.
@@ -605,10 +609,10 @@ cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windo
 cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windows-msvc -- --test-threads=1
 ```
 
-Expected at `df2b8671`: step 1 **2 passed**; step 2 **1 passed**; step 3
-**3 passed**; step 4 **569 passed, 2 failed, 43 ignored** — the two established
-descriptor runner-exposure failures and nothing else (568 at
-`full-48f544fc-skip-panic.log` plus the one new fixture test).
+Expected at `36409f6c` (code identical to `df2b8671`): step 1 **2 passed**; step
+2 **1 passed**; step 3 **3 passed**; step 4 **569 passed, 2 failed, 43
+ignored** — the two established descriptor runner-exposure failures and nothing
+else (568 at `full-48f544fc-skip-panic.log` plus the one new fixture test).
 
 Lane state: **`production-ready`** — production is as measured at `2ea9f51d`
 (the panic test's correction is test-only, and the mutation is now killed); the
