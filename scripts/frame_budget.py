@@ -74,6 +74,11 @@ CARD_COPIES_RE = re.compile(
     r"[0-9]+ ranges, (?P<pieces>[0-9]+) pieces compared on the card, "
     r"[0-9]+ of them fetched \(" + NUMBER + r" MB\)"
 )
+# The bucket the compare does not pay for is printed "not compared" in every
+# trace recorded before T008c and "no twin" in the ones after it: the label is
+# presentation and the bucket is the same one, so both spellings parse to the
+# same stored term and an older trace stays readable.
+FALLBACK_LABELS = r"(?:not compared|no twin)"
 # The card census: one head line per meter tick, then one line per copy (the
 # heaviest by declared pieces). Every count is already divided by the tick's
 # own frames; the MB and the percentages are read only as a consistency check.
@@ -85,8 +90,8 @@ CENSUS_HEAD_RE = re.compile(
     r") MB\); journal-covered " + NUMBER + r"% \((?P<covered>[0-9]+) "
     r"pieces\), fallback " + NUMBER + r"% \((?P<fallback_pieces>[0-9]+) "
     r"pieces: unknown view (?P<unknown_view>[0-9]+), unknown stage "
-    r"(?P<unknown_stage>[0-9]+), other class (?P<other_class>[0-9]+), "
-    r"not compared (?P<not_compared>[0-9]+)\); marks at most "
+    r"(?P<unknown_stage>[0-9]+), other class (?P<other_class>[0-9]+), " +
+    FALLBACK_LABELS + r" (?P<not_compared>[0-9]+)\); marks at most "
     r"(?P<marks>[0-9]+) \(compute (?P<marks_compute>[0-9]+), pixel unbounded "
     r"(?P<marks_unbounded>[0-9]+)\); the most:"
 )
@@ -98,8 +103,8 @@ CENSUS_COPY_RE = re.compile(
     r"(?P<unbounded>\+gfx)?, stages (?P<stages>[a-z?|]+), pre-join "
     r"(?P<pre_join>[0-9]+) \((?P<pre_join_group>[^)]*)\), fallback "
     r"(?P<fallback>[0-9]+) \(view (?P<unknown_view>[0-9]+), stage "
-    r"(?P<unknown_stage>[0-9]+), class (?P<other_class>[0-9]+), not compared "
-    r"(?P<not_compared>[0-9]+)\)"
+    r"(?P<unknown_stage>[0-9]+), class (?P<other_class>[0-9]+), " +
+    FALLBACK_LABELS + r" (?P<not_compared>[0-9]+)\)"
 )
 # The pre-join group is "79700 pieces: dword 27, atomic 1" or, for a copy with
 # no record, "no declarations recorded".
@@ -219,9 +224,18 @@ def summary(values, window=None, fps_values=None):
     return record
 
 
+# The head line's one term whose report name is not its group name: the line
+# says "pixel unbounded", the report calls it `marks_pixel_unbounded` (which is
+# the name the tests pin), so the accessor translates instead of the tuple.
+CENSUS_HEAD_GROUPS = {"marks_pixel_unbounded": "marks_unbounded"}
+
+
 def census_head_values(match):
     """The head line's terms, keyed as the report stores them."""
-    return {term: int(match.group(term)) for term in CENSUS_HEAD_TERMS}
+    return {
+        term: int(match.group(CENSUS_HEAD_GROUPS.get(term, term)))
+        for term in CENSUS_HEAD_TERMS
+    }
 
 
 def census_copy_values(match):

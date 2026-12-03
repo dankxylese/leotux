@@ -105,6 +105,12 @@ pays for, per key, which the declaration block cannot give (T036).
       nothing is rescaled. Each record carries "tick_samples": [1, ...], the
       meter ticks its sample drained over, measured in the trace.
 
+  The fallback's fourth bucket is printed "not compared" in every trace
+  recorded before T008c and "no twin" in the ones after it; both spellings
+  parse to the stored term `not_compared`, which names the bucket (a piece the
+  compare does not pay for) and not the wording, so an older trace stays
+  readable and a label cannot move a number.
+
   A census line is a sample only when it is one tick's drain, and the trace
   proves that by cadence: the card-clock line prints on every meter tick, so a
   census line with exactly one clock line since the previous census line
@@ -481,7 +487,7 @@ def card_passes_line(index=0):
 def census_head(copies, declarations, declared, declared_mb, compared,
                 compared_mb, covered_pieces, fallback_pieces, unknown_view,
                 unknown_stage, other_class, not_compared, marks, marks_compute,
-                marks_unbounded, index=0):
+                marks_unbounded, index=0, label="not compared"):
     """The census head line: one meter tick's totals, per frame.
 
     Every percentage and every ``MB`` here is what the host already divided by
@@ -496,14 +502,14 @@ def census_head(copies, declarations, declared, declared_mb, compared,
         "card census per frame: %d %s, %d %s, %d pieces declared (%s MB), "
         "%d compared (%s MB); journal-covered %.1f%% (%d pieces), fallback "
         "%.1f%% (%d pieces: unknown view %d, unknown stage %d, other class "
-        "%d, not compared %d); marks at most %d (compute %d, pixel unbounded "
+        "%d, %s %d); marks at most %d (compute %d, pixel unbounded "
         "%d); the most:"
         % (copies, copies_text, declarations, declarations_text, declared,
            declared_mb, compared, compared_mb,
            100.0 * covered_pieces / declared, covered_pieces,
            100.0 * fallback_pieces / declared, fallback_pieces, unknown_view,
-           unknown_stage, other_class, not_compared, marks, marks_compute,
-           marks_unbounded)
+           unknown_stage, other_class, label, not_compared, marks,
+           marks_compute, marks_unbounded)
     )
     return _plain(index, "victory_gpu::cardcensus", message)
 
@@ -511,7 +517,8 @@ def census_head(copies, declarations, declared, declared_mb, compared,
 def census_copy(key, pieces, declarations, compared, picked, covered,
                 covered_compute, covered_pixel, marks, stages, pre_join,
                 pre_join_pieces, classes, unknown_view, unknown_stage,
-                other_class, not_compared, unbounded=0, marker=False, index=0):
+                other_class, not_compared, unbounded=0, marker=False, index=0,
+                label="not compared"):
     """One copy's census line, keyed ``0x..+0x..`` as traffic prints it.
 
     ``classes`` is the pre-join class group (``"dword 27, atomic 1, none 1"``),
@@ -528,13 +535,13 @@ def census_copy(key, pieces, declarations, compared, picked, covered,
     message = (
         "  %s: %d pieces, %d %s, %d compared, %d picked, %d%% covered "
         "(cs %d/ps %d), marks<=%d%s, stages %s, pre-join %d (%s), fallback %d "
-        "(view %d, stage %d, class %d, not compared %d)%s"
+        "(view %d, stage %d, class %d, %s %d)%s"
         % (key, pieces, declarations, declarations_text, compared, picked,
            (100 * covered + pieces // 2) // pieces if pieces else 0,
            covered_compute, covered_pixel, marks,
            "+gfx" if unbounded else "", stages, pre_join, pre,
            unknown_view + unknown_stage + other_class + not_compared,
-           unknown_view, unknown_stage, other_class, not_compared,
+           unknown_view, unknown_stage, other_class, label, not_compared,
            " (VICTORY_CARD_CENSUS)" if marker else "")
     )
     return _plain(index, "victory_gpu::cardcensus", message)
@@ -1513,7 +1520,8 @@ class FrameBudgetTests(unittest.TestCase):
 
     def journal_trace(self, name, ticks=None, t_pieces=GATE_T_PIECES,
                       fetched_mb=GATE_FETCHED_MB,
-                      fetched_pieces=GATE_FETCHED_PIECES, traffic=True):
+                      fetched_pieces=GATE_FETCHED_PIECES, traffic=True,
+                      label="not compared"):
         """A trace carrying the gate's three inputs for ``CENSUS_KEY``.
 
         ``ticks`` is one dict per meter tick of the key's census numbers (see
@@ -1539,13 +1547,14 @@ class FrameBudgetTests(unittest.TestCase):
                 unknown_stage=tick["unknown_stage"],
                 other_class=tick["other_class"],
                 not_compared=tick["not_compared"], marks=tick["marks"],
-                marks_compute=tick["marks"], marks_unbounded=0, index=i))
+                marks_compute=tick["marks"], marks_unbounded=0, index=i,
+                label=label))
             lines.append(census_copy(
                 CENSUS_KEY, pieces, 1, tick["compared"], 0, tick["covered"],
                 tick["covered_compute"], tick["covered_pixel"], tick["marks"],
                 "cs", 1, pieces, "dword 1", tick["unknown_view"],
                 tick["unknown_stage"], tick["other_class"],
-                tick["not_compared"], marker=True, index=i))
+                tick["not_compared"], marker=True, index=i, label=label))
         lines.append(card_stats_line(t_pieces, index=90))
         if traffic:
             lines.append(traffic_head(index=91))
@@ -1684,6 +1693,46 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertEqual(
             [key for key in json.loads(plain.stdout)["metrics"]
              if "journal" in key], [])
+
+    # ------------------------------- 16: the fallback's label is not its name
+
+    def test_16_a_fallback_label_is_not_the_series_name(self):
+        """T008c renames the fourth fallback label; the bucket is the same one.
+
+        Before T008c the line says "not compared", after it "no twin", for the
+        piece the compare does not pay for -- fetched whole, or with no
+        "before" side to compare against. The stored term is `not_compared`
+        because it names the bucket and not the wording, so a trace recorded
+        under either spelling must parse to the same series and answer the
+        same gate: an older trace stays readable, and a label cannot move a
+        number.
+        """
+        before = self.journal_trace("census-label-old.log",
+                                    label="not compared")
+        after = self.journal_trace("census-label-new.log", label="no twin")
+        old_report = self.report(before, "--json")
+        new_report = self.report(after, "--json")
+
+        head = metric(old_report, "card.census.not_compared", PER_FRAME_SCOPE)
+        self.assertEqual(head["median"], GATE_TICK["not_compared"],
+                         "the old spelling must still carry the bucket")
+        self.assertEqual(
+            metric(new_report, "card.census.not_compared", PER_FRAME_SCOPE),
+            head, "the new spelling must land on the same stored term")
+        key_scope = census_key_scope(CENSUS_KEY)
+        self.assertEqual(
+            metric(new_report, "card.census.not_compared", key_scope),
+            metric(old_report, "card.census.not_compared", key_scope))
+        self.assertEqual(new_report["metrics"], old_report["metrics"],
+                         "a label is not a number: every series must match")
+        self.assertEqual(new_report["trace"]["census"],
+                         old_report["trace"]["census"])
+
+        old_gate = self.report(before, "--json", "--journal-gate")
+        new_gate = self.report(after, "--json", "--journal-gate")
+        self.assertEqual(new_gate["journal_gate"], old_gate["journal_gate"],
+                         "a label cannot move the journal gate")
+        self.assertEqual(old_gate["journal_gate"]["verdict"], "GO")
 
 
 if __name__ == "__main__":
