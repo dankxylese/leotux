@@ -1,7 +1,6 @@
 use super::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
-
 use victory_shader::emit::store::StoreClass;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
 use windows::core::IUnknown;
 
 fn texture(slices: u16, mips: u16, layout: D3D12_TEXTURE_LAYOUT) -> IUnknown {
