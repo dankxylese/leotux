@@ -338,9 +338,9 @@ census line cannot move a number it is not part of.
 
 ## The gate, and what to expect
 
-    python -I tests/test_frame_budget.py        # 15 tests
+    python -I tests/test_frame_budget.py        # 16 tests
 
-Expected: **Ran 15 tests, OK**. The GO fixture's report carries
+Expected: **Ran 16 tests, OK**. The GO fixture's report carries
 `journal_gate` = `{"verdict": "GO", "key": "0x88af0000+0xae00000",
 "failed": [], "samples": {"p": 79700, "t": 100000, "f": 10.0708…,
 "f_pieces_window": 10, "d": 0.98, "d_p10": 0.98, "u": 0.0125, "m": 353,
@@ -363,3 +363,63 @@ Not measured here: nothing was run. The four wiring risks a reader should
 expect the gate to settle are the census regex against the recorded sample (the
 fixture builders reproduce it character for character), the `covered = cs + ps`
 derivation, the gate's aggregation choices, and the leakage control.
+
+## Gate result at `c0c77102`: three failures, one production defect
+
+`python -I tests/test_frame_budget.py` gave **Ran 15 tests, FAILED
+(failures=3)** (`review-gates/t008d/green-test_frame_budget.log`); the other
+three gate files passed (track_run 24 OK, i18n 9 OK, ci_registration 14 OK).
+All three failed the same way, and not on an assertion:
+
+    File "scripts/frame_budget.py", line 298, in parse_trace
+        "head": census_head_values(match),
+    File "scripts/frame_budget.py", line 224, in census_head_values
+        return {term: int(match.group(term)) for term in CENSUS_HEAD_TERMS}
+    IndexError: no such group
+
+`CENSUS_HEAD_TERMS` names the report term `marks_pixel_unbounded`; the regex's
+group for that number is `marks_unbounded`, because the line says "pixel
+unbounded". The generic accessor assumed one name for both, and it was the only
+mismatch between the tuple and the groups. Fixed in the accessor, as briefed,
+with a one-entry translation table -- the term tuple and the report key are
+untouched, because `marks_pixel_unbounded` is what the tests pin and it is the
+clearer of the two names (a copy's `marks_unbounded` is the `+gfx` flag, a
+different number):
+
+    CENSUS_HEAD_GROUPS = {"marks_pixel_unbounded": "marks_unbounded"}
+
+    def census_head_values(match):
+        return {term: int(match.group(CENSUS_HEAD_GROUPS.get(term, term)))
+                for term in CENSUS_HEAD_TERMS}
+
+Lesson: a term table shared by a regex and a report is only as good as the
+guarantee that each term is also a group; nothing asserted that the two lists
+agreed, and the guard that did catch it was the accessor raising. The three
+tests did their job -- they failed as one crash instead of three silent zeros.
+
+## T008c's label change, accepted before it merges
+
+T008c renames the fourth fallback label from `not compared` to `no twin` (the
+change that makes a NO_TWIN piece countable as `U` rather than an ordinary
+skip). Both census patterns now accept either spelling through one constant:
+
+    FALLBACK_LABELS = r"(?:not compared|no twin)"
+
+so a trace recorded before T008c and one recorded after both parse, and only
+the wording moved. The stored term stays **`not_compared`**: it names the
+bucket (`Why::Whole` -- a piece the compare does not pay for, fetched whole or
+with no "before" side) and not the line's wording. Renaming it would move every
+`card.census.not_compared[...]` key and every reader of the report for a
+presentation change, and T008b's own note argues for one name per number, not
+one name per edition. A third wording would need one more alternative in
+`FALLBACK_LABELS` and nothing else; the acceptance is exact, not fuzzy, so an
+unknown label fails loudly instead of being guessed into the bucket.
+
+New test, `test_16_a_fallback_label_is_not_the_series_name`: the gate fixture
+built twice, once with each spelling, asserting the bucket's series (head and
+copy), the whole metric set, the `trace.census` block and the `journal_gate`
+answer are identical, and that the old spelling still carries its 300 pieces.
+A label change that dropped, merged or double-counted the bucket fails it, and
+so does one that renames the stored term.
+
+Expected now: `python -I tests/test_frame_budget.py` -> **Ran 16 tests, OK**.
