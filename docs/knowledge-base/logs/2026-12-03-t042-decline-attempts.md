@@ -315,10 +315,13 @@ matter: drop the `entry` read and `refused` read; make the snapshot post-open an
 |---|---|
 | `8a7773fa` | the inert contract |
 | `ba3f739a` | the seam and the ten tests (seven RED) |
-| `73b3f9f1`, `38764044` | this log |
+| `73b3f9f1`, `38764044` | this log's design/tests sections |
 | `2baf0b9b` | the orchestrator's single-bracket format fix, and §9 |
 | `4049283f` | **production**: the capture, as §10 |
-| this commit | §10-§11 of this log |
+| `cddae4c2` | §10-§11: production design and caveats |
+| `368248e5` | §12: central GREEN, mutations and full serial |
+| `d6dde159` | the asymmetric assertion and its swap-mutation coverage |
+| `df8c945e` | the final prefixed serial evidence |
 
 All on `origin/leotux-t042-decline-attempts`. Files changed by the production commit:
 `victory-7900xtx/crates/victory-gpu/src/watch.rs` only.
@@ -328,7 +331,7 @@ All on `origin/leotux-t042-decline-attempts`. Files changed by the production co
 Focused GREEN at production `4049283f`: **10/10**. Every intended RED now passes;
 all three controls remain green (`run-dirs/review-gates/t042/focused-4049283f.log`).
 
-Three detached production mutations each failed their target test and were then reverted:
+Four detached production mutations each failed their target test and were then reverted:
 
 - dropped `entry` capture: `a_reguard_between_attempts…` exits 101
   (`review-gates/t042/mutate-drop-entry.log`);
@@ -368,3 +371,17 @@ been built or launched.
 Follow-up `d6dde159` (the asymmetric assertion and this evidence) also passes the full
 prefixed serial gate at **586/3/43**, with exactly the same three established failures
 (`full-d6dde159-serial-prefixed.log`).
+
+## 13. Review complete
+
+The independent memory-model review at `368248e5` returned PASS. Its two evidence findings
+were corrected and independently re-reviewed at `df8c945e`, which also returned PASS:
+production is unchanged, the compiling post-open mutation is a real kill, the asymmetric
+assertion discriminates a site swap, and the full serial baseline holds.
+
+Non-blocking review notes are preserved: mutation logs would be more self-verifying with
+commit headers and diff excerpts (the existing logs are left unmodified); the strengthened
+fallback test requires `VICTORY_PROTECT_FALLBACK` on (the run default); the mutation count
+and this commit table are corrected in this commit. T042 is review-complete and unmerged.
+Next: build and preserve a T034 diagnostic candidate, then request the owner's separate
+runtime green light.
