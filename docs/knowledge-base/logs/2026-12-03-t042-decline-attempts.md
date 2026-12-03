@@ -51,7 +51,10 @@ The constraints the production commit must keep (they are what the tests' expect
   removed and before a refusal records `desynced`** (`:6543-6553` vs `:6569-6578`, `:6619`,
   `:6664`). So a slot is what the attempt **found**: the attempt that refuses shows
   `entry=1, refused` with `clean=true, desynced=false` still in its snapshot, and the record it
-  makes appears in the **next** attempt's read (tests 3a/3b).
+  makes appears in the **next** attempt's read (tests 3a/3b). The block the capture is of is
+  `at / BLOCK`, not `open_fault`'s `fault` argument: `came_back` calls `open(at, at + 1)`, whose
+  `fault` is `None`, and the one-block range fixes the block — so the capture is defined only for
+  that range and needs no new argument to know which block it is of.
 * **Fixed size, no allocation, no new lock, no wait, no state, no counter, no protection, no
   refresh, no resume decision.** The buffer is one `Tail` in `on_write`'s frame, filled in place
   and copied into `Terminal` (which is `Copy`); the copy is what outlives the frame, through
