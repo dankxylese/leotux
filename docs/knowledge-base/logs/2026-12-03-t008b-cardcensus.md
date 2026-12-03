@@ -94,10 +94,11 @@ mentions the call is not a call.
 with the real `card_kinds()` drain inside that block as its positive control, so
 a scanner that stops seeing the block fails instead of passing quietly.
 
-Why the call is not `late_line`'s: that function returns at
-`host.rs:2806-2817` under `VICTORY_GPU_TIMING` (and `VICTORY_LATE_WAIT=0`), so
-a drain there is silent exactly under the switches a gate run sets while the
-counters go on counting — a run-cumulative total divided by one tick's frames.
+Why the call is not `late_line`'s: its first statement is `if !late() {
+return; }`, and `late_stage()` (`host.rs:2806-2817`) answers `0` — so `late()`
+is false — whenever `VICTORY_GPU_TIMING` is set or `VICTORY_LATE_WAIT` is `0`.
+A drain there is silent exactly under the switches a gate run sets, while the
+counters go on counting: a run-cumulative total divided by one tick's frames.
 
 **Kill switch.** `crate::toggled!("VICTORY_CARD_CENSUS")` — on unless `0`,
 `VICTORY_AB`-flippable in a diagnostics build. Off, the line and its sort are
