@@ -161,7 +161,7 @@ None`, so the `u32::MAX` shape is what it exercises).
 | --- | --- |
 | `FORMAT` back to `0x4c00_0003` | `the_entry_marker_moves_with_the_store_class` |
 | `MAGIC` back to `b"VSL3"` | the same test, second assertion (the round-trip test still passes: it writes and reads with the same marker) |
-| in `encode`, after `put_views`, `views_words[3] = 0` (view 0's class -> `NONE`) — the recipe in the review section; **Windows target, orchestrator** | `an_entry_carries_the_store_class_and_sites` (`shader_cache.rs:626`): left `class: NONE`, right `class: DWORD`, `at: None` unchanged |
+| in `encode`, after `put_views`, `views_words[3] = 0` (view 0's class -> `NONE`) — the recipe in the review section; **Windows target, orchestrator** | `an_entry_carries_the_store_class_and_sites` (`shader_cache.rs:627` under the inserted line, `:626` unmutated): left `class: NONE`, right `class: DWORD`, `at: None` unchanged — measured |
 | in `put_views`, the class word written as `0` — **measured here, natively** | `views_round_trip_through_their_words` and `a_views_words_are_slot_descriptor_class_sites`; the section reads `[2, 2, 4294967295, 0, …]` with `at` untouched |
 | in `store::format_class`, `"dwordx4"` accepted as `TYPED` | `the_dword_family_is_the_only_covered_class` |
 | in `decode`, `Views::Known(views) => Some(views)` replaced by `=> Some(Vec::new())` | `an_entry_carries_the_store_class_and_sites` |
@@ -248,7 +248,7 @@ Style is not gate evidence either way.
 
 ### F2 — the coverage test derives its candidates from `Lower::buffer`
 
-`store.rs:340-382` (`lowering_store_arms`) slices the classification region
+`store.rs:340-375` (`lowering_store_arms`) slices the classification region
 into the three matches that admit an access and reads their quoted arms:
 `name.strip_prefix("buffer_atomic_")` through `Some(_) => return Err(name)`,
 the `narrow` match through `let d16`, and `let (typed, count) = match plain`
@@ -261,7 +261,7 @@ editing `store.rs`.
 
 Three checks remain beside that forward direction:
 
-- the reverse direction (`known_store_arms`, `store.rs:384-405`): every name
+- the reverse direction (`known_store_arms`, `store.rs:384-401`): every name
   the table covers still has an arm, now by exact membership rather than
   substring, so a lone removed `format_x` arm cannot hide inside
   `format_xyzw`;
@@ -270,6 +270,16 @@ Three checks remain beside that forward direction:
   `format_d16_x` hole;
 - the anchors themselves: a missing classification region panics naming the
   string it looked for, instead of passing over an empty set.
+
+**Residual scope (cosmetic, recorded).** `lowering_store_arms` reads only the
+three anchored matches inside `lower.rs:12956-13000`. A store admitted by an
+arm outside them — an earlier return, a new match, a non-literal pattern —
+would not be derived, so the coverage test would not judge it. It fails
+closed: an unnamed name is `OTHER`, and `OTHER` is never `covered()`, so the
+journal cannot wrongly clear such a store; only the census could miss its
+site. Closing it would mean asserting every `buffer_store_`/`buffer_atomic_`
+literal in the whole `fn buffer` body is in the derived set, or scanning the
+whole body — a test change, not made here.
 
 **Measured added-arm RED.** Inserted into `Lower::buffer` at `lower.rs:12995`,
 immediately after the `dwordx4` arm, and nothing else:
@@ -346,7 +356,8 @@ message:
   section is `[2, 0, 4294967295, 1, 2, 4, 8, 9, 1]`; index 3 is `DWORD` and
   becomes `0`, which is `NONE`.
 - Predicted failure: exit 101, panic at
-  `crates/victory-gpu/src/shader_cache.rs:626:9`, `assertion left == right
+  `crates/victory-gpu/src/shader_cache.rs:627:9` under the inserted line (626
+  unmutated), `assertion left == right
   failed`, left `stored_views: Some([StoredView { slot: 0, at: None, class:
   NONE, sites: 2 }, StoredView { slot: 4, at: Some(8), class: DWORD|ATOMIC,
   sites: 1 }])`, right the same with `class: DWORD`. The *only* field that
@@ -368,7 +379,7 @@ message:
     CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-gpu --lib \
         --target x86_64-pc-windows-msvc \
         an_entry_carries_the_store_class_and_sites the_entry_marker_moves_with_the_store_class
-    # the index-3 mutation above, then this alone: RED at :626, left class NONE
+    # the index-3 mutation above, then this alone: RED at :627, left class NONE
     CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-gpu --lib \
         --target x86_64-pc-windows-msvc an_entry_carries_the_store_class_and_sites
     # revert, confirm the file is clean, re-run: 1 passed
@@ -415,3 +426,33 @@ State: **review correction ready, unmerged.** Next gate: the index-3
 Windows mutation with its restore, the two new-format tests and the
 round-trip control on the Windows target, then a second independent verdict.
 T008b/c/d and every runtime/journal step still wait.
+
+## Central gates and second verdict — PASS, merged
+
+Windows-target gates at `0f81c2fb`, in the prefixed gate environment
+(`run-dirs/review-gates/gate-environment.md`; this is the vkd3d-proton prefix,
+not Wine's own `d3d12` pair):
+
+- Index-3 class mutation (`views_words[3] = 0` in `encode`) **killed** the
+  target with exactly the predicted difference: panic at
+  `shader_cache.rs:627:9`, left `class: NONE` vs right `class: DWORD`,
+  `slot`, `at: None` and `sites` unchanged
+  (`run-dirs/review-gates/t008a/index3-mutation-windows.log`).
+- Restored control: `an_entry_carries_the_store_class_and_sites`,
+  `the_entry_marker_moves_with_the_store_class` and
+  `translations_come_back_from_the_cache` → **3 passed**
+  (`restore-index3-control.log`).
+- Full prefixed serial: **565 passed, 2 failed, 43 ignored**, the two
+  failures being the established descriptor exposure pair
+  (`descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in`,
+  `descriptor::tests::a_fresh_table_holds_the_half_views_past_its_range_starts`)
+  and no new name (`full-0f81c2-serial-prefixed.log`). The third historical
+  exposure failure, `titlewrite::tests::sites_are_not_written_into_the_source_tree`,
+  passes in this environment.
+- Second independent verdict: **PASS WITH COSMETIC NOTES** — both required
+  corrections met; the only residual is this log's citation nits and the
+  derivation-scope note above.
+
+Merged into master with the T042 stack's integration rule; the lane's
+runtime/journal work (T008b/c/d) still waits and no runtime request follows
+from a census.
