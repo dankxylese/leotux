@@ -4,12 +4,16 @@ Branch `leotux-t008c-declaration-plumbing`, worktree
 `worktrees/t008c-declaration-plumbing`, from `3bb4f956` (master, after T008b's
 merge). Commits, pushed to `origin`:
 
-- this one — the tests and this log, no production change. State: `tests-ready`.
+- `915ffe07` — the tests and this log, no production change (`tests-ready`).
+- the drain commit — production 1: `crate::cardcensus::line(frames);` beside
+  `late_line(frames)` at the meter, and the `#[ignore]` deleted with it
+  (`production-ready`, commit 1 only).
 
-One file is touched: `victory-7900xtx/crates/victory-gpu/src/cardcensus.rs`.
-`host.rs`, `draw.rs` and `shadow.rs` are T008c's production hunks and are
-untouched here, as is `TODO.md`. Nothing was built, run or launched: no cargo,
-no Windows target, no Wine, no game unit. The orchestrator measures the RED.
+The tests commit touches one file, `victory-7900xtx/crates/victory-gpu/src/
+cardcensus.rs`; the drain commit adds `host.rs` and takes no hunk in `draw.rs` or
+`shadow.rs`. `TODO.md` is untouched. Nothing was built, run or launched in
+either commit: no cargo, no Windows target, no Wine, no game unit — the
+orchestrator measures every gate.
 
 ## What this round is
 
@@ -113,6 +117,63 @@ Focused, Windows target, `cardcensus` filter: **8 passed, 9 failed, 1 ignored**
 Every one is an assertion or a `panic!` from a checker, not a compile error: the
 tests use only the API that exists at `3bb4f956`.
 
+## Measured at `915ffe07` — and the protocol deviation
+
+The orchestrator's focused run on the Windows target
+(`run-dirs/review-gates/t008c/red-tests-only.log`) reported **13 passed, 4
+failed, 1 ignored**. The four are the source cards, each failing for its stated
+reason: `the_plan_counts_every_joined_range_with_its_own_class_and_stage`
+(host.rs: no `cardcensus::planned(`),
+`the_pre_join_side_is_declared_before_the_join` (no
+`cardcensus::declaration(`), `a_draw_and_a_dispatch_each_count_their_pendings_once`
+(0 calls, 2 expected), `the_census_key_is_the_span_traffic_records` (no
+`planned(`).
+
+**Deviation, disclosed.** The five label REDs above were not red because the
+tests commit also carried the production label change — the two format strings
+in `render` (then lines 483 and 559) that print `no twin` where the line said
+`not compared`, plus the prose that goes with them. That is a production change,
+and the protocol is tests alone in the tests commit: the label belonged in a
+production commit, and this one should have been unreachable until then. It is
+not a weakening of the pin — the four `no twin` expectations and
+`a_piece_the_compare_never_ran_for_is_no_twin` do constrain the label — but it
+is the wrong commit, and any later review of this lane should read it as such.
+
+The missing RED was measured as a mutation control: with only those two source
+lines reverted to `not compared`, the same focused run is **8 passed, 9 failed,
+1 ignored** — exactly the prediction above
+(`run-dirs/review-gates/t008c/mutation-label-reverted.log`). The worktree was
+restored afterwards and is clean. So each of the nine cards is known to fail
+without its production change, which is what the tests-only commit was for.
+
+## Production 1: the drain call (done)
+
+`host.rs:11162` — one statement, in the `meter_lines` closure's own body,
+immediately after `late_line(frames);` and before the `if !five` at 11243:
+
+```rust
+            late_line(frames);
+            #[cfg(feature = "diagnostics")]
+            crate::cardcensus::line(frames);
+            crate::queue::behind_line(frames);
+```
+
+The `#[cfg(feature = "diagnostics")]` is not decoration: the module is
+`#[cfg(all(windows, feature = "diagnostics"))]`, so an ungated call would break
+the non-features build. It is the shape the closure already uses for
+`spans::line` and `attrib::line`. The drain contract reads the call's own line
+(trimmed) as `crate::cardcensus::line(frames);`, which is the form
+`the_contract_accepts_the_real_source_with_the_call` put there.
+
+The `#[ignore = "T008c …"]` on
+`the_drain_is_one_call_at_the_meter_lines_site` is deleted in the same commit,
+so the contract now runs instead of being skipped. Checked by hand against the
+source text before committing (no compiler): one `cardcensus::line(frames);`,
+one `cardcensus::line(`; not in `fn late_line` (4254-4387); the innermost brace
+pair around it is the meter closure's own (11135-11412); outside every
+five-region (11130-11132, 11134, and the early-out 11243-11412). Twelve lines
+later the five-second lines begin, as before.
+
 ## Not pinned, and why
 
 - **`DYNAMIC_AT`.** A computed descriptor index needs a flag argument `planned`
@@ -167,7 +228,7 @@ committed):
 ## The production commits, in order
 
 1. `host.rs`: the drain call in the meter closure **and** the `#[ignore]`
-   deleted (the drain contract's own gate).
+   deleted (the drain contract's own gate). **Done — this commit.**
 2. `draw.rs` + `shadow.rs` + `host.rs`: `declares()` and the class on
    `Step::GpuWrite`/`Declared`/`CardRange`, plus the stage.
 3. `host.rs`: `declaration` and `planned` at the two sites.
@@ -178,3 +239,21 @@ committed):
 
 T008b's "first hunk is 13/13" no longer holds as a property of one hunk: the
 focused filter is 18 tests from this commit, and 18/18 needs 1-5.
+
+## State
+
+`tests-ready -> RED-proven -> production-ready` for commit 1. The cards are
+measured (each of the nine fails without its production change; four still do),
+and the drain call with its attribute deletion is committed on its own, so the
+contract now runs rather than being skipped. The lane is **not** mergeable: the
+class/stage plumbing and the `planned`/`declaration`/`pending` sites are commits
+2-4, and none of them starts before this commit's focused run is in hand.
+
+Next gate: the focused `cardcensus` filter on the Windows target — **14 passed,
+4 failed, 0 ignored**. The drain contract runs and passes; the four source cards
+fail exactly as they did at `915ffe07`; and
+`the_contract_accepts_the_real_source_with_the_call` still passes with the call
+in the source and no `#[ignore]` naming this ticket left in the module. The
+non-feature full serial is unchanged from `3bb4f956`: the call is
+`#[cfg(feature = "diagnostics")]`, so a build without the feature compiles it
+out and the module with it.

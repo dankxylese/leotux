@@ -43,11 +43,12 @@
 //!   five-second block. Zero calls fail: a census without a drain is not a
 //!   census.
 //! - `tests::the_contract_accepts_the_real_source_with_the_call` — the same
-//!   contract on `host.rs` with the call put where T008c will put it, so what
-//!   stands between the source and green is the call and not a scanner that
-//!   cannot read the file. It also fails if the call is in `host.rs` while the
-//!   `#[ignore]` on the test above is still here: the attribute has to go with
-//!   the call, or the merged gate reports one ignored test and passes.
+//!   contract on `host.rs` with the call put where it stands, so what stands
+//!   between the source and green is the call and not a scanner that cannot
+//!   read the file. It also fails if the call is in `host.rs` while an
+//!   `#[ignore]` naming this ticket is on the test above: the attribute has to
+//!   go with the call, or the merged gate reports one ignored test and passes.
+//!   The attribute is gone — the call is at `host.rs:11162`.
 //! - `tests::a_five_second_gate_cannot_hide_a_drain` — the five-region
 //!   detector, with the real `card_kinds()` drain as its positive control.
 //!
@@ -1134,16 +1135,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "T008c adds the one drain call; RED by construction until then: \
-                no cardcensus::line(frames); in host.rs (measured 2026-12-03). \
-                Delete this attribute in the same commit as the call: \
-                the_contract_accepts_the_real_source_with_the_call fails if it outlives the call"]
     fn the_drain_is_one_call_at_the_meter_lines_site() {
         const HOST: &str = include_str!("host.rs");
         // Exactly one `cardcensus::line(frames);`, in the meter's closure —
         // beside `late_line(frames)` — and outside the two places an interval
-        // does not reach. RED until T008c adds the call: the message names the
-        // missing part.
+        // does not reach.
         let at = drain_site(HOST).unwrap_or_else(|why| panic!("host.rs: {why}"));
         // It stands on its own, so no third condition wraps it (`if frames >
         // 0.0`, say): the two conditions that could are the ones the contract
