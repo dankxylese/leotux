@@ -1233,7 +1233,12 @@ class FrameBudgetTests(unittest.TestCase):
             (3000, 2900, 2800, 100, 353),
             (2000, 1900, 1800, 100, 353),
         ]
-        lines = []
+        # A trace with no sample the tool already reads is refused as
+        # unreadable before any census line is looked at (parse_trace's own
+        # guard: no FPS and no telemetry). The census is not a series it knows
+        # yet, which is the whole point of this test, so one FPS line -- what a
+        # real trace carries every five seconds -- is supplied explicitly.
+        lines = [frame_line("33.3", "30.0", 3000, index=0)]
         for i, (pieces, compared, covered, view, marks) in enumerate(ticks):
             # The tick's own marker: the card clock prints on every meter tick.
             lines.append(clock_line("33.3", 50, "20.0", index=i))
@@ -1344,7 +1349,10 @@ class FrameBudgetTests(unittest.TestCase):
                 0, "cs", 1, compared, "dword 1", 0, 0, 0, 0, index=index))
             return out
 
-        lines = [clock_line("33.3", 50, "20.0", index=0)]
+        # One FPS line, for the same reason as above: the tool refuses a trace
+        # it can read nothing from, and the census is not yet something it reads.
+        lines = [frame_line("33.3", "30.0", 3000, index=0),
+                 clock_line("33.3", 50, "20.0", index=0)]
         lines.extend(block(0, 1000))
         lines.extend(block(0, 999999))
         lines.append(clock_line("33.3", 50, "20.0", index=1))
