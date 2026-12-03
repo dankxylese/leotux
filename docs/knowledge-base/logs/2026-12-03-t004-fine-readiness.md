@@ -1386,3 +1386,20 @@ full serial and the ordering test that becomes meaningful with real spans.
 
 The revert is test-only; no production line changes. The lane's gate at
 `cc8e9edd` is the full serial (expected 573/2/43).
+
+## Third verdict's cosmetics (orchestrator)
+
+- C1: the flush-ordering fixture's doc now says its spans are outside the copy,
+  so the deadline arms the journal hazard without exercising it until the
+  bed-realism follow-up; the resolve call site stays pinned.
+- C2: `pending_epoch`'s doc no longer says production does not read it
+  (`Plan::of` and `Batch::resolve` do).
+- C3: `mod plan;`'s stale `#[allow(dead_code)]` removed; the warning set is
+  unchanged (the same six) and the full serial is 573/2/43.
+- C4: the writing-side epoch-bump mutation is now measured: removing the bump
+  in `writing`'s uncarded path kills
+  `shadow::epoch_tests::the_epoch_moves_for_a_new_range_and_not_for_a_held_one`
+  at `shadow.rs:8946` with "declaring a range did not move the epoch"
+  (`run-dirs/review-gates/t004/epoch-writing-mutation2.log`). The first attempt
+  removed the carded branch's bump, which the test does not exercise — recorded
+  so the mutation note names the right site.

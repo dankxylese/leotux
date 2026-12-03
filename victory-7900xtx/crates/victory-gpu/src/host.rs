@@ -4401,7 +4401,6 @@ mod place;
 /// `victory-plan` thread ([`beside::spawn_plan`]), resolved at each point of
 /// use by [`Batch::resolve`] and at the end of the walk by
 /// [`Batch::resolve_all`].
-#[allow(dead_code)]
 mod plan;
 pub(crate) mod rec;
 mod send;
@@ -13542,6 +13541,12 @@ mod refresh_tests {
     /// (`watch::writes`), so a resolution inside the guard waits for a lock the
     /// same thread holds. The flush is given a deadline: the wrong order never
     /// comes back, and today's code comes back with the plan unresolved.
+    ///
+    /// (This fixture's spans are `(0, 2 * PAGE)` — outside the copy — so
+    /// `Shadow::update` returns before it asks the journal: the deadline arms
+    /// the hazard but does not exercise it, and only the resolve call site is
+    /// pinned (its `plan.state() == Done` assertion kills removing
+    /// `resolve_planned`). The spans move with the bed-realism follow-up.)
     #[test]
     fn a_flush_resolves_planned_copies_before_it_reads_the_journal() {
         let region = title(4 * PAGE, true);

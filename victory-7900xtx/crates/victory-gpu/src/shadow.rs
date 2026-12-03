@@ -121,8 +121,9 @@ pub(crate) struct Shadow {
     /// The generation of `pending`'s set: bumped under `pending`'s lock, and
     /// only when the set actually changes, so that what a refresh run saw of
     /// the set can be told from what a later point of use would find
-    /// (`t003-refresh-readiness.md` §4 and §10, R2). Nothing in production
-    /// reads it yet; a plan records it and a claim is refused when it moved.
+    /// (`t003-refresh-readiness.md` §4 and §10, R2). A plan records it
+    /// ([`plan::Plan::of`]) and [`crate::host::Batch::resolve`] acts on a claim
+    /// only while it is the slot's still.
     pending_epoch: AtomicU32,
     /// With `VICTORY_WC_NO_BACK=1`: ranges shaders wrote and that were not
     /// copied back ([`crate::wc::no_back`]): title memory there is older
