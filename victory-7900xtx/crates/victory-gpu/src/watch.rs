@@ -10080,8 +10080,22 @@ mod tests {
     /// first block's address and the pair's second block at an address of its
     /// own.
     fn two_views_of_one_page_one_region() -> (Views, usize, usize) {
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
-        let (section, base) = one_view(PAIR_BLOCKS * BLOCK);
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        // (Mapped here rather than through `one_view`: that helper disarms the
+        // test seams, and the fixtures call this one with a seam armed — the
+        // same reason `two_views_of_one_page` maps its own.)
+        // SAFETY: a fresh pagefile section, mapped once; the views keep the
+        // section alive and the handle is closed with them.
+        let (section, base) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (PAIR_BLOCKS * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let base = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAIR_BLOCKS * BLOCK).Value as usize;
+            assert_ne!(base, 0);
+            forget_test_range(base, PAIR_BLOCKS * BLOCK);
+            crate::inplace::title_memory_view(base, PAIR_BLOCKS * BLOCK, section as usize, 0);
+            (section as usize, base)
+        };
         let first = base / BLOCK;
         // (The draw's second block opens the next region only where the first
         // is a region's last: the pair moves one on, and the seven after it are

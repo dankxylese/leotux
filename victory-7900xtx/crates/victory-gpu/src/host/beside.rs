@@ -124,13 +124,15 @@ fn started() -> bool {
     *STARTED.get_or_init(|| std::thread::Builder::new().name("victory-beside".into()).spawn(serve).is_ok())
 }
 
-/// The plan worker's queue: one deep, and a plan is outstanding from the spawn
-/// until its worker has run it — including the one popped and running, which an
-/// empty queue would not show (`t003-refresh-readiness.md` §11.1).
+/// The plan worker's queue: one deep, and `there` counts what is **in** it, for
+/// `spin` — the worker takes a plan out before it runs it, so a plan that is
+/// running is not counted here. What §11.1 asks for ("no plan outstanding,
+/// including the one popped") is read from `LAST`'s state in `spawn_plan`, which
+/// sees the running one.
 struct Planned {
     jobs: Mutex<VecDeque<Arc<super::plan::Plan>>>,
     more: Condvar,
-    /// How many, for [`spin`].
+    /// How many are queued, not popped: for [`spin`].
     there: AtomicUsize,
 }
 
