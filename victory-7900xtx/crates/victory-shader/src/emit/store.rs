@@ -310,20 +310,79 @@ mod tests {
         &LOWER[from..to]
     }
 
-    /// Every name `Lower::buffer` admits as a buffer store, composed the way
-    /// it composes them: the dword widths, the format widths (plain and d16),
-    /// the byte/short pair, and the atomics.
-    fn accepted_store_names() -> Vec<String> {
+    /// `text` from `start` up to the next `end`, panicking with the anchor
+    /// that went missing: a lowering rewritten around these markers fails
+    /// loudly rather than leaving a test that reads nothing.
+    fn slice(text: &'static str, start: &str, end: &str) -> &'static str {
+        let from = text
+            .find(start)
+            .unwrap_or_else(|| panic!("the lowering no longer holds {start:?}"));
+        let rest = &text[from..];
+        let to = rest
+            .find(end)
+            .unwrap_or_else(|| panic!("the lowering no longer holds {end:?} after {start:?}"));
+        &rest[..to]
+    }
+
+    /// Every store name `Lower::buffer` admits, read off its own match arms
+    /// rather than listed here: the atomics, the byte/short narrow pair, and
+    /// the `(typed, count)` widths composed with the `buffer_store_` prefix
+    /// the lowering strips them from.
+    ///
+    /// The point is the direction: an arm added to the lowering appears in
+    /// this set without anyone editing this file, and `store_class` must
+    /// classify it. A list written here would stay silent about it.
+    fn lowering_store_arms() -> Vec<String> {
+        let region = lower_classification();
+        // `name.strip_prefix("buffer_atomic_")` … `Some(_) => return Err`.
+        let atomics = slice(
+            region,
+            "name.strip_prefix(\"buffer_atomic_\")",
+            "Some(_) => return Err(name),",
+        );
+        // `let narrow = match name { "buffer_load_ubyte" | "buffer_store_byte" …`
+        let narrow = slice(region, "let narrow = match name {", "let d16 =");
+        // `let (typed, count) = match plain` … the widths it admits.
+        let widths = slice(region, "let (typed, count) = match plain", "_ => return Err(name),");
+
+        let mut names = Vec::new();
+        // The atomic region opens with its own prefix literal; the rest are
+        // the operations.
+        for op in quoted(atomics).into_iter().skip(1) {
+            names.push(format!("buffer_atomic_{op}"));
+        }
+        for name in quoted(narrow) {
+            if name.starts_with("buffer_store_") {
+                names.push(name.to_owned());
+            }
+        }
+        assert!(
+            quoted(widths).contains(&"buffer_store_"),
+            "the lowering no longer composes a store from the widths below"
+        );
+        for width in quoted(widths) {
+            // The three strip prefixes end in `_`; a width never does.
+            if !width.ends_with('_') {
+                names.push(format!("buffer_store_{width}"));
+            }
+        }
+        names
+    }
+
+    /// The names the class table is expected to cover, composed the way the
+    /// lowering composes them: its literal arms, so no `_format_d16_`
+    /// spelling here (the lowering strips that prefix; the d16 pair is
+    /// composed in the test instead). This is the *reverse* direction only:
+    /// it catches an arm deleted from the lowering, which a set derived from
+    /// those arms cannot see. What the lowering accepts is
+    /// [`lowering_store_arms`]'s answer, not this list.
+    fn known_store_arms() -> Vec<String> {
         let mut names = Vec::new();
         for width in ["dword", "dwordx2", "dwordx3", "dwordx4"] {
             names.push(format!("buffer_store_{width}"));
         }
         for format in ["format_x", "format_xy", "format_xyz", "format_xyzw"] {
             names.push(format!("buffer_store_{format}"));
-            names.push(format!(
-                "buffer_store_{}",
-                format.replace("format_", "format_d16_")
-            ));
         }
         for narrow in ["byte", "short"] {
             names.push(format!("buffer_store_{narrow}"));
@@ -336,15 +395,21 @@ mod tests {
         names
     }
 
-    /// Every store `Lower::buffer` accepts is classified, and every name in
-    /// its classification is still an arm of the lowering. A rule added
-    /// there (a new width, a new atomic) leaves this RED rather than a
-    /// census that silently calls the new store `OTHER`.
+    /// Every store `Lower::buffer` accepts is classified, and every name the
+    /// classification claims is still an arm of the lowering.
+    ///
+    /// The accepted set is read off the lowering's arms, so an arm added
+    /// there — a width, a narrow spelling, an atomic — reaches
+    /// `store_class` without this file changing, and an unclassifiable one
+    /// (a new width it does not name) leaves this RED rather than a census
+    /// that silently calls the new store `OTHER`. The d16 spelling the
+    /// lowering strips before its own match is composed here as well, and
+    /// must carry the plain spelling's class.
     #[test]
     fn every_accepted_store_name_is_classified() {
-        let found = quoted(lower_classification());
-        for name in accepted_store_names() {
-            let class = store_class(&name).unwrap_or_else(|| {
+        let accepted = lowering_store_arms();
+        for name in &accepted {
+            let class = store_class(name).unwrap_or_else(|| {
                 panic!("{name} is accepted by Lower::buffer and not classified")
             });
             assert_ne!(
@@ -352,16 +417,27 @@ mod tests {
                 StoreClass::OTHER,
                 "{name} is accepted and must have a class"
             );
-            // The lowering composes the name from a suffix (or its narrow
-            // match, or the atomic operation); each must still be there.
-            let composed = if let Some(suffix) = name.strip_prefix("buffer_store_") {
-                let suffix = suffix.replace("format_d16_", "format_");
-                found.contains(&suffix.as_str()) || found.contains(&name.as_str())
-            } else {
-                let op = name.strip_prefix("buffer_atomic_").expect("atomic");
-                found.contains(&op)
-            };
-            assert!(composed, "{name}'s arm is gone from Lower::buffer");
+        }
+        // The reverse direction: a name the table covers must still have an
+        // arm behind it. Exact membership, not a substring: `format_x` is
+        // not an arm just because `format_xyzw` is.
+        for name in known_store_arms() {
+            assert!(
+                accepted.contains(&name),
+                "{name}'s arm is gone from Lower::buffer"
+            );
+        }
+        // The `_format_d16_` spelling the lowering strips: both spellings
+        // are one class, and neither may be `OTHER`.
+        for name in accepted
+            .iter()
+            .filter(|name| name.starts_with("buffer_store_format_"))
+        {
+            let d16 = name.replace("format_", "format_d16_");
+            let class =
+                store_class(&d16).unwrap_or_else(|| panic!("{d16} is accepted and not classified"));
+            assert_ne!(class, StoreClass::OTHER, "{d16} must have a class");
+            assert_eq!(Some(class), store_class(name), "{d16} and {name}");
         }
     }
 
@@ -473,6 +549,50 @@ mod tests {
             view(0, Some(4), StoreClass::DWORD, 1),
         ]);
         assert_eq!(full[0].sites, u16::MAX);
+    }
+
+    /// The words a view takes, in order: slot, the descriptor's dword, the
+    /// class bits, the sites. The class is the *third* word of a view —
+    /// index 3 of a section, where index 2 is the `at` word — so a
+    /// corruption control on the class must zero index 3, and zeroing it
+    /// reads back as `NONE` with every other field where it was.
+    #[test]
+    fn a_views_words_are_slot_descriptor_class_sites() {
+        let mut words = Vec::new();
+        put_views(
+            &Views::Known(vec![
+                view(2, None, StoreClass::DWORD, 1),
+                view(4, Some(8), StoreClass::DWORD.or(StoreClass::ATOMIC), 2),
+            ]),
+            &mut words,
+        );
+        assert_eq!(
+            words,
+            [
+                2,
+                2,
+                u32::MAX,
+                u32::from(StoreClass::DWORD.bits()),
+                1,
+                4,
+                8,
+                u32::from(StoreClass::DWORD.or(StoreClass::ATOMIC).bits()),
+                2,
+            ],
+            "count, then (slot, at, class, sites) a view"
+        );
+        // Index 3, not 2: view 0's class word.
+        let mut zeroed = words.clone();
+        zeroed[3] = 0;
+        let mut section = zeroed.as_slice();
+        assert_eq!(
+            take_views(&mut section),
+            Some(Views::Known(vec![
+                view(2, None, StoreClass::NONE, 1),
+                view(4, Some(8), StoreClass::DWORD.or(StoreClass::ATOMIC), 2),
+            ]))
+        );
+        assert!(section.is_empty(), "the section took exactly its words");
     }
 
     /// The section a cache entry will hold reads back exactly, both shapes,
