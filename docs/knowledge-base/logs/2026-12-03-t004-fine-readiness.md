@@ -1362,3 +1362,27 @@ not edited.
 
 The first verdict's substantive finding is closed; a second independent verdict
 and the merged-master gate follow.
+
+## The bed-realism audit is reverted (orchestrator, measured)
+
+The second verdict's address-space finding was fixed for the second-use test
+(`f9e6f2f9`), and the audit commit `f843cbb9` then put the other plan-bed tests
+into their copies' spans too. At HEAD that made the full serial red with a new
+name: `shadow::sparse_walk_tests::a_refresh_through_the_journal_visits_only_blocks_written_since_the_take`,
+which passes alone and fails in suite order at `watch.rs`'s armed-asks check:
+"the note at page 300 of the span ... its block's summary says 0 and the note
+28". The bed's now-real refreshes leave journal notes that the later sparse
+walk's armed spans cover without a summary.
+
+Three fixes were measured and none cleared it: clearing journal notes at
+`forget_test_range` (allocation), a probe making `summarised()` default true
+under `cfg(test)`, and a `forget_notes` helper called on the sparse test's armed
+span before arming. The collision's exact writer was not identified before the
+session's stop. `f843cbb9` is therefore reverted (`cc8e9edd`) to keep the lane
+green and the substantive guard fix mergeable; the bed realism is a follow-up:
+put the plan-bed tests in their copies' spans AND resolve the cross-test journal
+note collision (a test-only isolation fix in the watch helpers), then re-run the
+full serial and the ordering test that becomes meaningful with real spans.
+
+The revert is test-only; no production line changes. The lane's gate at
+`cc8e9edd` is the full serial (expected 573/2/43).
