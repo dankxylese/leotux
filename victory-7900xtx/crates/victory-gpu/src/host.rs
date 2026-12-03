@@ -1446,6 +1446,26 @@ mod tests {
             (0x1800, 0x3000, StoreClass::DWORD, Some(false)),
         ]);
         assert_eq!(joined[0].3, None, "{joined:?}");
+        // The same extent declared with a class and without one, in both
+        // orders: `NONE` is the identity of `or`, so a union that let it be
+        // swallowed would book bytes nothing named as covered by the class
+        // beside it.
+        for (first, second) in [
+            (StoreClass::DWORD, StoreClass::NONE),
+            (StoreClass::NONE, StoreClass::DWORD),
+        ] {
+            let joined = super::joined_ranges(&[
+                (0x1000, 0x2000, first, Some(true)),
+                (0x1000, 0x2000, second, Some(true)),
+            ]);
+            assert_eq!(joined.len(), 1, "{joined:?}");
+            assert_eq!(
+                joined[0].2,
+                StoreClass::NONE,
+                "an unclassed declaration of the same bytes keeps the extent unclassed: {joined:?}"
+            );
+            assert!(!joined[0].2.covered(), "{joined:?}");
+        }
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
@@ -3300,6 +3320,13 @@ fn ends(ranges: &[(usize, usize, StoreClass, Option<bool>)]) -> Vec<(usize, usiz
 /// of the classes that declared it, and the one stage they agree on — two that
 /// disagree leave it unnameable (`None`), which keeps a covered piece from being
 /// claimed for a range no single stage declared.
+///
+/// `StoreClass::NONE` is absorbing, not the identity `or` treats it as: it says
+/// no class names that declaration's view, and a union that let it be swallowed
+/// by the class beside it would book bytes nothing named as covered by that
+/// class — `NONE | DWORD = DWORD`, and a journal would have to write bytes it
+/// cannot account for. So an extent declared once with a class and once without
+/// is `NONE`: unknown view, not covered.
 fn joined_ranges(
     ranges: &[(usize, usize, StoreClass, Option<bool>)],
 ) -> Vec<(usize, usize, StoreClass, Option<bool>)> {
@@ -3310,7 +3337,11 @@ fn joined_ranges(
         match spans.last_mut() {
             Some(last) if from <= last.1 => {
                 last.1 = last.1.max(to);
-                last.2 = last.2.or(class);
+                last.2 = if last.2.bits() == 0 || class.bits() == 0 {
+                    StoreClass::NONE
+                } else {
+                    last.2.or(class)
+                };
                 last.3 = if last.3 == stage { stage } else { None };
             }
             _ => spans.push((from, to, class, stage)),

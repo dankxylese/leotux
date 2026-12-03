@@ -25,9 +25,12 @@ merge). Commits, pushed to `origin`:
 - `6feb63c6` — the fixture file's imports in one sorted group.
 - `935785df` — the census-key card's own over-strict rule (one `planned`
   call), rewritten to the invariant that matters.
-- this commit — the verifier's S1 (the list's dedupe key now carries the class
-  and the stage), C1-C6, and two host tests that drive the seam.
-  `production-ready`, awaiting the verdict gate.
+- `98f7823f`, `209837bd` — the verifier's S1 (the list's dedupe key now carries
+  the class and the stage), C1-C6, and two host tests that drive the seam; then
+  the monotonicity correction the second verdict asked for.
+- this commit — V1: `StoreClass::NONE` absorbing in the join, the
+  identical-extent test in both orders, the `D` consequence in the module doc
+  and here, and N1-N5. `production-ready`, awaiting the verdict gate.
 
 The tests commit touches one file, `victory-7900xtx/crates/victory-gpu/src/
 cardcensus.rs`; the drain commit adds `host.rs` and takes no hunk in `draw.rs` or
@@ -322,9 +325,10 @@ now pins the invariant that actually matters:
 
 - every `cardcensus::planned(` in `host.rs` passes `shadow.span()` as its first
   argument — read per call, the way the other scanners read a call;
-- the number of `planned` calls equals the number of `plan.ranges.push(
-  CardRange {` sites in `card_before`, so a third push without a census call is
-  a failure rather than a silently uncounted range;
+- the number of `planned` calls equals the number of `plan.ranges.push(` sites
+  in the file — a push is read structurally, and counted file-wide, so a third
+  push, inside `card_before` or not, is a failure rather than a silently
+  uncounted range;
 - each call's innermost block is one of those pushes' blocks, so a call that
   counts something the plan never makes fails too.
 
@@ -339,7 +343,7 @@ default, so inside one list segment the first declaration of an extent won: a
 second one through another view or class never became a `Step::GpuWrite`, and
 the join OR-unioned a subset — `DWORD` first and `ATOMIC` later left the class
 `DWORD`, `covered` true, and pieces no journal writes counted as covered. The
-The key now carries the class's bits and the stage (`new_step`, `stage_of`), the
+key now carries the class's bits and the stage (`new_step`, `stage_of`), the
 same encoding `declared_writes` uses, so an identical redeclaration still
 collapses and a different class is its own step. The claim in
 `declared_writes`' comment is true at both layers now.
@@ -347,9 +351,14 @@ collapses and a different class is its own step. The claim in
 The stage in the key has a second effect, and it is the same direction: one
 extent declared by a compute command and by a pixel one is now two steps, and
 the join drops the stage to `None` — `unknown stage`, not covered — where the
-old key let whichever came first name it. So this can only lower claimed
-coverage, never raise it: a copy whose ranges are written from both kinds of
-stage loses `D` for them, and `U` picks the pieces up.
+old key let whichever came first name it. A copy whose ranges are written from
+both kinds of stage loses `D` for them, and `U` picks the pieces up.
+
+That is true of the *stage* and of any class with bits. It was **not** true of
+`StoreClass::NONE`, whose bits are `0` — and the next verdict found it (V1,
+below): the key change could raise the claim when the unclassed declaration
+came second. The absorbing rule in `joined_ranges` restores the monotonicity;
+what follows records it.
 
 Two host tests drive the seam without a card:
 
@@ -409,6 +418,44 @@ reads `sites` from blanked code, so the word in a comment no longer satisfies
 it. Each still fails on a real omission — a push without a `planned`, a
 `planned` off its push's block, a declaration in the join's loop, a `bind` that
 sums nothing.
+
+## Second verdict at `209837bd`: V1, the union's identity
+
+**V1, fixed.** `StoreClass::NONE` is `0` — the identity of the `or` the join
+used — so `NONE | DWORD = DWORD`. An extent declared once by a classed view and
+once by one whose class the translation could not name joined to `DWORD`,
+`covered` was true, and pieces nothing named were booked as journal-covered.
+Before S1's key change the extent dedupe usually hid it (the first step won, so
+`NONE` stayed `NONE`); with both steps kept the order decided, and `NONE`
+second *raised* the claim — so 8b's "can only lower claimed coverage" was
+wrong for `NONE`, and the corrected paragraph above says so.
+
+`joined_ranges` keeps `NONE` absorbing now: a union that holds it is `NONE`,
+either order, and the extent is `unknown view`, not covered.
+
+**The test.** `host::tests::a_range_s_class_is_the_union_of_its_declarations`
+gains the identical-extent case, in both orders — `(DWORD, NONE)` and
+`(NONE, DWORD)` on `0x1000..0x2000`, expecting one range, class `NONE`, not
+covered. **Before the fix both fail at the class**: `last.2.or(class)` gave
+`DWORD` whichever side held `NONE`, so the "unclassed declaration keeps the
+extent unclassed" assertion fires in both orders.
+
+**The consequence, and it is the fail-closed one.** An extent the class cannot
+name is now `unknown view` however else it was declared, and one declared from
+both a compute and a pixel command is `unknown stage`. Between the key change
+and this fix, `D` drops for the placed and planned-copy extents — the
+`NONE`/`None` steps from `readable`'s heap, selected, listed and sampled sites
+and from `execute_indirect`, `card_steps`, `place` and `memory` — for a reason
+that is not the dword share: those declarations are now seen at all. T008d's
+gate must read the first run's `D` against that, and the module doc says the
+same (`draw.rs`'s `declares` doc now says the absorb is about the extent, not
+the declaration).
+
+**N1-N5.** "The The" removed; the closing state's claim about the two
+`CardRange` fields replaced with what the tree carries (C1); the census-key
+card's bullets now describe the file-wide, structural push count (C6); the
+identical-extent case added (N4); the `D` consequence recorded in the module doc
+and here (N5).
 
 ## Not pinned, and why
 
@@ -506,6 +553,10 @@ the four previously-failing cards finds:
 and `fn late_line` is 4367-4500.)
 
 The non-feature full serial is unchanged from `3bb4f956`: every `cardcensus`
-reference is inside a `#[cfg(feature = "diagnostics")]` statement or block, and
-the two new fields production carries (`CardRange::class`, `::compute`) are
-inert and allowed dead there.
+reference is inside a `#[cfg(feature = "diagnostics")]` statement or block;
+`State::sites` and `Deferred::declared` are `cfg`-gated fields (both types
+derive `Default`, as `State::user` already relies on); and what a production
+build carries without them is inert — `Step::GpuWrite` and `Declared` hold a
+`StoreClass` (T008a's) and an `Option<bool>`, `State::stage` is read by the
+declaration path, and `CardRange` carries neither of the two census fields
+(C1 dropped them).

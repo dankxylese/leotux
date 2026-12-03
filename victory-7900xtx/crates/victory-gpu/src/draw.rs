@@ -4989,7 +4989,10 @@ pub(crate) fn narrow_declarations() -> bool {
 /// not one of them, else the store class of the stores that name it — the
 /// union of them, since a journal must write what any of them stores — and
 /// `Some(StoreClass::NONE)` when it cannot tell, which the census counts as
-/// an unknown view and never as dword.
+/// an unknown view and never as dword. That holds for the whole extent, not
+/// just this declaration: the join in `host.rs` keeps `NONE` absorbing, so a
+/// range this hands over without a class is `unknown view` however else the
+/// same bytes were declared.
 ///
 /// A view within a descriptor's eight dwords of one the code stores through
 /// counts as stored through: the translation names a store's descriptor by

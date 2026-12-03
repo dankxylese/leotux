@@ -114,6 +114,17 @@
 //! reads as whatever its class says, and §2.3's term has no count. The stage a
 //! table view declares with is `draw.rs`'s, carried to the joined range.
 //!
+//! What the plumbing does to `D` itself, in the fail-closed direction and
+//! visible on the first run: an extent declared once by a classed view and once
+//! by one the translation could not name is `unknown view` — the join keeps
+//! `StoreClass::NONE` absorbing, since `or`'s identity would otherwise let the
+//! classed declaration speak for bytes nothing named — and an extent declared
+//! from both a compute command and a pixel one is `unknown stage`. Both entered
+//! the counts only when the list's dedupe started keying on the class and the
+//! stage, so `D` drops for the placed and planned-copy extents this ticket
+//! begins to see, for a reason that is not the dword share at all. §5's gate
+//! must read the first run's numbers with that in mind.
+//!
 //! What `marks` does not cover, and so what makes it a floor rather than a
 //! ceiling for the copies it touches: a draw's invocations (the rasterizer's),
 //! an indirect dispatch's (the argument buffer's, known only when the card runs
