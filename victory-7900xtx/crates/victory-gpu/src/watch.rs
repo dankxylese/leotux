@@ -9984,15 +9984,16 @@ mod tests {
     /// [`one_view`], with its blocks one shard's: the window's plan and its gap
     /// are one asking's, or the gap is a plan of its own and no call spans it.
     ///
-    /// The start is what makes that hold, and it is not left to the allocator
-    /// (a two-block view of a null base straddled a shard's 64 MiB region once
-    /// in five hundred while the allocator's starts stayed where a retry asked
-    /// for them again; a title view of a size that is not a piece's multiple
-    /// moves every later start off the piece, and then all eight attempts of a
-    /// retry share one straddling start — T004's 2 MiB title view did that to
-    /// this suite's 4 MiB fixtures). [`one_view_at_piece`] places the view
-    /// instead, so the blocks are one region's whatever the address space has
-    /// been handed.
+    /// The start is what makes that hold, and it is not left to the allocator.
+    /// A null-base view used to be retried while it straddled, which assumes a
+    /// retry gets a different start: it does not. A retry is placed in the
+    /// address space the failed attempt has just restored, so the same search
+    /// gives the same start, eight times over. That stayed harmless only while
+    /// the allocator happened to place these fixtures on a piece; a title view
+    /// of a size that is not a piece's multiple (T004's 2 MiB one) moves every
+    /// later start off it, and a straddle is then one draw the retry cannot
+    /// change. [`one_view_at_piece`] places the view instead, so the blocks are
+    /// one region's whatever the address space has been handed.
     fn one_view_one_shard(bytes: usize) -> (usize, usize) {
         assert!(PIECE % bytes == 0, "a {bytes}-byte view: a piece is not a whole number of them");
         seams::disarm();
@@ -10046,8 +10047,8 @@ mod tests {
     /// come back with a start of the piece's and their blocks one region's.
     ///
     /// (This is the state T004's 2 MiB title view left the suite in: a start
-    /// moved half a piece off, and a retry — which asks for the block it has
-    /// just given back — answering with that same start eight times. The
+    /// moved half a piece off, and a retry — placed in the address space it has
+    /// just restored — answering with that same start eight times. The
     /// alignment is what a null base never promises: one start in sixty-four
     /// is a piece's, so the first round's shift of three blocks already leaves
     /// a start that fails it.)

@@ -476,25 +476,28 @@ and neither the old helper nor the OS promised that:
   (`dlls/ntdll/unix/virtual.c`, `granularity_mask = 0xffff`). The start is
   therefore granularity-aligned and arbitrary modulo the piece.
 - The retry loop mapped the same 4 MiB view again after unmapping it, and the
-  freed block is the block the next request fits: **all eight attempts got the
-  same start**. So the retry could never move a start that was already off the
-  piece — it only helped the "one in five hundred" straddle of a *granularity*
-  -aligned start, which is the case the old comment described.
+  request is `size + granularity + 1` — one granularity more than the block it
+  gave back — so the freed block cannot be reused: the placement is a fresh
+  search of an address space the failure just restored to what it was, which is
+  **the same start, every attempt**. So the retry could never move a start that
+  was already off the piece; it only ever hoped the draw was not a straddle.
 - T004's new test maps a 2 MiB title view (`title(2 * PAGE)`) before those
   fixtures run, and a size that is not a piece's multiple moves every later
-  start off the piece. Straddle probability then is
-  `misalignment / 64 MiB`, not `view / 64 MiB`: for a 4 MiB view a piece's half
-  off, every second piece of a region is a straddle (8 of 16), and a start that
-  is off by 64 KiB straddles 1 in 1024 — the fixtures were simply the first to
-  be placed off the piece.
+  start off the piece. The straddle window of a granularity-aligned start is the
+  view's size less one granularity — 63 of a region's 1024 granularity slots for
+  a 4 MiB view (about one draw in sixteen), one slot in 1024 for a two-block
+  view — and because the retry cannot change the draw, that one draw is the
+  fixture's fate. Both failing fixtures draw the same start (same size, same
+  freed block), which is why one unlucky draw took both and neither one alone
+  fails focused.
 
 Corrected: it is first-fit placement, not a moving cursor — the observable ("the
 retry returns the start it gave back, and the new test moved it") is the same,
 but the fix cannot rely on a cursor's arithmetic. `two_views_of_one_page` was
-**not** among the failures (a 2-block view straddles 1 in 512 even off the
-piece) but had the identical retry shape and the identical blind spot: with the
-start off the piece its own retry could not move it either, so it was left one
-unlucky placement away from the same panic. It is fixed with the others.
+**not** among the failures (a 2-block view straddles one draw in 1024 even off
+the piece) but had the identical retry shape and the identical blind spot: with
+the start off the piece its own retry could not move it either, so it was left
+one unlucky placement away from the same panic. It is fixed with the others.
 
 ## The fix (test-only: both helpers are inside `#[cfg(test)] mod tests`)
 
@@ -532,6 +535,14 @@ Every primitive used (`VirtualAlloc2` placeholder, the `MEM_PRESERVE_PLACEHOLDER
 cut, `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`, `UnmapViewOfFile` on the result)
 is already exercised by `two_views_in_different_shards`, which passes under this
 Wine, so no new OS behaviour is assumed.
+
+Follow-up commit (comments only, no line of code): the two comments that
+described the failing shape said a retry "asks for the block it has just given
+back". The placement is a fresh search — the request is one granularity larger
+than the freed block, so it cannot be reused — and they now say what the
+allocator does: a retry is placed in the address space the failed attempt has
+just restored, which is why the same start comes back. Rebuilt after the edit:
+`Finished diag profile in 1m 23s`, 6 warnings, same executable path.
 
 No production line changes: `Plan`, `Batch`, `beside`, `watch`'s guards and
 `shadow` are byte-for-byte as at `48f544fc`; every edit is in the test module.
