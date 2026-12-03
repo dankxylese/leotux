@@ -339,10 +339,17 @@ default, so inside one list segment the first declaration of an extent won: a
 second one through another view or class never became a `Step::GpuWrite`, and
 the join OR-unioned a subset — `DWORD` first and `ATOMIC` later left the class
 `DWORD`, `covered` true, and pieces no journal writes counted as covered. The
-key now carries the class's bits and the stage (`new_step`, `stage_of`), the
+The key now carries the class's bits and the stage (`new_step`, `stage_of`), the
 same encoding `declared_writes` uses, so an identical redeclaration still
 collapses and a different class is its own step. The claim in
 `declared_writes`' comment is true at both layers now.
+
+The stage in the key has a second effect, and it is the same direction: one
+extent declared by a compute command and by a pixel one is now two steps, and
+the join drops the stage to `None` — `unknown stage`, not covered — where the
+old key let whichever came first name it. So this can only lower claimed
+coverage, never raise it: a copy whose ranges are written from both kinds of
+stage loses `D` for them, and `U` picks the pieces up.
 
 Two host tests drive the seam without a card:
 
