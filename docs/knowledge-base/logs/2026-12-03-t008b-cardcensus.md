@@ -13,6 +13,8 @@ Branch `leotux-t008b-cardcensus`, worktree `worktrees/t008b-cardcensus`, from
   through an unknown stage.
 - `dddb353d` — the fallback's counts, `MAX_SPANS`, and the switch's cost.
 - `8b43fad3` — the drain's doc says what the switch costs.
+- `218a643d` — **F1**: the contract's acceptance control on the real source.
+- `6a070f7e` — **F1**: each control names the reason it must be refused for.
 - this log.
 
 One new file, `victory-7900xtx/crates/victory-gpu/src/cardcensus.rs`, and one
@@ -172,8 +174,8 @@ sample above.
   --lib --locked --target x86_64-pc-windows-msvc` — **Finished `diag` profile**,
   `Executable unittests src/lib.rs
   (target/x86_64-pc-windows-msvc/diag/deps/victory_gpu-4634acdd423abdcf.exe)`.
-  Cold rebuild of the test target after the last test was added: 2m 02s, which
-  is what the saved log shows. Two `victory-gpu` warnings, both pre-existing
+  Cold rebuild of the test target after the last test change: 2m 00s in the
+  saved log (2m 00–02s across runs here). Two `victory-gpu` warnings, both pre-existing
   and in files this lane never touched (`descriptor.rs:2310` unused assignment,
   `host/card_steps.rs:792` dead `forget`), plus one in the `victory-shader`
   dependency (also pre-existing); none from `cardcensus.rs`.
