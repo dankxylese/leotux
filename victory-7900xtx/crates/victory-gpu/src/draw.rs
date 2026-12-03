@@ -10,6 +10,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use victory_shader::emit::store::StoredView;
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
@@ -3707,7 +3708,7 @@ impl State {
         list: &HostList,
         u: &UsedResource,
         compute: bool,
-        stored: Option<&[(u8, Option<u32>)]>,
+        stored: Option<&[StoredView]>,
     ) {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -3795,7 +3796,7 @@ impl State {
         plan: &TablePlan,
         half: &[(u8, u32)],
         compute: bool,
-        stored: Option<&[(u8, Option<u32>)]>,
+        stored: Option<&[StoredView]>,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -4915,16 +4916,18 @@ pub(crate) fn narrow_declarations() -> bool {
 /// A view within a descriptor's eight dwords of one the code stores through
 /// counts as stored through: the translation names a store's descriptor by
 /// the dword the load that brought it in starts at, and a descriptor that
-/// straddles such a load would otherwise be left out.
-fn may_write(stored: Option<&[(u8, Option<u32>)]>, slot: u8, dwords: u32) -> bool {
+/// straddles such a load would otherwise be left out. The view's store class
+/// and site count are not read here: the declaration is exactly what it was
+/// before they existed.
+fn may_write(stored: Option<&[StoredView]>, slot: u8, dwords: u32) -> bool {
     if !narrow_declarations() {
         return true;
     }
     match stored {
         None => true,
-        Some(views) => views.iter().any(|&(s, at)| {
-            s == slot && at.is_none_or(|at| at.abs_diff(dwords) < 8)
-        }),
+        Some(views) => views
+            .iter()
+            .any(|v| v.slot == slot && v.at.is_none_or(|at| at.abs_diff(dwords) < 8)),
     }
 }
 
