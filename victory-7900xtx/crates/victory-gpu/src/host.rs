@@ -13349,6 +13349,83 @@ mod refresh_tests {
         assert_eq!(plan2.resolve(&copy2), Resolved::Claimed, "an unchanged declared set was refused");
     }
 
+    /// T003 §10 R2 at a **second** point of use. The first use joins the copy's
+    /// slot, claims it, and drops from the submission's `refreshes` the runs the
+    /// claim covers. A departure then moves the copy's declared set —
+    /// `copy_back_done` clears the range, and the copy's bytes are the landing's,
+    /// not the plan's run's — and the walk queues a refresh for a span inside the
+    /// claim. The plan's recorded `Claimed` is not "these bytes are current" a
+    /// second time: the epoch the claim was made against has moved, so the claim
+    /// no longer describes the copy, and the second use's own run must stay
+    /// queued and be refreshed. A second use that re-applies the claim's
+    /// `drop_claimed` reads the copy stale, silently, with nothing to see.
+    ///
+    /// (The inline path needs no such rule: `flush_one` drops the copy's `ahead`
+    /// memo at its first use — `host.rs`, "What is in front of all the steps was,
+    /// up to here" — so a run queued after it can never be answered from what the
+    /// spread did before it. The plan's claim had no equivalent.)
+    #[test]
+    fn a_second_use_after_a_landing_keeps_its_own_refresh() {
+        const LEN: usize = 4 * PAGE;
+        const FROM: usize = PAGE + 512;
+        const N: usize = 1024;
+        let region = title(LEN, false);
+        let data = memory(LEN);
+        let copy = Shadow::unbacked(region as u64, data, LEN as u64, false);
+        // A range the copy's shaders write, declared before the plan: the plan
+        // records the copy's declared set as holding it.
+        copy.writing(region + FROM, N);
+        let plan = Plan::of(vec![(copy.clone(), super::Runs(vec![(0, PAGE)]))]);
+        plan.run();
+        assert_eq!(plan.state(), PlanState::Done, "the plan did not end Done");
+        let mut batch = Batch::default();
+        batch.plan = Some(plan.clone());
+        // The first use of the copy: its span is inside the plan's run, so the
+        // run is dropped as done ahead of the steps.
+        batch.add(&copy, 0, PAGE);
+        assert_eq!(batch.resolve(&copy), Resolved::Claimed, "the plan's own answer was not a claim");
+        assert!(
+            !batch.refreshes.iter().any(|(s, runs)| Arc::ptr_eq(s, &copy) && runs.holds(0, PAGE)),
+            "the first use did not drop the run the plan covered"
+        );
+        // The flight lands: its bytes are in title memory, and its range is done
+        // with — the copy's declared set has moved since the plan was made.
+        let landed: Vec<u8> = (0..N).map(|i| 0x5A ^ (i as u8)).collect();
+        // SAFETY: the test's own title memory, written by nothing else.
+        unsafe { std::ptr::copy_nonoverlapping(landed.as_ptr(), (region + FROM) as *mut u8, N) };
+        copy.copy_back_done(&[(region + FROM, region + FROM + N)]);
+        assert_ne!(
+            plan.slot(&copy).expect("a slot of the copy").pending_epoch(),
+            copy.pending_epoch(),
+            "the copy's declared set did not move: the second use's run would be dropped for another reason"
+        );
+        // The second use, after the landing, asks for a span inside the claim.
+        batch.add(&copy, 0, PAGE);
+        // (The plan joins and decides a copy once: the first use's answer is the
+        // plan's, and it stands.)
+        assert_eq!(batch.resolve(&copy), Resolved::Claimed, "the plan's recorded claim was re-decided");
+        assert!(
+            batch.refreshes.iter().any(|(s, runs)| Arc::ptr_eq(s, &copy) && runs.holds(0, PAGE)),
+            "a run queued after the copy's first use was dropped: the landing moved the copy's declared set, so the claim \
+             no longer describes its bytes and the second use's own refresh must stay"
+        );
+        // And it does refresh: the copy ends holding what the landing left, which
+        // no run of the plan ever took.
+        batch.flush();
+        // SAFETY: the test's own buffers.
+        let (held, there) = unsafe {
+            (
+                std::slice::from_raw_parts(data.add(FROM), N),
+                std::slice::from_raw_parts((region + FROM) as *const u8, N),
+            )
+        };
+        assert_eq!(there, &landed[..], "the test's own title memory did not take the landing");
+        assert_eq!(
+            held, &landed[..],
+            "the second use's refresh did not run: the copy still holds what the landing replaced"
+        );
+    }
+
     /// T003 §10 R1's journal row and §11.2 step 8: a flush resolves the planned
     /// copies **before** it takes the journal's read guard. `JOURNAL` is one
     /// `RwLock`, and a resolution's `Shadow::update` asks it for the write lock
