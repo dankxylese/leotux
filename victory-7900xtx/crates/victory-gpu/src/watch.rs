@@ -10013,9 +10013,23 @@ mod tests {
     /// A section of two blocks: `one`, a view of both, and `two`, a view of
     /// the second block alone — the page of `one`'s block 1 shown at two
     /// addresses, and `one`'s block 0 shown at one (the off-lock call's, and
-    /// the plan's when the aliased block is clean). `one`'s blocks are one
-    /// shard's, as in [`one_view_one_shard`]: its start is a piece's, placed
-    /// and not hoped for.
+    /// the plan's when the aliased block is clean).
+    ///
+    /// Both views are plain null-base mappings, and that is the whole contract:
+    /// under this Wine a view placed in a placeholder does **not** alias a plain
+    /// view of the same section — a protection taken at one is not seen at the
+    /// other, and the guards' cover of the page is what makes it read-only
+    /// everywhere (the lane log's probe: `whole` placed, `view = whole + BLOCK`
+    /// stayed `PAGE_READWRITE` while the plain `other` was made
+    /// `PAGE_READONLY`). So a fixture that needs the page at two addresses maps
+    /// both without a placeholder and takes the start the allocator gives.
+    ///
+    /// Nothing here chooses a start, and nothing promises the two blocks are one
+    /// region's: they are wherever the draw put them, and a two-block view is
+    /// two regions' one draw in 1024. A fixture whose calls must be one asking's
+    /// plan (one region, one shard's lock) asks for that separately —
+    /// [`one_view_one_shard`] for one view, [`two_views_of_one_page_one_region`]
+    /// for this shape at a chosen pair of blocks.
     ///
     /// (`two_views` shows every page twice, and a page shown twice is
     /// protected under the lock — `class 2` in `apply_runs` — so no off-lock
@@ -10023,22 +10037,18 @@ mod tests {
     /// shape a coalesced span could reach over an aliased block.)
     fn two_views_of_one_page() -> (usize, usize, usize) {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
-        for _ in 0..8 {
-            let Some((section, one)) = one_view_at_piece(2 * BLOCK) else { continue };
-            // SAFETY: the same section, its second block alone, at an address
-            // of its own; the views keep the section alive and the handle is
-            // closed when the views go.
-            let two = unsafe {
-                MapViewOfFile(section as *mut std::ffi::c_void, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize
-            };
-            assert_ne!(two, 0, "the section's second block at an address of its own");
-            assert_ne!(two, one, "the two views of the page, two addresses");
-            forget_test_range(two, BLOCK);
-            crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
-            debug_assert_eq!(shard_of(one / BLOCK), shard_of(one / BLOCK + 1), "a piece of a view's own is one region's");
-            return (section, one, two);
-        }
-        panic!("no two-block view at a {PIECE}-byte-aligned start");
+        let (section, one) = one_view(2 * BLOCK);
+        // SAFETY: the same section, its second block alone, at an address of
+        // its own; the views keep the section alive and the handle is closed
+        // when the views go.
+        let two = unsafe {
+            MapViewOfFile(section as *mut std::ffi::c_void, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize
+        };
+        assert_ne!(two, 0, "the section's second block at an address of its own");
+        assert_ne!(two, one, "the two views of the page, two addresses");
+        forget_test_range(two, BLOCK);
+        crate::inplace::title_memory_view(two, BLOCK, section, BLOCK as u64);
+        (section, one, two)
     }
 
     /// The blocks [`two_views_of_one_page_one_region`] maps: nine, so that a
