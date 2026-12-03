@@ -364,3 +364,7 @@ runner-exposure failures and no new name (`full-cddae4c2-serial-prefixed.log`):
 
 State: **GREEN, awaiting fresh memory-model verification**. No runtime candidate has
 been built or launched.
+
+Follow-up `d6dde159` (the asymmetric assertion and this evidence) also passes the full
+prefixed serial gate at **586/3/43**, with exactly the same three established failures
+(`full-d6dde159-serial-prefixed.log`).
