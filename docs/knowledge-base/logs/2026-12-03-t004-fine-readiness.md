@@ -774,3 +774,23 @@ both views via plain `MapViewOfFile`, exactly the shape that aliased at
 `48f544fc` — as a test-only one-function fix (the small-fix exception; no
 production line, no public behaviour). The aliasing rule stands: a placeholder
 view does not alias a plain view under this Wine.
+
+## Central gates at 8ff0c96e (measured)
+
+- The eight view fixtures that share the helpers — the alias test, the two
+  split/guarded pair, the shifted-address regression, and the four remaining
+  users — **8 passed, 0 failed** (reproduced twice: `alias-fix-focused-8b.log`
+  and `-8c.log` under `run-dirs/review-gates/t004/`).
+- Full prefixed serial: **570 passed, 2 failed, 43 ignored**; the two failures
+  are the established descriptor exposure pair
+  (`descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in`,
+  `descriptor::tests::a_fresh_table_holds_the_half_views_past_its_range_starts`)
+  and no new name appears (`full-8ff0c96e-serial-prefixed.log`).
+- Earlier in the lane, at `2ea9f51d`/`48f544fc`: the six discriminating tests
+  and nine controls 15/15; epoch, prefix-join, flush-resolution and resolve-all
+  mutations each RED with their intended assertion; the corrected panic test
+  killed the catch-unwind mutation with the 120 s deadline; the switch control
+  6/6.
+
+No runtime candidate, integration or FPS claim follows from these deterministic
+results; runtime keep/revert remains T017's.
