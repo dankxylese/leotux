@@ -785,7 +785,8 @@ impl Memory {
                 && !self.pages.contains_key(&page)
             {
                 self.copies[k].refresh(list, at, n);
-                self.copies[k].gpu_writes(list, at, n);
+                let no_class = victory_shader::emit::store::StoreClass::NONE;
+                self.copies[k].gpu_writes(list, at, n, no_class, None);
                 self.stats.back += 1;
             }
             at += n;

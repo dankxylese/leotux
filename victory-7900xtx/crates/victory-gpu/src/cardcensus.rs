@@ -43,11 +43,12 @@
 //!   five-second block. Zero calls fail: a census without a drain is not a
 //!   census.
 //! - `tests::the_contract_accepts_the_real_source_with_the_call` — the same
-//!   contract on `host.rs` with the call put where T008c will put it, so what
-//!   stands between the source and green is the call and not a scanner that
-//!   cannot read the file. It also fails if the call is in `host.rs` while the
-//!   `#[ignore]` on the test above is still here: the attribute has to go with
-//!   the call, or the merged gate reports one ignored test and passes.
+//!   contract on `host.rs` with the call put where it stands, so what stands
+//!   between the source and green is the call and not a scanner that cannot
+//!   read the file. It also fails if the call is in `host.rs` while an
+//!   `#[ignore]` naming this ticket is on the test above: the attribute has to
+//!   go with the call, or the merged gate reports one ignored test and passes.
+//!   The attribute is gone: the call stands beside `late_line(frames)`.
 //! - `tests::a_five_second_gate_cannot_hide_a_drain` — the five-region
 //!   detector, with the real `card_kinds()` drain as its positive control.
 //!
@@ -62,9 +63,9 @@
 //! Printing, one line per interval and only when the map held something:
 //!
 //! ```text
-//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB); journal-covered 97.9% (78400 pieces), fallback 2.1% (1700 pieces: unknown view 1000, unknown stage 0, other class 400, not compared 300); marks at most 353 (compute 353, pixel unbounded 1); the most:
-//!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered (cs 78300/ps 0), marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1), fallback 1700 (view 1000, stage 0, class 400, not compared 300)
-//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 100% covered (cs 0/ps 100), marks<=0+gfx, stages gfx, pre-join 0 (no declarations recorded), fallback 0 (view 0, stage 0, class 0, not compared 0) (VICTORY_CARD_CENSUS)
+//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB); journal-covered 97.8% (78300 pieces), fallback 2.2% (1800 pieces: unknown view 1100, unknown stage 0, other class 400, no twin 300); marks at most 353 (compute 353, pixel unbounded 1); the most:
+//!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered (cs 78300/ps 0), marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1), fallback 1700 (view 1000, stage 0, class 400, no twin 300)
+//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 0% covered (cs 0/ps 0), marks<=0+gfx, stages ?, pre-join 0 (no declarations recorded), fallback 100 (view 100, stage 0, class 0, no twin 0) (VICTORY_CARD_CENSUS)
 //! ```
 //!
 //! `covered (cs A/ps B)` is the covered pieces split by the stage that
@@ -73,23 +74,33 @@
 //! has no computable ceiling), and it cannot be recovered from anything else on
 //! the line.
 //!
-//! `fallback N (view A, stage B, class C, not compared D)` is the same
-//! partition per key, because §5's `U` is read per copy and not over the frame:
-//! `A` and `B` are its two halves, so a key's `U` is `(A + B) / its pieces` —
-//! less `dynamic index` once T008c supplies `DYNAMIC_AT`, which has no bucket
-//! yet (see below) — and `C` and `D` are what makes the four add up to `N`.
+//! `fallback N (view A, stage B, class C, no twin D)` is the same partition
+//! per key, because §5's `U` is read per copy and not over the frame: `A`, `B`
+//! and `D` are the three ways a piece cannot be named — an unknown view, an
+//! unknown stage, and a compare that never ran — so a key's `U` is
+//! `(A + B + D) / its pieces`, and `C` is what makes the four add up to `N`.
+//! (`dynamic index`, §2.3's fourth way, has no bucket yet: it needs a flag
+//! [`planned`] has no argument for, so it is carried to the round that changes
+//! that signature.)
+//!
+//! `no twin` is both of the plan's reasons at once — no "before" side to compare
+//! against, and no room left in the compare's results — because the plan decides
+//! with one bool (`compared`), and the two cannot be told apart without a flag
+//! [`planned`] has no argument for. `U` counts both, which is the conservative
+//! direction; the line does not pretend to separate them.
 //!
 //! Against §2.3's sketch this adds the fields the counters really have —
 //! `picked`, the covered split, the pre-join count with what it declared and of
 //! what classes, the per-key fallback with its four counts, an `unknown stage`
-//! fallback bucket, a `not compared` one, and `+gfx` on a copy whose marks no
+//! fallback bucket, a `no twin` one, and `+gfx` on a copy whose marks no
 //! ceiling covers — so the four fallback buckets and the covered share
 //! partition the declared pieces exactly. The fallback's pieces are printed,
 //! not only its rate: four rounded percentages need not add up to the rounded
 //! whole, and the counts do. §2.3 prints the `Why::Whole` number twice, once as
-//! `fetched whole` and once in the fallback; this line names it once, `not
-//! compared`, because the bucket also holds the pieces with no "before" side
-//! that were never fetched.
+//! `fetched whole` and once in the fallback; this line names it once, `no
+//! twin`, because the plan's only two reasons to leave a range out of the
+//! compare are a missing "before" side and a full results room: nothing is
+//! fetched whole by choice, and those pieces are unknown rather than skipped.
 //!
 //! The rates are of the declared pieces and are exact; the counts are per
 //! frame, each rounded once and every total the sum of the counts printed
@@ -98,17 +109,35 @@
 //! two for the same reason (a per-key count is rounded per key, the frame's is
 //! rounded once); at one frame per interval nothing is rounded at all.
 //!
-//! What is not here yet: the `DYNAMIC_AT`/`NO_TWIN` flags and the stage of a
-//! table view are T008c's (they travel out of `draw.rs` and the submission
-//! join), so a computed descriptor index currently reads as an unknown view —
-//! `U` is the conservative upper bound — and a table view declares with the
-//! stage T008c will give it.
+//! What is not here yet: `dynamic index` (a view whose descriptor is picked by
+//! a computed index), which needs a flag [`planned`] has no argument for — it
+//! reads as whatever its class says, and §2.3's term has no count. The stage a
+//! table view declares with is `draw.rs`'s, carried to the joined range.
+//!
+//! What the plumbing does to `D` itself, in the fail-closed direction and
+//! visible on the first run: an extent declared once by a classed view and once
+//! by one the translation could not name is `unknown view` — the join keeps
+//! `StoreClass::NONE` absorbing, since `or`'s identity would otherwise let the
+//! classed declaration speak for bytes nothing named — and an extent declared
+//! from both a compute command and a pixel one is `unknown stage`. Both entered
+//! the counts only when the list's dedupe started keying on the class and the
+//! stage, so `D` drops for the placed and planned-copy extents this ticket
+//! begins to see, for a reason that is not the dword share at all. §5's gate
+//! must read the first run's numbers with that in mind.
+//!
+//! What `marks` does not cover, and so what makes it a floor rather than a
+//! ceiling for the copies it touches: a draw's invocations (the rasterizer's),
+//! an indirect dispatch's (the argument buffer's, known only when the card runs
+//! it — `draw.rs` binds one and calls no [`pending`] for it, so its sites are
+//! dropped at the next `bind`), and a stage whose stores the translator could
+//! not name (it contributes no sites). §5's `M` is an upper bound only where
+//! every command that declared through the copy could be counted.
 
 #![allow(
     dead_code,
     reason = "T008c calls these from the plan, the declaration path and the \
-              per-draw pendings (host.rs, draw.rs, shadow.rs), which are held \
-              behind T004; this lane lands the counters with their tests"
+              per-draw pendings (host.rs, draw.rs); this module landed its \
+              counters with their tests first"
 )]
 
 use std::collections::HashMap;
@@ -159,8 +188,11 @@ impl Stage {
 enum Why {
     /// The compare pays for it and a dword journal covers it.
     Covered,
-    /// Not compared: fetched whole, or there was no "before" side to compare
-    /// against. Never covered.
+    /// The compare did not run: no "before" side to compare against, or no
+    /// room left in the compare's results — the plan's only two reasons to
+    /// leave a range out of it. Printed `no twin`, and one of the ways a piece
+    /// cannot be named (it is counted with `U`), not a piece fetched by
+    /// choice. Never covered.
     Whole,
     /// No store class names the view (`stored_views == None`, or a switch
     /// that turns the comparison off): every view is declared and nothing is
@@ -474,7 +506,7 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
         "card census per frame: {} {copies_text}, {} {declarations_text}, {} pieces declared ({:.1} MB), \
          {} compared ({:.1} MB); journal-covered {:.1}% ({} pieces), \
          fallback {:.1}% ({} pieces: unknown view {}, unknown stage {}, other class {}, \
-         not compared {}); marks at most {:.0} (compute {:.0}, pixel unbounded {}); the most:",
+         no twin {}); marks at most {:.0} (compute {:.0}, pixel unbounded {}); the most:",
         copies.len(),
         shown(declarations),
         shown(declared),
@@ -530,10 +562,10 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
             text.push_str(" (no declarations recorded)");
         }
         // And this copy's own fallback make-up, because §5's `U` is read per
-        // key: `view` and `stage` are its two halves (`unknown view − dynamic
-        // index`, once T008c supplies that flag), and the other two are what
-        // makes the four add up to the copy's fallback rather than to less.
-        // Same rule as the head: rounded once each, totalled from those.
+        // key: `view`, `stage` and `no twin` are the three ways a piece cannot
+        // be named, and `class` is what makes the four add up to the copy's
+        // fallback rather than to less. Same rule as the head: rounded once
+        // each, totalled from those.
         let seen = [
             shown(c.why[Why::UnknownView.at()]),
             shown(c.why[Why::UnknownStage.at()]),
@@ -550,7 +582,7 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
         );
         let _ = write!(
             text,
-            ", fallback {} (view {}, stage {}, class {}, not compared {})",
+            ", fallback {} (view {}, stage {}, class {}, no twin {})",
             seen.iter().sum::<u64>(),
             seen[0],
             seen[1],
@@ -569,6 +601,9 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
 /// buckets are decided, so they cannot overlap.
 fn why(compared: bool, covered: bool, class: StoreClass, stage: Stage) -> Why {
     if !compared {
+        // The plan compares a range only when it has a "before" side and room
+        // in the results: `compared = false` is no twin (or no room), one of
+        // the ways a piece cannot be named, never a piece fetched by choice.
         return Why::Whole;
     }
     // A caller can ask for coverage; it cannot claim it. Only the dword family
@@ -1076,7 +1111,7 @@ mod tests {
         assert!(
             head.contains(
                 "fallback 80.0% (0 pieces: unknown view 0, unknown stage 0, other class 0, \
-                 not compared 0)"
+                 no twin 0)"
             ),
             "{head}"
         );
@@ -1125,16 +1160,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "T008c adds the one drain call; RED by construction until then: \
-                no cardcensus::line(frames); in host.rs (measured 2026-12-03). \
-                Delete this attribute in the same commit as the call: \
-                the_contract_accepts_the_real_source_with_the_call fails if it outlives the call"]
     fn the_drain_is_one_call_at_the_meter_lines_site() {
         const HOST: &str = include_str!("host.rs");
         // Exactly one `cardcensus::line(frames);`, in the meter's closure —
         // beside `late_line(frames)` — and outside the two places an interval
-        // does not reach. RED until T008c adds the call: the message names the
-        // missing part.
+        // does not reach.
         let at = drain_site(HOST).unwrap_or_else(|why| panic!("host.rs: {why}"));
         // It stands on its own, so no third condition wraps it (`if frames >
         // 0.0`, say): the two conditions that could are the ones the contract
@@ -1410,7 +1440,7 @@ mod tests {
         assert!(
             head.contains(
                 "fallback 100.0% (100 pieces: unknown view 20, unknown stage 0, other class 80, \
-                 not compared 0)"
+                 no twin 0)"
             ),
             "{head}"
         );
@@ -1475,14 +1505,14 @@ mod tests {
         assert!(
             head.contains(
                 "fallback 48.5% (50 pieces: unknown view 25, unknown stage 12, other class 8, \
-                 not compared 5)"
+                 no twin 5)"
             ),
             "{head}"
         );
-        // The same number under one name. `not compared` is `Why::Whole`, which
-        // also holds the no-twin pieces that were never fetched; printing it a
-        // second time as `fetched whole` said the same count twice and named it
-        // wrong for half its pieces.
+        // The same number under one name. `no twin` is `Why::Whole`: §2.3
+        // prints it a second time as `fetched whole`, which says the same
+        // count twice and names it wrong — no piece here is fetched whole by
+        // choice, the compare simply had no "before" side or no room.
         assert!(!head.contains("fetched whole"), "{head}");
         // And the copy itself: 103 pieces, one of them picked.
         assert!(lines[1].contains("103 pieces"), "{:?}", lines[1]);
@@ -1493,11 +1523,11 @@ mod tests {
             lines[1]
         );
         // And its own fallback make-up, because §5's `U` is read per key and
-        // not frame-wide: unknown view and unknown stage are `U`, and the
-        // other two are what stops the four from adding up to less than the
+        // not frame-wide: unknown view, unknown stage and no twin are `U`, and
+        // `class` is what stops the four from adding up to less than the
         // copy's fallback.
         assert!(
-            lines[1].contains(", fallback 50 (view 25, stage 12, class 8, not compared 5)"),
+            lines[1].contains(", fallback 50 (view 25, stage 12, class 8, no twin 5)"),
             "{:?}",
             lines[1]
         );
@@ -1538,7 +1568,7 @@ mod tests {
         assert!(
             lines[1].ends_with(
                 "pre-join 0 (no declarations recorded), fallback 0 (view 0, stage 0, class 0, \
-                 not compared 0) (VICTORY_CARD_CENSUS)"
+                 no twin 0) (VICTORY_CARD_CENSUS)"
             ),
             "{:?}",
             lines[1]
@@ -1694,5 +1724,538 @@ mod tests {
             why(true, false, Class::NONE, Stage::Unknown),
             Why::UnknownView
         );
+    }
+
+    // ---- T008c: the declaration and plan plumbing -------------------------
+    //
+    // The counters above are the module's; the cards below are T008c's side of
+    // it — where it is called from, and what it is handed. The call sites are
+    // in `host.rs` and `draw.rs`, which cannot be exercised without the game,
+    // so they are source contracts like the drain's: a call in the wrong place
+    // there is not a wrong number, it is no number.
+
+    #[test]
+    fn a_piece_the_compare_never_ran_for_is_no_twin() {
+        let _turn = fresh();
+        const SPAN: (u64, u64) = (0x9100, 0x91_0000);
+        // The plan's only two reasons to leave a range out of the compare: no
+        // "before" side, and no room in its results. Such a piece is unknown —
+        // nothing says the journal would cover it — so it is one of the ways
+        // `U` counts, not a piece fetched whole by choice.
+        planned(SPAN, 1, 40, false, false, false, Class::DWORD, Stage::Compute);
+        // A piece that was compared and is not covered is a different thing:
+        // `other class`, and never a no-twin piece.
+        planned(SPAN, 1, 60, true, false, false, Class::TYPED, Stage::Compute);
+
+        assert_eq!(
+            buckets(SPAN),
+            Some([0, 40, 0, 0, 60]),
+            "40 in the not-compared bucket, 60 other class"
+        );
+        let lines = drained(1.0);
+        let head = &lines[0];
+        assert!(
+            !head.contains("not compared"),
+            "a piece the compare never ran for is `no twin`, not `not compared`: the difference \
+             is whether `U` counts it: {head}"
+        );
+        assert!(
+            head.contains(
+                "fallback 100.0% (100 pieces: unknown view 0, unknown stage 0, other class 60, \
+                 no twin 40)"
+            ),
+            "{head}"
+        );
+        assert!(head.contains("journal-covered 0.0% (0 pieces)"), "{head}");
+    }
+
+    #[test]
+    fn the_plan_counts_every_joined_range_with_its_own_class_and_stage() {
+        const HOST: &str = include_str!("host.rs");
+        let (from, to) = body(HOST, "fn card_before(").expect("host.rs: no `fn card_before(`");
+        let all = calls(HOST, "planned");
+        let total = all.len();
+        let inside: Vec<(usize, Vec<String>)> = all
+            .into_iter()
+            .filter(|(at, _)| from <= *at && *at < to)
+            .collect();
+        assert_eq!(
+            inside.len(),
+            total,
+            "planned(...) is made from card_before's build loop and nowhere else: {} of {} \
+             call(s) stand outside it",
+            total - inside.len(),
+            total
+        );
+        assert!(
+            !inside.is_empty(),
+            "host.rs: no `cardcensus::planned(` in card_before: a copy's plan is never counted, \
+             so the census has no post-join side at all"
+        );
+
+        // Once per joined range: the call that counts a range stands in the
+        // same block as the range is pushed from — one for each push in the
+        // file, and no call that counts something else. A push is read as
+        // `plan.ranges.push(` whatever it is handed: the plan is a
+        // `Vec<CardRange>`, so a push of a name is a range as much as a push of
+        // a literal, and a push outside `card_before` is a range nobody would
+        // otherwise count.
+        let pairs = braces(&code(HOST));
+        let pushes = occurrences(HOST, "plan.ranges.push(");
+        assert_eq!(
+            inside.len(),
+            pushes.len(),
+            "host.rs: {} planned(...) call(s) for {} joined range push(es): one per range, \
+             beside its push",
+            inside.len(),
+            pushes.len()
+        );
+        let mut blocks: Vec<(usize, usize)> = pushes
+            .iter()
+            .map(|&at| {
+                innermost(&pairs, at).unwrap_or_else(|| {
+                    panic!(
+                        "host.rs:{}: a joined range is pushed outside any block",
+                        line_of(HOST, at)
+                    )
+                })
+            })
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        for &(open, close) in &blocks {
+            let here = occurrences(&HOST[open..close], "cardcensus::planned(").len();
+            let there = occurrences(&HOST[open..close], "plan.ranges.push(").len();
+            assert_eq!(
+                here, there,
+                "the block at host.rs:{} pushes {there} joined range(s) and plans {here} of them: \
+                 one planned(...) per range, beside its push",
+                line_of(HOST, open)
+            );
+        }
+
+        // And each call is handed that range's own answers. An unknown view
+        // must arrive as `NONE` and be counted in `unknown view`; a class or a
+        // stage written here as a literal would hide exactly that.
+        for (at, args) in &inside {
+            let site = format!("host.rs:{}", line_of(HOST, *at));
+            // In the same block as the push, not nested in an `if`, a match
+            // arm or a closure of it: a planned call elsewhere plans some
+            // ranges and not others, and the ones it drops are exactly the
+            // not-compared pieces `U` needs.
+            let (open, close) = innermost(&pairs, *at).expect("a call is in a block");
+            let block = &HOST[open..close];
+            assert!(
+                blocks.contains(&(open, close)),
+                "{site}: planned does not stand in the block that pushes its range, so which \
+                 ranges are counted depends on a condition inside it"
+            );
+            assert_eq!(args.len(), 8, "{site}: planned takes T008b's signature: {args:?}");
+            assert!(
+                args[0].contains("shadow.span()"),
+                "{site}: planned is keyed by the copy's span (`shadow.span()`), the key \
+                 `traffic` records: {:?}",
+                args[0]
+            );
+            assert_eq!(args[1].trim(), "1", "{site}: one joined CardRange");
+            assert!(
+                args[2].contains("span.pieces"),
+                "{site}: the pieces are the joined range's (`span.pieces`): {:?}",
+                args[2]
+            );
+            // The plan's own answers: coverage comes from the class, and the
+            // class and the stage are values threaded out of the declaration —
+            // an unknown view arrives as NONE and is counted in `unknown
+            // view`, which a literal here would hide.
+            assert!(
+                args[4].contains("covered") || args[4].contains("class"),
+                "{site}: the coverage answer is the range's class's, not a literal: {:?}",
+                args[4]
+            );
+            for wanted in ["class", "stage"] {
+                assert!(
+                    args.iter().any(|a| a.contains(wanted)),
+                    "{site}: planned is not handed the range's `{wanted}`: {args:?}"
+                );
+            }
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.contains("Class::")
+                        || a.contains("StoreClass::")
+                        || a.contains("Stage::")),
+                "{site}: the class and the stage are the joined range's, never a literal — an \
+                 unknown view arrives as NONE and is counted in `unknown view`: {args:?}"
+            );
+            // And the two booleans the push gives its own range: what the call
+            // reports must be what the range is, whether the push spells it
+            // out or writes it as a literal.
+            for (arg, name) in [(3usize, "compared"), (5usize, "picked")] {
+                if let Some(value) = field(block, name) {
+                    assert_eq!(
+                        args[arg].trim(),
+                        value.as_str(),
+                        "{site}: the call and the push disagree about `{name}`"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pre_join_side_is_declared_before_the_join() {
+        const HOST: &str = include_str!("host.rs");
+        let (from, to) = body(HOST, "fn card_before(").expect("host.rs: no `fn card_before(`");
+        let (at, args) = call_in(HOST, "declaration", (from, to))
+            .unwrap_or_else(|why| panic!("host.rs: no pre-join declaration: {why}"));
+        assert_eq!(
+            args.len(),
+            4,
+            "host.rs:{}: declaration takes a copy's span, class, stage and pieces: {args:?}",
+            line_of(HOST, at)
+        );
+        assert!(
+            args[0].contains("shadow.span()"),
+            "host.rs:{}: the declaration is keyed by the copy's span, as the plan is: {:?}",
+            line_of(HOST, at),
+            args[0]
+        );
+        for wanted in ["class", "stage"] {
+            assert!(
+                args.iter().any(|a| a.contains(wanted)),
+                "host.rs:{}: declaration is not handed the declaration's `{wanted}`: {args:?}",
+                line_of(HOST, at)
+            );
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("Class::")
+                    || a.contains("StoreClass::")
+                    || a.contains("Stage::")),
+            "host.rs:{}: the class is the declaration's own, never a literal: {args:?}",
+            line_of(HOST, at)
+        );
+        // Once per declaration, before they are joined: in a loop, since one
+        // call in the per-copy block would count a copy as one declaration,
+        // and outside the join — the join is the loop that pushes the plan's
+        // ranges, so a count taken there is the plan's, not the
+        // declarations' (read structurally: nothing here names a call the
+        // join happens to make today).
+        let loops = loops(HOST, (from, to));
+        let (open, close) = innermost_loop(&loops, at).unwrap_or_else(|| {
+            panic!(
+                "host.rs:{}: the declaration is made once for the copy, not once per declared \
+                 range",
+                line_of(HOST, at)
+            )
+        });
+        assert!(
+            occurrences(&HOST[open..close], "plan.ranges.push(").is_empty(),
+            "host.rs:{}: the declaration stands in the loop that pushes the joined ranges: what \
+             went in before the join is what the plan cannot see",
+            line_of(HOST, open)
+        );
+    }
+
+    #[test]
+    fn a_draw_and_a_dispatch_each_count_their_pendings_once() {
+        const DRAW: &str = include_str!("draw.rs");
+        assert_eq!(
+            calls(DRAW, "pending").len(),
+            2,
+            "draw.rs counts a copy's pendings twice: once for a dispatch, once for a draw"
+        );
+        let (from, to) = body(DRAW, "fn dispatch(&mut self").expect("draw.rs: no `fn dispatch(`");
+        let (at, args) = call_in(DRAW, "pending", (from, to))
+            .unwrap_or_else(|why| panic!("draw.rs: fn dispatch: {why}"));
+        assert_eq!(
+            args.len(),
+            3,
+            "draw.rs:{}: pending takes a span, the bound sites and the invocations: {args:?}",
+            line_of(DRAW, at)
+        );
+        assert!(
+            args[0].contains(".span()"),
+            "draw.rs:{}: the pendings are keyed by the copy's own span: {:?}",
+            line_of(DRAW, at),
+            args[0]
+        );
+        assert!(
+            args[1].contains("sites"),
+            "draw.rs:{}: the sites are the ones `bind` accumulated: {:?}",
+            line_of(DRAW, at),
+            args[1]
+        );
+        assert!(
+            args[2].contains("Some("),
+            "draw.rs:{}: a dispatch's invocations are known, so its marks have a ceiling: {:?}",
+            line_of(DRAW, at),
+            args[2]
+        );
+
+        let (from, to) = body(DRAW, "fn drew(&mut self").expect("draw.rs: no `fn drew(`");
+        let (at, args) = call_in(DRAW, "pending", (from, to))
+            .unwrap_or_else(|why| panic!("draw.rs: fn drew: {why}"));
+        assert_eq!(
+            args.len(),
+            3,
+            "draw.rs:{}: pending takes a span, the bound sites and the invocations: {args:?}",
+            line_of(DRAW, at)
+        );
+        assert!(
+            args[0].contains(".span()"),
+            "draw.rs:{}: the pendings are keyed by the copy's own span: {:?}",
+            line_of(DRAW, at),
+            args[0]
+        );
+        assert!(
+            args[1].contains("sites"),
+            "draw.rs:{}: the sites are the ones `bind` accumulated: {:?}",
+            line_of(DRAW, at),
+            args[1]
+        );
+        assert_eq!(
+            args[2].trim(),
+            "None",
+            "draw.rs:{}: a draw's invocations are the rasterizer's, so no ceiling covers them: \
+             {:?}",
+            line_of(DRAW, at),
+            args[2]
+        );
+
+        // The sites are summed where the stages are bound: T008a's
+        // `StoredView::sites` is per instruction, and a draw or dispatch casts
+        // once whatever its stages store through.
+        let (from, to) = body(DRAW, "fn bind(&mut self").expect("draw.rs: no `fn bind(`");
+        assert!(
+            !occurrences(&DRAW[from..to], "sites").is_empty(),
+            "draw.rs: fn bind does not accumulate the store sites (`StoredView::sites`), so \
+             every draw and dispatch reports none"
+        );
+    }
+
+    #[test]
+    fn the_census_key_is_the_span_traffic_records() {
+        const HOST: &str = include_str!("host.rs");
+        // The census's form is traffic's: `{start:#x}+{len:#x}`.
+        assert_eq!(key((0x88af_0000, 0xae0_0000)), "0x88af0000+0xae00000");
+        assert!(
+            include_str!("host/traffic.rs").contains("{start:#x}+{len:#x}"),
+            "traffic no longer prints its copies as an address and a length"
+        );
+        // And both sides name the same span: the copy's `span()`, never the
+        // declared range, which is an offset into it. The gate's `F` — the
+        // key's fetched pieces — joins the census only if they do.
+        let moved = occurrences(HOST, "traffic::moved(");
+        assert_eq!(
+            moved.len(),
+            2,
+            "host.rs records a copy's traffic both ways: up and fetched"
+        );
+        for at in moved {
+            let args = arguments(HOST, at).expect("traffic::moved closes");
+            assert!(args.len() >= 2, "traffic::moved(way, span, ranges): {args:?}");
+            assert_eq!(
+                args[1].trim(),
+                "shadow.span()",
+                "host.rs:{}: traffic records {:?}, not the copy's `shadow.span()` — the census's \
+                 key — so the two lines cannot be joined",
+                line_of(HOST, at),
+                args[1]
+            );
+        }
+        // The census's own side names it the same way, at every call site.
+        // `planned` is made once per joined range — one call in each of
+        // `card_before`'s two push loops — so the calls are counted against
+        // the pushes: a third push without a call is a range the census never
+        // counts, and a call that is not beside a push counts what the plan
+        // does not make.
+        let planned = calls(HOST, "planned");
+        let pushes = occurrences(HOST, "plan.ranges.push(");
+        assert_eq!(
+            planned.len(),
+            pushes.len(),
+            "host.rs: {} planned(...) call(s) for {} joined range push(es): one per range, \
+             beside its push",
+            planned.len(),
+            pushes.len()
+        );
+        let pairs = braces(&code(HOST));
+        let mut blocks: Vec<(usize, usize)> =
+            pushes.iter().filter_map(|&at| innermost(&pairs, at)).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        for (at, args) in &planned {
+            assert!(
+                args[0].contains("shadow.span()"),
+                "host.rs:{}: planned is keyed by {:?}, not the copy's span (`shadow.span()`) — \
+                 the key `traffic` records, so `F` joins this call's copy and no other",
+                line_of(HOST, *at),
+                args[0]
+            );
+            assert!(
+                blocks.contains(&innermost(&pairs, *at).expect("a call is in a block")),
+                "host.rs:{}: planned does not stand in the block that pushes its joined range",
+                line_of(HOST, *at)
+            );
+        }
+        // And the pre-join side: one call, keyed the same way.
+        let call = call_in(HOST, "declaration", (0, HOST.len()));
+        let (at, args) = call.unwrap_or_else(|why| panic!("host.rs: {why}"));
+        assert!(
+            args[0].contains("shadow.span()"),
+            "host.rs:{}: declaration is keyed by {:?}, not the copy's span",
+            line_of(HOST, at),
+            args[0]
+        );
+    }
+
+    /// The body of the function whose signature starts with `signature`: from
+    /// the `{` after it to its matching `}`. `None` when the source has no
+    /// such signature, so a control source need not have one.
+    fn body(text: &str, signature: &str) -> Option<(usize, usize)> {
+        let at = text.find(signature)?;
+        let open = at + text[at..].find('{')?;
+        let close = braces(&code(text)).into_iter().find(|&(o, _)| o == open)?.1;
+        Some((open, close))
+    }
+
+    /// `at`'s line in `text`, for a failure a human can act on.
+    fn line_of(text: &str, at: usize) -> usize {
+        text[..at].matches('\n').count() + 1
+    }
+
+    /// The value the `CardRange` literal in `block` gives its field `name`:
+    /// the expression after `name:`, `name` itself for the shorthand
+    /// (`picked,`), and `None` when the literal does not set it. The literal's
+    /// own braces are walked, so a nested call's commas are not fields.
+    fn field(block: &str, name: &str) -> Option<String> {
+        let start = *occurrences(block, "CardRange {").first()? + "CardRange {".len();
+        let code = code(block);
+        let mut depth = 1usize;
+        let mut from = start;
+        for i in start..code.len() {
+            match code[i] {
+                b'{' | b'(' | b'[' => depth += 1,
+                b'}' | b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                b',' if depth == 1 => {
+                    let set = block[from..i].trim();
+                    from = i + 1;
+                    if let Some((key, value)) = set.split_once(':') {
+                        if key.trim() == name {
+                            return Some(value.trim().to_string());
+                        }
+                    } else if set == name {
+                        return Some(name.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The arguments of the call whose name starts at `at`, split at the
+    /// commas outside another pair of brackets, so a nested call's arguments
+    /// are not the call's own. `None` if it does not close.
+    fn arguments(text: &str, at: usize) -> Option<Vec<String>> {
+        let code = code(text);
+        let open = at + code[at..].iter().position(|&b| b == b'(')?;
+        let mut depth = 0usize;
+        let mut commas = Vec::new();
+        let mut close = None;
+        for (i, &b) in code.iter().enumerate().skip(open) {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                b',' if depth == 1 => commas.push(i),
+                _ => {}
+            }
+        }
+        let close = close?;
+        let mut args = Vec::new();
+        let mut from = open + 1;
+        for comma in commas.into_iter().chain(std::iter::once(close)) {
+            args.push(text[from..comma].trim().to_string());
+            from = comma + 1;
+        }
+        // A trailing comma is not an argument: `f(a, b,)` takes two, and a
+        // multi-line call is written that way.
+        while args.last().is_some_and(|a| a.is_empty()) {
+            args.pop();
+        }
+        Some(args)
+    }
+
+    /// Every call of `cardcensus::<name>(` in `text`, as its byte offset and
+    /// its arguments.
+    fn calls(text: &str, name: &str) -> Vec<(usize, Vec<String>)> {
+        let needle = format!("cardcensus::{name}(");
+        occurrences(text, &needle)
+            .into_iter()
+            .filter_map(|at| arguments(text, at).map(|args| (at, args)))
+            .collect()
+    }
+
+    /// The one call of `cardcensus::<name>(` inside `span`, or what is wrong
+    /// with the source.
+    fn call_in(
+        text: &str,
+        name: &str,
+        (from, to): (usize, usize),
+    ) -> Result<(usize, Vec<String>), String> {
+        let mut found: Vec<(usize, Vec<String>)> = calls(text, name)
+            .into_iter()
+            .filter(|(at, _)| from <= *at && *at < to)
+            .collect();
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => Err(format!("no `cardcensus::{name}(` in it")),
+            n => Err(format!("{n} calls of `cardcensus::{name}(` in it: one is the contract")),
+        }
+    }
+
+    /// Every `for` loop in `span`: the keyword's byte, the `{` it opens and
+    /// that block's `}`.
+    fn loops(text: &str, (from, to): (usize, usize)) -> Vec<(usize, usize, usize)> {
+        let code = code(text);
+        let pairs = braces(&code);
+        let mut all = Vec::new();
+        let mut i = from;
+        while i + 4 < to {
+            if &code[i..i + 3] == b"for"
+                && code[i + 3].is_ascii_whitespace()
+                && (i == 0 || !(code[i - 1].is_ascii_alphanumeric() || code[i - 1] == b'_'))
+                && let Some(open) = (i..to).find(|&j| code[j] == b'{')
+                && let Some(&(_, close)) = pairs.iter().find(|&&(o, _)| o == open)
+            {
+                all.push((i, open, close));
+                i = open;
+            }
+            i += 1;
+        }
+        all
+    }
+
+    /// The innermost `for` block `at` sits in: the loop whose body runs it
+    /// once per iteration.
+    fn innermost_loop(loops: &[(usize, usize, usize)], at: usize) -> Option<(usize, usize)> {
+        loops
+            .iter()
+            .filter(|&&(_, open, close)| open < at && at < close)
+            .min_by_key(|&&(_, open, close)| close - open)
+            .map(|&(_, open, close)| (open, close))
     }
 }

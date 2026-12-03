@@ -45,6 +45,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use victory_shader::emit::store::StoreClass;
+
 use crate::host::HostList;
 use crate::shadow::Shadow;
 
@@ -324,13 +326,37 @@ pub(crate) fn log(frames: f64) {
     );
 }
 
-/// Declared writes, per copy, and those of `picked`.
-pub(crate) fn with(mut back: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, picked: &[Range]) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+/// A picked look's `range` added to `ranges` unless that identical range — the
+/// extent, the class and the stage — is already there.
+///
+/// The extent alone is not the test. A picked range says a view nothing named
+/// wrote those bytes; merged into a classed declaration of the same extent it
+/// would leave the class speaking for bytes no journal can account for (a
+/// whole-buffer dword view and a picked look of the same 64 KiB is exactly
+/// that, and `covered` would be true). As its own entry the join keeps `NONE`
+/// absorbing (host.rs `joined_ranges`) and the extent reads `unknown view`.
+fn add_range(
+    ranges: &mut Vec<(usize, usize, StoreClass, Option<bool>)>,
+    range: (usize, usize, StoreClass, Option<bool>),
+) {
+    if !ranges.contains(&range) {
+        ranges.push(range);
+    }
+}
+
+/// Declared writes, per copy, and those of `picked`: a range found written
+/// through a view nobody declared carries no store class and no stage, which
+/// is what the census counts as `unknown view` (address, end, class, stage) —
+/// and it is added beside a declaration of the same extent, never merged into
+/// one ([`add_range`]).
+pub(crate) fn with(
+    mut back: Vec<(Arc<Shadow>, Vec<(usize, usize, StoreClass, Option<bool>)>)>,
+    picked: &[Range],
+) -> Vec<(Arc<Shadow>, Vec<(usize, usize, StoreClass, Option<bool>)>)> {
     for (copy, at, len) in picked {
-        let range = (*at, *at + *len);
+        let range = (*at, *at + *len, StoreClass::NONE, None);
         match back.iter_mut().find(|b| Arc::ptr_eq(&b.0, copy)) {
-            Some((_, ranges)) if ranges.contains(&range) => {}
-            Some((_, ranges)) => ranges.push(range),
+            Some((_, ranges)) => add_range(ranges, range),
             None => back.push((copy.clone(), vec![range])),
         }
     }
@@ -340,6 +366,29 @@ pub(crate) fn with(mut back: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, picked: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picked range is added beside a classed declaration of the same bytes,
+    /// not merged into it: the class it has none of would otherwise speak for
+    /// bytes no journal can account for. Both orders — the classed range first
+    /// and the picked look first — give the same pair, because the test is the
+    /// whole range, not the extent; the join then keeps `NONE` absorbing and
+    /// the extent reads `unknown view` whichever way round it arrived.
+    #[test]
+    fn a_picked_range_is_never_swallowed_by_a_classed_one() {
+        let classed = (0x1000, 0x11000, StoreClass::DWORD, Some(true));
+        let picked = (0x1000, 0x11000, StoreClass::NONE, None);
+        // The classed declaration first, then the picked look.
+        let mut ranges = vec![classed];
+        super::add_range(&mut ranges, picked);
+        assert_eq!(ranges, [classed, picked], "the picked range was swallowed");
+        // The picked look first, then the classed declaration.
+        let mut ranges = vec![picked];
+        super::add_range(&mut ranges, classed);
+        assert_eq!(ranges, [picked, classed], "the classed range was dropped");
+        // The identical range twice is still one.
+        super::add_range(&mut ranges, classed);
+        assert_eq!(ranges.len(), 2);
+    }
 
     fn state(sizes: &[u64]) -> State {
         let mut state = State::default();

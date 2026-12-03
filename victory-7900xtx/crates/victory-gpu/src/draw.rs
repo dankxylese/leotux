@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use victory_shader::emit::store::StoredView;
+use victory_shader::emit::store::{StoreClass, StoredView};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
@@ -494,6 +494,16 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// The stage the census attributes what this draw declares to: `Some(true)`
+    /// compute, `Some(false)` the pixel stage, `None` when a stage of the bound
+    /// pipeline has stores the translator could not name (T007 §5.1). Carried
+    /// inertly by a build without the census.
+    stage: Option<bool>,
+    /// The store sites the stages bound here execute, summed over them: what
+    /// a journal would mark, one site times one invocation a mark (cardcensus).
+    /// Taken by the draw or dispatch that bound them.
+    #[cfg(feature = "diagnostics")]
+    sites: u32,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1828,6 +1838,19 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        // The stage the census attributes this draw's declarations to: compute
+        // or pixel, and unnameable when a stage of the pipeline has stores the
+        // translator could not name (T007 §5.1) — the ranges it declares have
+        // no writer a journal could go by.
+        let unnamed = p.stages.iter().any(|s| {
+            let t = s.translated();
+            t.stores && t.stored.is_none()
+        });
+        self.stage = (!unnamed).then_some(compute);
+        // (A command dropped before its pendings were taken leaves none for
+        // the next one.)
+        #[cfg(feature = "diagnostics")]
+        let _ = list.take_declared();
         // What the slots made here let go of is buried together.
         let _retiring = crate::descriptor::host::retire_scope();
         // Textures picked by index, before anything asks for them.
@@ -1918,8 +1941,18 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        // The store sites the stages bound here execute: the census's marks,
+        // one per site and invocation (cardcensus). A stage whose stores could
+        // not be named contributes none, so its ceiling is a floor.
+        #[cfg(feature = "diagnostics")]
+        let mut sites = 0u32;
         for stage in &p.stages {
             let t = stage.translated();
+            #[cfg(feature = "diagnostics")]
+            {
+                let named: u32 = t.stored.iter().flatten().map(|v| u32::from(v.sites)).sum();
+                sites = sites.saturating_add(named);
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
@@ -2096,16 +2129,27 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(
-                    list,
-                    address,
-                    param,
-                    compute,
-                    writes && (!write_skip() || !t.stores || may_write(t.stored.as_deref(), slot, 0)),
-                ) {
+                // Declared (and with what class) or not: the class is the
+                // stores that name the view; a view declared only because the
+                // code was not narrowed has none.
+                let write = writes
+                    .then(|| {
+                        if !write_skip() || !t.stores {
+                            Some(StoreClass::NONE)
+                        } else {
+                            declares(t.stored.as_deref(), slot, 0)
+                        }
+                    })
+                    .flatten();
+                if !self.root_uav(list, address, param, compute, write) {
                     return false;
                 }
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            // The bind's sites, for the pendings its draw or dispatch takes.
+            self.sites = sites;
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -2130,7 +2174,7 @@ impl State {
         address: Option<u64>,
         param: u32,
         compute: bool,
-        writes: bool,
+        write: Option<StoreClass>,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2152,13 +2196,14 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         let pipeline = self.pipeline;
+        let stage = self.stage;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
-            if writes {
+            if let Some(class) = write {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
-                s.gpu_writes(list, a, len);
+                s.gpu_writes(list, a, len, class, stage);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -2958,7 +3003,7 @@ impl State {
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 let _ = crate::residency::take_staging_deferred();
-                readable(list, sampled.kind, view, true);
+                readable(list, sampled.kind, view, Some(StoreClass::NONE), self.stage);
                 crate::texture::PICKING.set(None);
             }
             // A staging buffer refused or put off (`crate::residency`) leaves
@@ -3197,6 +3242,25 @@ impl State {
             crate::host::rtstamps::after(&list.list, stamp, self.stamp_kind(p), p.pso.as_raw() as usize, &p.name);
         }
         self.buffers_written();
+        #[cfg(feature = "diagnostics")]
+        {
+            // What a journal would mark for this dispatch: its copies' store
+            // sites times the threads that run them, once for each copy it
+            // declared through.
+            let sites = std::mem::take(&mut self.sites);
+            let per_group = size
+                .or_else(|| p.stages.first().and_then(|s| s.translated().threads))
+                .unwrap_or([1, 1, 1]);
+            let invocations = u64::from(x)
+                .saturating_mul(u64::from(y))
+                .saturating_mul(u64::from(z))
+                .saturating_mul(u64::from(per_group[0]))
+                .saturating_mul(u64::from(per_group[1]))
+                .saturating_mul(u64::from(per_group[2]));
+            for shadow in list.take_declared() {
+                crate::cardcensus::pending(shadow.span(), sites, Some(invocations));
+            }
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -3743,7 +3807,8 @@ impl State {
         TESTED_DEPTH.set((before.0, false));
         let view = host.mirror(index, handle, true);
         if let Some(view) = &view {
-            readable(list, u.kind, view, may_write(stored, u.slot, u.table_offset_dwords));
+            let write = declares(stored, u.slot, u.table_offset_dwords);
+            readable(list, u.kind, view, write, self.stage);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(view) {
                 host.texture_slot_tabled(index, true);
@@ -3937,7 +4002,8 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view, may_write(stored, u.slot, u.table_offset_dwords));
+                        let write = declares(stored, u.slot, u.table_offset_dwords);
+                        readable(list, u.kind, &view, write, self.stage);
                     }
                 }
                 for k in selected {
@@ -3948,7 +4014,7 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view, true);
+                        readable(list, kind, &view, Some(StoreClass::NONE), self.stage);
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -4020,7 +4086,7 @@ impl State {
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view, true);
+                            readable(list, kind, &view, Some(StoreClass::NONE), self.stage);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv {
@@ -4077,7 +4143,7 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view, true);
+                            readable(list, kind, &view, Some(StoreClass::NONE), self.stage);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4338,6 +4404,15 @@ impl State {
             && p.stages.iter().any(|s| s.shader.probe.is_some())
         {
             self.light_probe(list, p, false);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            // A draw's invocations are the rasterizer's: its copies' store
+            // sites are counted, and no ceiling covers them.
+            let sites = std::mem::take(&mut self.sites);
+            for shadow in list.take_declared() {
+                crate::cardcensus::pending(shadow.span(), sites, None);
+            }
         }
     }
 
@@ -4908,30 +4983,42 @@ pub(crate) fn narrow_declarations() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COMPARE_NARROW").is_none_or(|v| v != "0"))
 }
 
-/// Whether a stage whose code stores through `stored` may write the view at
+/// What a stage whose code stores through `stored` declares the view at
 /// `slot` (the descriptor `dwords` into its table; `0` for a root view):
-/// false only when the translation names the views it stores through and
-/// this is not one of them. True when it cannot tell.
+/// `None` when the translation names the views it stores through and this is
+/// not one of them, else the store class of the stores that name it — the
+/// union of them, since a journal must write what any of them stores — and
+/// `Some(StoreClass::NONE)` when it cannot tell, which the census counts as
+/// an unknown view and never as dword. That holds for the whole extent, not
+/// just this declaration: the join in `host.rs` keeps `NONE` absorbing, so a
+/// range this hands over without a class is `unknown view` however else the
+/// same bytes were declared.
 ///
 /// A view within a descriptor's eight dwords of one the code stores through
 /// counts as stored through: the translation names a store's descriptor by
 /// the dword the load that brought it in starts at, and a descriptor that
-/// straddles such a load would otherwise be left out. The view's store class
-/// and site count are not read here: the declaration is exactly what it was
-/// before they existed.
-fn may_write(stored: Option<&[StoredView]>, slot: u8, dwords: u32) -> bool {
+/// straddles such a load would otherwise be left out.
+fn declares(stored: Option<&[StoredView]>, slot: u8, dwords: u32) -> Option<StoreClass> {
     if !narrow_declarations() {
-        return true;
+        return Some(StoreClass::NONE);
     }
     match stored {
-        None => true,
+        None => Some(StoreClass::NONE),
         Some(views) => views
             .iter()
-            .any(|v| v.slot == slot && v.at.is_none_or(|at| at.abs_diff(dwords) < 8)),
+            .filter(|v| v.slot == slot && v.at.is_none_or(|at| at.abs_diff(dwords) < 8))
+            .map(|v| v.class)
+            .reduce(StoreClass::or),
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View, write: bool) {
+fn readable(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    write: Option<StoreClass>,
+    stage: Option<bool>,
+) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -4945,11 +5032,13 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, write: bool) {
             if STORES.get() || !write_skip() {
                 // Narrowed only for a shader that can store somewhere
                 // (`VICTORY_WRITE_SKIP=0` declares every view whatever the
-                // code does, and `narrow_declarations` off with it).
-                if write || !STORES.get() || !write_skip() {
+                // code does, and `narrow_declarations` off with it; a view
+                // declared only because of that has no class of its own).
+                if write.is_some() || !STORES.get() || !write_skip() {
+                    let class = write.unwrap_or(StoreClass::NONE);
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(address, len, 0);
-                    shadow.gpu_writes(list, address, len);
+                    shadow.gpu_writes(list, address, len, class, stage);
                 } else {
                     // The code stores elsewhere: this range is only read, and
                     // the card need not hash it (`narrow_declarations`).
