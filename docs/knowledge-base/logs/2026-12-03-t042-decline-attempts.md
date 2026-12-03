@@ -322,3 +322,33 @@ matter: drop the `entry` read and `refused` read; make the snapshot post-open an
 
 All on `origin/leotux-t042-decline-attempts`. Files changed by the production commit:
 `victory-7900xtx/crates/victory-gpu/src/watch.rs` only.
+
+## 12. Central GREEN, mutations, and full serial
+
+Focused GREEN at production `4049283f`: **10/10**. Every intended RED now passes;
+all three controls remain green (`run-dirs/review-gates/t042/focused-4049283f.log`).
+
+Three detached production mutations each failed their target test and were then reverted:
+
+- dropped `entry` capture: `a_reguard_between_attempts…` exits 101
+  (`review-gates/t042/mutate-drop-entry.log`);
+- dropped `refused` capture: same test exits 101 (`mutate-drop-refused.log`);
+- snapshot overwritten **after** the open: same test exits 101, proving the pre-open
+  `protected+clean`/`desynced=false` assertion is not vacuous
+  (`mutate-post-open-snapshot.log`).
+
+The tree was restored after each and is clean at `cddae4c2`.
+
+The first full serial invocation used the unprefixed environment and reported
+**578/11/43**: the eleven are the established host-backed CBV/exact-fill no-device
+failures, not a T042 regression (`full-cddae4c2-serial.log`). The required prefixed
+environment is the title's Wine prefix with native DXVK/vkd3d overrides. Under it the
+same HEAD reported **586 passed, 3 failed, 43 ignored**, with exactly the established
+runner-exposure failures and no new name (`full-cddae4c2-serial-prefixed.log`):
+
+- `descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in`;
+- `descriptor::tests::a_fresh_table_holds_the_half_views_past_its_range_starts`;
+- `titlewrite::tests::sites_are_not_written_into_the_source_tree`.
+
+State: **GREEN, awaiting fresh memory-model verification**. No runtime candidate has
+been built or launched.
