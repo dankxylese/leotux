@@ -921,6 +921,16 @@ mod tests {
         }
     }
 
+    /// That [`drain_site`] rejects `text` for `reason`: `is_err()` alone would
+    /// pass for whatever came first, and each control below is one shape with
+    /// one reason to be refused for.
+    fn rejected(text: &str, reason: &str) {
+        match drain_site(text) {
+            Ok(at) => panic!("accepted at byte {at}: {text:?}"),
+            Err(why) => assert!(why.contains(reason), "refused for the wrong reason: {why}"),
+        }
+    }
+
     #[test]
     fn a_tick_divides_by_its_own_frames() {
         let _turn = fresh();
@@ -1004,7 +1014,7 @@ mod tests {
         // is host.rs before T008c, and it has to be a failure rather than a
         // licence to forget the call.
         let none = "fn late_line(frames: f64) {\n}\n";
-        assert!(drain_site(none).is_err(), "zero calls must fail");
+        rejected(none, "no `cardcensus::line(frames);`");
 
         // Inside `fn late_line`: silent under `VICTORY_GPU_TIMING` and
         // `VICTORY_LATE_WAIT=0`, which return before it.
@@ -1013,10 +1023,7 @@ mod tests {
             "    cardcensus::line(frames);\n",
             "}\n",
         );
-        assert!(
-            drain_site(inside).is_err(),
-            "a drain inside fn late_line must fail"
-        );
+        rejected(inside, "inside fn late_line");
 
         // Inside the five-second block: one tick's frames over five seconds'
         // counters.
@@ -1030,7 +1037,7 @@ mod tests {
             "    }\n",
             "}\n",
         );
-        assert!(drain_site(gated).is_err(), "a five-second drain must fail");
+        rejected(gated, "five-second block");
 
         // Outside the meter's closure: it does not run on every tick.
         let elsewhere = concat!(
@@ -1043,10 +1050,7 @@ mod tests {
             "    cardcensus::line(frames);\n",
             "}\n",
         );
-        assert!(
-            drain_site(elsewhere).is_err(),
-            "a drain outside the meter_lines closure must fail"
-        );
+        rejected(elsewhere, "outside the meter_lines closure");
 
         // An argument that is not the tick's own frames: a five-second
         // divisor, or a fixed one.
@@ -1055,7 +1059,7 @@ mod tests {
                 "fn late_line(frames: f64) {{\n}}\nfn meter_lines(move || {{\n    \
                  late_line(frames);\n    {argument}\n}});\n"
             );
-            assert!(drain_site(&wrong).is_err(), "`{argument}` must fail");
+            rejected(&wrong, "the drain takes this tick's own frames");
         }
 
         // Two calls: one tick, one drain.
@@ -1068,7 +1072,7 @@ mod tests {
             "    cardcensus::line(frames);\n",
             "});\n",
         );
-        assert!(drain_site(twice).is_err(), "two drains must fail");
+        rejected(twice, "one tick, one drain");
     }
 
     #[test]

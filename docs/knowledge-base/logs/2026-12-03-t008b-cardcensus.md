@@ -84,8 +84,10 @@ the RED below is the missing call and not a scanner that cannot read the file;
 `tests::the_drain_contract_rejects_what_it_must` is its controls:
 one accepted source, then zero calls, a call inside `fn late_line`, a call
 inside `if five`, a call outside the meter's closure, `line(frames / 5.0)`,
-`line(1.0)`, and two calls, each rejected. Call sites are found with strings and
-comments blanked, so a comment that mentions the call is not a call.
+`line(1.0)`, and two calls — each rejected *for its own reason*, which the
+control asserts (an `is_err()` alone could pass because an earlier check fired).
+Call sites are found with strings and comments blanked, so a comment that
+mentions the call is not a call.
 `tests::a_five_second_gate_cannot_hide_a_drain` keeps the five-region detector,
 with the real `card_kinds()` drain inside that block as its positive control, so
 a scanner that stops seeing the block fails instead of passing quietly.
@@ -171,10 +173,10 @@ sample above.
   `Executable unittests src/lib.rs
   (target/x86_64-pc-windows-msvc/diag/deps/victory_gpu-4634acdd423abdcf.exe)`.
   Cold rebuild of the test target after the last test was added: 2m 02s, which
-  is what the saved log shows. Two warnings, both pre-existing and in files
-  this lane never touched
-  (`descriptor.rs:2310` unused assignment, `host/card_steps.rs:792` dead
-  `forget`); none from `cardcensus.rs`.
+  is what the saved log shows. Two `victory-gpu` warnings, both pre-existing
+  and in files this lane never touched (`descriptor.rs:2310` unused assignment,
+  `host/card_steps.rs:792` dead `forget`), plus one in the `victory-shader`
+  dependency (also pre-existing); none from `cardcensus.rs`.
 - Clippy 1.98.1 (the pinned toolchain has it; the earlier log's "not installed"
   was the default 1.90): three warnings in this module, all on lines that
   predate this revision — `planned`'s 8 arguments (the pinned §2.3 signature),
