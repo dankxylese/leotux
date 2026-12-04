@@ -677,9 +677,11 @@ took (zero relay / sent-ahead / fetch-check lines), the scene was reached (96
 card lines between the last sub-10-copy look and the first qualified one, onset
 frame 1481), and nine population-qualified looks (102-104 copies, 1018-1028 MB)
 followed to onset+134 s. With the relay's send/merge class structurally absent
-the divergence **persisted and grew** 1,314,076 -> 27,115,879 words (16 spans per
+the divergence **persisted and grew** 1,314,077 -> 29,374,698 words (the trace's
+own summary line over the nine qualified looks; an earlier quote of 1,314,076 ->
+27,115,879 was the sum of the 16 printed detail blocks, a floor) (16 spans per
 look; the five reference spans at seven consecutive looks, 6.15M -> 12.05M
-words). The pre-registered persistence row is met (last 20.6x the first, last
+words). The pre-registered persistence row is met (last 22.4x the first, last
 >= 1M, nine looks from onset with the last at +134 s) => **consistent with
 H3-family; H2 is contradicted for the mass**. No T017 verdict, no FPS or
 KEEP/REVERT; the tracker refuses an FPS comparison as `inconclusive-workload`.
