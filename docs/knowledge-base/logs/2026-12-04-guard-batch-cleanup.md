@@ -1,7 +1,7 @@
 # GUARD_BATCH cleanup — the verifier's four non-blocking items
 
 State: **production-ready** — the tests head `792f6744` measured GREEN by the orchestrator
-(`batch_`: 17 passed, 0 failed, 1 ignored), and the production round is `de598fca`; awaiting
+(`batch_`: 17 passed, 0 failed, 1 ignored), and the production round is `4c4f9cc8`, awaiting
 the orchestrator's rerun of the `batch_` filter and the full serial gate, which is what moves
 this to GREEN. Branch `leotux-guard-batch-cleanup`, worktree
 `worktrees/guard-batch-cleanup`, based on master `f58f2b65` (the merge `6477fe88` and the
@@ -20,7 +20,7 @@ gap, span rule, covered-block handling, the decline decision or the default.
 | 3 | `Gate::EveryViewRefused`'s doc describes the covered-block give-back refusal | docs | **applied** (tests/docs commit) |
 | 4 | a block `held` alone: no span, both ranges keep their own calls | test | **applied** (tests/docs commit) |
 
-Commits: `792f6744` the held-alone test, the gate doc and this log; then `de598fca`
+Commits: `792f6744` the held-alone test, the gate doc and this log; then `4c4f9cc8`
 `watch: guard-batch cleanup — the switch is primed and the views are not built when off`
 (items 1-2). Items 1 and 2 are production changes in `watch.rs` and were kept out of the
 tests-only commit, as the handoff requires; they were committed after the orchestrator
