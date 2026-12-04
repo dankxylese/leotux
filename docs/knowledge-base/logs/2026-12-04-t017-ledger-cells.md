@@ -446,9 +446,8 @@ The ten new filters from §3 — their lines are `upcheck.rs:5046`, `:5114`,
 ordinary tests of `host::upcheck::tests`, unchanged and expected green**: the
 ledger lane's eleven, the wiring lane's nine, and
 `notes_are_cut_to_whole_words`. The 11 `#[ignore]`d process fixtures are not run.
-That is **31 ordinary tests and 11 ignored = 42**, where the correction round's
-gate was 28 and 11, the first round's 27 and 11, and this round's own was 30 and
-11.
+That is **31 ordinary tests and 11 ignored = 42**: 27 and 11 at the first round,
+28 and 11 at the correction round, 30 and 11 at `2811e348`.
 
 The S1 test is the one that proves the print did not change shape: it asserts
 `printed` is three lines and `lines[2]` is the verdict, and `printed` gets there
@@ -674,9 +673,11 @@ change** again.
 
 `Join::Anchor`'s `sent` is `Knowns::anchor` (`upcheck.rs:3111`), and the only
 thing that makes the anchor epoch **begin** at the anchor is `clear_anchor`'s one
-call in `Look::end` (`:3236`). Nothing tested it: test 8 sends *after* the burst,
-and the only send that pre-dates an anchor in the suite (test 1's, `:5050`) is
-followed by no further look — test 1's anchor look is its last. Delete `:3236`
+call in `Look::end` (`:3236`). Nothing exercised that call: the method's own
+clearing is tested at `:4479` (which calls `clear_anchor()` by hand), test 8
+sends *after* the burst, and the two sends that pre-date an anchor in the suite
+(test 1's, `:5050` and `:5069`) are followed by no further look — test 1's
+anchor look is its last. Delete `:3236`
 and the suite as it stood could not see it, while a send made before the anchor
 would print as evidence for the anchor join. That matrix is the line run107 reads
 a producer off, so a `sent-whole`/`sent-part` there that §4.5 says is *not*
@@ -698,7 +699,8 @@ send either, `clear_look` having taken the pre-anchor one at 100 — both
 `assert!(r.cells[1].contains("fails CARD-ONLY 0/0/4"))` (`:5599`). With the epoch
 never started, `knowns.anchor(7, 0)` still answers `Whole`, so the anchor line
 prints `fails CARD-ONLY 4/0/0`, and the negative token assertion beside it
-(`:5600`) fails with it. Nothing else moves: the four words are `persisted`
+(`:5600`) would fail with it — though `:5599` panics first, so `:5600` is never
+reached. Nothing else moves: the four words are `persisted`
 either way, `fails.total()` is still 4, `appeared` is still 0, and both lines
 still print `closes yes` — so no closure check refuses, and no other fixture has
 a pre-anchor send plus a look past the anchor to see it. That is why the token is
@@ -731,4 +733,5 @@ The module now holds **42 `#[test]`s**, 11 of them `#[ignore]`d: **31 ordinary**
 11 ignored**; the prefixed full serial **644 + 1 = 645 passed / 2 failed / 43
 ignored**, the same two established descriptor-exposure failures. Both figures
 are the arithmetic of the suite, not a measurement — the orchestrator runs them,
-as it ran the mutations rows 16-21 name.
+as it ran row 21's mutation at this head (30 passed / 1 failed); the earlier rows
+are the lane's analysis.

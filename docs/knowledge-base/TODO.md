@@ -784,8 +784,29 @@ pre-existing `host::stamps` order-dependence in the feature build) and the
 non-feature serial 635/2/43. `VICTORY_UPCOPY_GATES=1` is what lets a verdict be
 `Pass`/`Fail`; unset, every verdict is `Inconclusive`. The call site that prints
 `printed()` is verified by compile and the first live run, not by a test. The instrument/population design is
-`run-dirs/fleet/run102-instrument-design.md`; its arm is run107, not yet built
-or queued.
+`run-dirs/fleet/run102-instrument-design.md`.
+
+**The ledger's cells are merged at `a38160ea`** (`leotux-t017-ledger-cells`, from
+`f58f2b65`): print-only per-ledger attribution — a `up-copy cells at rest` line
+with the 3x3 Cell×SentHow matrix for the FAIL set (`Persisted + Moved`, late
+copies excluded and counted) and for `appeared`, row/column/total sums, closure
+against `fail_count()` and `appeared` (`closes yes`, else `total MISMATCH` +
+named refusals), and a bounded `up-copy spans` line (top 8 by words, address,
+bytes, pieces, cell/sent, copy start, `unplaced`); header names the epoch
+(`({join} join; cell at this look, send since frame {f})`) and the FAIL set is
+bucketed by the JOIN's `SentHow`, `kept_now` by the look's, so `appeared`'s
+subtraction still holds. **42 tests / 31 ordinary**, 11 ignored; prefixed
+merged-master serial **646/2/43**, the two descriptor failures. Four verdicts:
+the first two each raised substantive findings (older-look send epoch; origin
+untested), the third found the anchor epoch's start unwitnessed (fixed by a
+pre-anchor-send fixture, `clear_anchor()` removal kills it), the fourth
+cosmetic-only. Two limits stand: both `look.origin` call sites are run-only
+(the live check is `0 failing words without an origin`), and the lines carry no
+declared/written axis — `written()` still comes from the capped `known()`
+sample, so an H3 row reads "consistent with". The run107 conditions are written
+(`run-dirs/leotux-t017/conditions-run107-ledger.txt`) and refuse a build without
+the lines; the `f58f2b65` candidate is therefore superseded — a fresh build of
+master is the arm's candidate.
 
 ## [ ] T018 — A/B the first GPU write-journal candidate
 
