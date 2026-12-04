@@ -597,7 +597,9 @@ pub(crate) fn live_span_bytes() -> u64 {
 /// by-address (RT BVH) arenas — which are counted in [`WINDOW_CARD_BYTES`] but
 /// carry a card side and are in [`CARDED`], so they are inside the look's
 /// population, not outside it — and those mapped with no CPU side at all
-/// (design §4.1b, §4.6).
+/// (design §4.1b, §4.6). Its caller is the population print's `windows
+/// outside this population` term, which is the wiring's, not this lane's.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn window_outside_bytes() -> (u64, u64) {
     let bvh = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed);
     (
@@ -7215,7 +7217,9 @@ impl Shadow {
     /// Diagnostics: the asking after which the page holding `at` was last
     /// taken — on the copy's own 64 KiB grid ([`Shadow::card_piece_of`], not
     /// `at / PIECE`), the unit the take note is per. `None` when the copy has
-    /// no card side.
+    /// no card side. Its caller is `look()`'s `Before.take`, which is the
+    /// wiring's, not this lane's.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn card_take(&self, at: usize) -> Option<u64> {
         self.card.as_ref()?;
         let page = self.card_piece_of(at) as usize;

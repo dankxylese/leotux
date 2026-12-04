@@ -8,12 +8,14 @@ between that design and the code: it fixes the pure seams the production round
 implements, and it records where the design's citations no longer hold at
 `83a98c9b`.
 
-State: **`production-ready`**. Two rounds, both in this branch: the contract and
+State: **`production-ready`**. Three rounds, all in this branch: the contract and
 twelve deterministic regression tests (`83c948b0`, measured RED: 201 unresolved
 names, `run-dirs/review-gates/t017-ledger/tests-red-83c948b0.log`), then the
-seams themselves (§11). No `cargo`, no Wine, no game in either round: the
-orchestrator measures every gate. §6 records the RED as it was measured at the
-tests-only head; §11 is what the tree has now.
+seams themselves (§11), then the verifier's nine (§12), and then the merge
+round's three findings and seven cosmetics (§13). No `cargo`, no Wine, no game in
+any round: the orchestrator measures every gate. §6 records the RED as it was
+measured at the tests-only head; §11 is what the tree has now; §13 is what the
+last round changed about *what `Terms` is built from*.
 
 ---
 
@@ -115,6 +117,14 @@ are the diagnosis. `balances()` adds it as a fifth term and holds for any input,
 which is what proves nothing was dropped twice or not at all (`compared` never
 claims a byte nobody dispatched).
 
+The split gate is evaluated **first**: a piece with more than `MAXSPLIT` pending
+runs is `part_pending` whatever else it is, so a *skipped* piece of that shape is
+counted in `part_pending` (and `hist[5]`) and in neither `dispatch_skipped` nor
+`skipped_pieces`. Its bytes are still in exactly one term, `balances()` still
+holds, and the histogram — not the skip count — is where that piece shows. That
+is a deliberate consequence of the order, not an omission, and `account()` says
+so at the branch.
+
 `in_scope_runs` subtracts the pending union from the piece and returns `None`
 when more than `MAXSPLIT` pending runs remain (excluded whole, `part_pending`).
 The excluded bytes are split by cause **at the byte**: the dirty share is the
@@ -137,14 +147,16 @@ impl Knowns {
     fn mark(&mut self, id: u64, span: (u64, u64), ranges: &[(usize, usize)]);  // both epochs
     fn sent(&self, id: u64, piece: usize) -> SentHow;        // the look epoch
     fn anchor(&self, id: u64, piece: usize) -> SentHow;      // the anchor epoch
-    fn clear_look(&mut self);      // at every look
+    fn clear_look(&mut self);      // after a look's join has read that epoch
     fn clear_anchor(&mut self);    // when the anchor look completes
     fn prune(&mut self, live: impl Fn(u64) -> bool);         // follows CARDED
 }
 ```
 
-The epochs are windows, not totals: `clear_look` at every look and
-`clear_anchor` when the anchor completes. That is what makes §4.5's
+The epochs are windows, not totals: `clear_look` **after** each look's join has
+read the look epoch (clear it first and the join reads an empty window, so every
+send disappears and every repair reads as a landing) and `clear_anchor` when the
+anchor completes. That is what makes §4.5's
 `repaired`/`vanished` split honest — a word a **landing** repaired between the
 looks has no send in the window and is `vanished`; a cumulative bit would file it
 `repaired` and turn the landing's INCONCLUSIVE into a PASS (test 14).
@@ -169,7 +181,7 @@ enum Basis { Own, Drained }
 struct LookFacts { in_cell: u64, in_cell_late: u64, sent_mb: u64, sent_ranges: u64, pending_words: u64 }
 
 struct Ledger { join, since_frame, w1, basis, fates: [u64; FATES], persisted_late, moved_late,
-                appeared, appeared_late, anchor_only, no_side, population_ok,
+                appeared, appeared_late, in_cell_late, anchor_only, no_side, population_ok,
                 sent_mb, sent_ranges, pending_words }
 impl Ledger { fn scored(&self)->u64; fn closes(&self)->bool; fn fail_count(&self)->u64;
               fn identity_ok(&self)->bool; fn line(&self)->String; }
@@ -202,20 +214,24 @@ enum Verdict { Fail, Inconclusive, Pass }
 struct Terms {
     gates_ok: bool,
     persisted: u64, moved: u64,          // late-excluded, built by Terms::of
-    appeared: u64, anchor_only: u64, late_cell: u64,
+    appeared: u64, anchor_only: u64, late_cell: u64,   // late_cell = the ledger's in_cell_late
+    persisted_late: u64, moved_late: u64, late_split_ok: bool,   // carried, and its reading (V4)
     basis: Basis, closes: bool, identity_ok: bool, population_ok: bool,
     no_side: u64, sent_ever_lost: u64,
 }
-impl Terms { fn of(ledger: &Ledger, gates_ok: bool, late_cell: u64, sent_ever_lost: u64) -> Terms; }
+impl Terms { fn of(ledger: &Ledger, gates_ok: bool, knowns: &Knowns) -> Terms; }
 fn verdict(t: &Terms) -> Verdict;
 ```
 
 `Terms::of` is the only way the wiring should build it: every ledger fact is
-taken from the ledger, so a caller cannot forget the T036 basis, the identity,
-the population or the no-side count. `verdict` then refuses **itself**:
+taken from the ledger, and `sent_ever_lost` from the `Knowns` the marks were
+made in, so a caller cannot forget the T036 basis, the identity, the population,
+the late split or the no-side count. The **only** argument that is still the
+caller's word is `gates_ok` — V1-V7 pass is decided by a harness, not by a look.
+`verdict` then refuses **itself**:
 
 1. `!gates_ok` → INCONCLUSIVE;
-2. `basis != Own || !closes || !identity_ok || !population_ok` → INCONCLUSIVE;
+2. `basis != Own || !closes || !identity_ok || !population_ok || !late_split_ok` → INCONCLUSIVE;
 3. `sent_ever_lost > 0 || no_side > 0` → INCONCLUSIVE;
 4. `persisted + moved ≥ 1` → FAIL;
 5. `appeared > 0 || anchor_only > 0 || late_cell > 0` → INCONCLUSIVE;
@@ -225,7 +241,23 @@ Line 2 is the T036 guard **in the instrument**, not in the caller (S1): a
 `Basis::Drained` ledger cannot reach a PASS even if a caller passes
 `gates_ok: true`. Test 13 asserts that through `verdict` itself, for the drained
 basis, a broken identity, a lost mark, a no-side word and an under-counted
-population.
+population — and, since S-A, for an anchor ledger carrying late words.
+
+Two of those terms were caller parameters until S-A, which is the same hole with
+other names. A wiring that passes `late_cell: 0` and `sent_ever_lost: 0` was able
+to reach PASS on a ledger whose late split was nonzero (the late exclusion
+empties the FAIL set, so `persisted + moved` reads 0). The lost count matters in
+the same way and is the sharper case: the cap's lost marks zero every `sent` bit,
+so a word a send repaired is filed `vanished` — with its residual beside it, so
+`identity_ok` still holds. A ledger whose words have left the population is then
+PASS-clean with nothing to show the loss; a ledger with repairs in it refuses on
+the residual, but for the wrong reason (a layer that vanished, not an instrument
+that lost its marks). Both are now read: the split from the ledger, the lost
+count from `&Knowns`. `late_split_ok` is **join-scoped** —
+V4 requires the zero on the anchor join, where a late copy has no anchor words at
+all, and the split's attributable form is the previous→current ledger, so it is
+not a fault there. `late_cell` is the ledger's own `in_cell_late`, so no caller
+can omit a late cell either.
 
 ---
 
@@ -506,11 +538,14 @@ here as it stood so the fix can be checked against the finding:
 | `shadow.rs` | `card_sent_now`, `card_pending_now`, `card_take`, `window_outside_bytes`; `Shadow::piece`/`pieces` widened to `pub(crate)` |
 | `faultbook.rs` | `CALIBRATION_BOOKS`, `Decoded`, `decode`, `derive_offset`, `Onset`, `onset_frame`, `calibration_missing` |
 
-The signatures are exactly those the tests call — the tests were not edited. The
-seams sit in `instrument` so that one `#[allow(dead_code)]` covers what the print
-wiring does not call yet; `pub(crate) use instrument::*;` is what makes the names
-`upcheck`'s own, as the design says they are, and keeps `use super::*` in
-`host::upcheck::tests` working unchanged.
+The seams sit in `instrument`, and each item carries its own
+`#[cfg_attr(not(test), allow(dead_code))]` — "this exists for the wiring, which is
+the next round" — so the diagnostics build is quiet about the seams and still
+warns about anything nobody declared. (C5 removed the one module-level
+`#[allow(dead_code)]` that used to hide exactly that; there is no module-level
+allow in `upcheck.rs` today, and nothing here may add one.) `pub(crate) use
+instrument::*;` is what makes the names `upcheck`'s own, as the design says they
+are, and keeps `use super::*` in `host::upcheck::tests` working unchanged.
 
 **Three renames, all on the instrument's side: two direct collisions, one
 ambiguous glob.**
@@ -559,9 +594,13 @@ inside `if upcheck::on()`, and only `look()`'s grid is touched):
 
 Until then the new items are reachable from the tests only, so the diagnostics
 build reports unused-item warnings for the ones nothing calls (the pattern the
-tree already uses elsewhere is `#[cfg_attr(not(test), allow(dead_code))]`; the
-`instrument` module carries one `#[allow(dead_code)]`). Warnings are not denied
-in this crate (`unused_must_use` aside), so this does not gate anything.
+tree already uses elsewhere is `#[cfg_attr(not(test), allow(dead_code))]`, one
+per item — the `instrument` module carries no blanket `#[allow(dead_code)]`, C5
+took it out). `shadow.rs`'s two new accessors are the same case and carry the
+same attribute: `card_take` is `look()`'s `Before.take` and `window_outside_bytes`
+is the population print's `windows outside this population` term, and neither has
+a caller until the wiring lands. Warnings are not denied in this crate
+(`unused_must_use` aside), so this does not gate anything.
 
 ### 11.3 `look()`'s grid, before and after
 
@@ -590,21 +629,38 @@ the copy.
 
 ### 11.4 The mutation controls
 
-Each is one line, and each is killed by a named assertion. They are for the four
-behavioural pins the build-RED could not reach (the grid, the basis, the identity,
-the trichotomy, the offset, the fate order).
+Each is one line, and each is killed by a named assertion. They are for the
+behavioural pins the build-RED could not reach (the grid, the basis, the
+identity, the trichotomy, the offset, the fate order). **The eleven measured
+controls — these six plus `s1basis`, `s8pop`, `epochs`, `skipped` and `slotmap` —
+are in `run-dirs/review-gates/t017-ledger/mutations2.log`**, each with `EXIT=101`
+(one test killed, nothing else); that log is the record, this table is the summary.
 
 | test | one-line mutation | killed at |
 |---|---|---|
-| 3, the piece grid | `upcheck.rs:1024`: `(start + at) / PIECE - start / PIECE` → `at / PIECE` | `upcheck.rs:2625` — `piece_index(span, 32768)` is 0, not 1 |
-| 5, the fates | `upcheck.rs:1319`: `cell == before.cell` → `cell != before.cell` | `upcheck.rs:2702` — a word still in CARD-ONLY reads `Moved`, not `Persisted` |
-| 6, the basis | `upcheck.rs:1628`: `basis: if … { Basis::Own } else { Basis::Drained }` → `basis: Basis::Own` | `upcheck.rs:2748` — `drained.basis` is `Own` |
-| 7, the identity | `upcheck.rs:1534`: drop `&& self.anchor_only == self.fates[Fate::Vanished as usize]` | `upcheck.rs:2781` — the drifted ledger reports `identity_ok` |
-| 8, FAIL first | `upcheck.rs:1720`: `if t.persisted + t.moved > 0` → `… && t.appeared == 0` | `upcheck.rs:2826` — the 88 %-appeared case reads INCONCLUSIVE |
-| 11, the offset | `faultbook.rs:195`: `Some((min - frame, …))` → `Some((min, …))` | `faultbook.rs:340` — 14.774 is one frame high |
+| 3, the piece grid | `upcheck.rs:1038`: `(start + at) / PIECE - start / PIECE` → `at / PIECE` | `upcheck.rs:2673` — `piece_index(span, 32768)` is 0, not 1 |
+| 5, the fates | `upcheck.rs:1333`: `cell == before.cell` → `cell != before.cell` | `upcheck.rs:2743` — the `Persisted` case reads `Moved` in the order loop |
+| 6, the basis | `upcheck.rs:1649`: `basis: if … { Basis::Own } else { Basis::Drained }` → `basis: Basis::Own` | `upcheck.rs:2824` — `drained.basis` is `Own` |
+| 7, the identity | `upcheck.rs:1555`: drop `&& self.anchor_only == self.fates[Fate::Vanished as usize]` | `upcheck.rs:2857` — the drifted ledger reports `identity_ok` |
+| 8, FAIL first | `upcheck.rs:1768`: `if t.persisted + t.moved > 0` → `… && t.appeared == 0` | `upcheck.rs:2897` — the 88 %-appeared case reads INCONCLUSIVE |
+| 11, the offset | `faultbook.rs:195`: `Some((min - frame, …))` → `Some((min, …))` | `faultbook.rs:346` — 14.774 is one frame high |
 
 The `min - frame` mutation is the estimator's own correction; a median instead of
 a minimum (`let min = m[m.len() / 2];`) is killed by the same assertion.
+
+**This round's three pins are new and their gate has not been run** (the lane
+runs no cargo; the orchestrator measures). Their mutations, with the line each is
+expected to be killed at in this head:
+
+| pin | one-line mutation | expected kill |
+|---|---|---|
+| S-B, `LookMap`'s coalescer | `upcheck.rs:1394`: delete `&& run.cell == before.cell` (or any one of the five) | `upcheck.rs:2793` — the word whose only change is that attribute reads one run, not two |
+| S-A, the anchor late split | `upcheck.rs:1740`: `… \|\| persisted_late + moved_late == 0` → `true` | `upcheck.rs:2978` — the anchor ledger's split reads `ok` |
+| S-A, the lost count | `upcheck.rs:1746`: `sent_ever_lost: knowns.lost` → `sent_ever_lost: 0` | `upcheck.rs:2959` — the PASS-clean ledger PASSes with marks lost |
+
+Each of the three is the *instrument* refusing a shape its caller used to be able
+to declare clean, so a control that survives is worth more attention than one
+that kills: it would mean the fixture, not the gate, is what refuses.
 
 ### 11.5 The namespace and variant sweeps (and why `Sent` was missed)
 
@@ -678,20 +734,49 @@ touches a piece's end").
 The filters' *names* are unchanged; three new ones were added (S1, S4, S8 →
 §12), so there are **fifteen** ordinary tests in the lane, not twelve.
 
-`host::upcheck::tests`: `the_two_axes_cover_every_word_once` `:2466`,
-`the_look_line_accounts_for_every_byte` `:2545`,
-`sent_ever_sees_ranges_the_cap_dropped` `:2619`,
-`a_page_never_taken_is_scored_not_skipped` `:2659`,
-`the_ledger_gives_every_word_one_fate` `:2679`,
-`the_ledger_refuses_a_drained_basis` `:2733`,
-`anchor_only_is_vanished` `:2762`, `the_verdict_is_fail_first` `:2790`,
-`the_verdict_refuses_what_the_ledger_knows` `:2842`,
-`the_anchor_epoch_is_not_the_look_epoch` `:2879`,
-`appeared_cannot_be_bought_by_an_under_count` `:2910`.
-`shadow::relay_tests::pending_is_dirty_union_sent` `shadow.rs:1543` (unchanged).
+`host::upcheck::tests`: `the_two_axes_cover_every_word_once` `:2522`,
+`the_look_line_accounts_for_every_byte` `:2593`,
+`sent_ever_sees_ranges_the_cap_dropped` `:2667`,
+`a_page_never_taken_is_scored_not_skipped` `:2707`,
+`the_ledger_gives_every_word_one_fate` `:2727`,
+`the_ledger_refuses_a_drained_basis` `:2809`,
+`anchor_only_is_vanished` `:2838`, `the_verdict_is_fail_first` `:2866`,
+`the_verdict_refuses_what_the_ledger_knows` `:2923`,
+`the_anchor_epoch_is_not_the_look_epoch` `:3004`,
+`appeared_cannot_be_bought_by_an_under_count` `:3042`.
+`shadow::relay_tests::pending_is_dirty_union_sent` `shadow.rs:1545`
+(`:1543` plus the two-line attribute `card_take` took above it).
 `faultbook::book_tests`: `the_first_record_of_a_book_is_not_its_first_frame`
-`:306`, `the_offset_comes_from_the_calibration_books` `:335`,
-`the_onset_frame_lies_in_a_book_window` `:363`.
+`:312`, `the_offset_comes_from_the_calibration_books` `:341`,
+`the_onset_frame_lies_in_a_book_window` `:369`.
+
+The earlier figures in this section were the `5a06f84d` head's; the three
+findings of the merge round moved the ledger's tests again (`upcheck.rs` only —
+`shadow.rs` moved by its two annotations, `faultbook.rs` not at all).
+
+**How the fifteen were measured, and why composition is the honest word
+(C-e).** Two green logs exist and **neither ran all fifteen**:
+`green-b9aced7f.log` ran `the_` (7 + 2 ignored), then `sent_ever_sees…`,
+`a_page_never_taken…` and `anchor_only_is_vanished` by name, shadow 1 and
+faultbook 3 — and one faultbook test failed, so it is 13 of 15 with
+`appeared_cannot…` not run; `green-5a06f84d.log` ran `the_`, then
+`appeared_cannot…`, `the_verdict_refuses…` and `the_anchor_epoch…` by name (two
+of those three already inside `the_`), shadow 1 and faultbook 3 — 13 of 15, with
+`sent_ever_sees…` and `a_page_never_taken…` not run. The by-name lists are the
+gap in both: the four tests that do **not** start with `the_` are
+`sent_ever_sees_ranges_the_cap_dropped`, `a_page_never_taken_is_scored_not_skipped`,
+`anchor_only_is_vanished` and `appeared_cannot_be_bought_by_an_under_count`, and
+each log ran three of them.
+
+Between the two, all fifteen have been measured green: `upcheck.rs` and
+`shadow.rs` are byte-identical at `b9aced7f` and `5a06f84d` (`git diff --stat
+b9aced7f 5a06f84d` touches `faultbook.rs` and the two docs only), so the ten
+upcheck tests and the one shadow test that `b9aced7f` ran stand for `5a06f84d`,
+whose own run adds the missing `appeared_cannot…` and the three faultbook tests.
+**The gate to run is the seven-row table below** — `the_`, the four by name,
+shadow, `faultbook::the_` — which is what makes the composition unnecessary; the
+merge round's edits then need their own run, because the fifteen's *lines* and
+two of their fixtures changed.
 
 | filter | matched | run | ignored | shape |
 |---|---|---|---|---|
@@ -774,10 +859,50 @@ what it claims. The fixtures now show both: a one-frame pair reads
    from the same fill.
 2. Then `record()` → `Knowns::mark` (before the cap, both epochs) and `line()`'s
    whole/part split.
-3. Then `LookMap` at the end of `look()`, `clear_look` at every look, and the
-   anchor map kept undrained with `clear_anchor` at the anchor.
-4. Then the two ledger prints, `Terms::of` and `verdict`.
+3. Then `LookMap` at the end of `look()`, and the anchor map kept undrained with
+   `clear_anchor` at the anchor. `clear_look` runs **after** that look's join
+   has read the look epoch — not "at every look" and never before the join: the
+   join's `Now.sent` is the window the epoch holds, so clearing first would read
+   an empty window, file every repair as `vanished`, and pass on it. The order in
+   one look is: read the epoch (the join) → `clear_look`.
+4. Then the two ledger prints, `Terms::of(ledger, gates_ok, &knowns)` and
+   `verdict` — the `Knowns` is the one `record()` marked, not a fresh one.
 5. Then V7's engine over the preserved books (`decode`/`derive_offset`/
    `onset_frame`/`calibration_missing`).
 6. Change 6's eight collector counters last — they are the collector's
    denominator, not the ledger's.
+
+---
+
+## 13. The merge round: three findings, and the cosmetics
+
+Three substantive findings and seven cosmetics were raised on `5a06f84d` before
+the merge. All ten are closed here, and each substantive one is pinned by an
+assertion in a test that already existed (no sixteenth test — the count stays
+fifteen, and the gate table of §11.7 is unchanged).
+
+| # | what was wrong | what changed | pinned by |
+|---|---|---|---|
+| **S-A** | `Terms::of` subtracted `persisted_late`/`moved_late` and never carried them, and both `late_cell` and `sent_ever_lost` were the caller's word. V4 requires a nonzero late split on the anchor ledger to be an instrument fault; `Knowns.lost` already held the lost count. A wiring passing `late_cell: 0, sent_ever_lost: 0` could reach PASS on either fault. | `Ledger.in_cell_late` carries the look's late-cell count; `Terms` carries `persisted_late`, `moved_late` and `late_split_ok`; `Terms::of(ledger, gates_ok, knowns)` reads all three (the lost count from `Knowns.lost`); `verdict` refuses `!late_split_ok` with the other instrument witnesses. `late_split_ok` is join-scoped: a fault on the anchor, the attributable form on the previous join. | test 13 — the late-split ledger (FAIL set empty, `fail_count() == 0`) and the lost-mark `Knowns`, both through `verdict`; plus the split alone with the late cell cleared |
+| **S-B** | `LookMap`'s coalescing branch was never executed: every fixture added one word per piece, and `runs()` had no caller. | the coalescer is pinned: three contiguous words of one piece are one run, and each of the five attributes starts its own run — one assertion per attribute, so a dropped clause names itself | test 5 |
+| **S-C** | test 15 proved the population gate against FAIL, not PASS: both words were `Persisted`, so a mutated gate read FAIL and the assertion held for the wrong reason. | the under-count is shown on the previous→current ledger with two late words, where `kept` is 2, the FAIL set is empty, `appeared` saturates to 0 and every other term is PASS-clean — the population witness is the only one left. Asserted as a tuple, so the claim is checked rather than asserted in prose. | test 15 |
+
+The reason S-A is the one that matters: it is the same failure class as S1 — a
+gate that lives in the caller. `verdict` refuses on what the *instrument* knows;
+until this round, three of those facts were still the caller's to understate.
+
+| # | cosmetic | what changed |
+|---|---|---|
+| **C-a** | the note and the log still said the module carries one `#[allow(dead_code)]`, which C5 removed | §11.1 and §11.2 say per-item `cfg_attr`, and say the module-level allow must not come back |
+| **C-b** | `window_outside_bytes` and `card_take` were dead and unannotated | each carries `#[cfg_attr(not(test), allow(dead_code))]` and its doc names the caller it waits for (`shadow.rs:601`, `:7219`) |
+| **C-c** | §11.4's killed-at column was three heads stale | re-measured at this head: fates `:2743`, FAIL-first `:2897`, offset `faultbook.rs:346` (the whole table is re-derived, source lines included), and the eleven measured controls are named as living in `run-dirs/review-gates/t017-ledger/mutations2.log` |
+| **C-d** | §11.7's line numbers were stale | re-derived from this head; the faultbook three were stale by six as well, so the whole block is now the tree's |
+| **C-e** | nothing said how fifteen tests became "measured" when each green log ran thirteen | §11.7 states the composition with `b9aced7f` (`upcheck.rs` and `shadow.rs` byte-identical between the heads) and names the two by-name gaps, then says the composition is only a record — the seven-row gate is what must run |
+| **C-g** | a skipped piece with more than `MAXSPLIT` pending runs lands in `part_pending` and is counted in neither `dispatch_skipped` nor `skipped_pieces`, and nothing said so | `Account.dispatch_skipped`'s doc, `account()`'s doc and §2.2 say it: the split gate is evaluated first, the bytes are in exactly one term, and `hist[5]` is where that piece shows |
+| **C-i** | §12 step 3 said `clear_look` runs "at every look" | it runs **after** that look's join has read the look epoch; clearing first empties the window the join is about to read, files every repair as `vanished`, and passes on it. Said in §2.3 and in the wiring order |
+
+Nothing in this round changes the design or the contract's names; it changes what
+`Terms` is built from, and adds the assertions that make the two caller-supplied
+facts impossible to understate. The gate at this head has **not** been run: the
+lane runs no cargo, and §11.4's three new controls are expectations, labelled as
+such until the orchestrator measures them.

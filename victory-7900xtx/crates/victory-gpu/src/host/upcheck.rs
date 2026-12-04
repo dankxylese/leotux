@@ -881,6 +881,13 @@ pub(crate) mod instrument {
         /// A piece in the dispatch list whose `card_sides()` was `None`.
         /// Expected 0 — every `CARDED` entry was pushed where `card.is_some()`
         /// — and the count is the diagnosis when it is not.
+        ///
+        /// Only the *in-scope* bytes of a skipped piece are counted here: a
+        /// skipped piece that also holds more than `MAXSPLIT` pending runs is
+        /// excluded whole before the skip is looked at, so it lands in
+        /// `part_pending` and is **not** counted in this term or in
+        /// `skipped_pieces` (see [`account`]) — the split, not the skip, is
+        /// what its bytes are filed under, and `hist[5]` is where it shows.
         pub dispatch_skipped: u64,
         pub skipped_pieces: u64,
         pub pending_dirty: u64,
@@ -962,6 +969,13 @@ pub(crate) mod instrument {
     /// The look's population over `pieces`, counted so that the four printed
     /// terms sum to `carded` exactly (§4.1c, F9) and the five-term accounting
     /// includes every skipped byte.
+    ///
+    /// The split gate comes first: a piece with more than `MAXSPLIT` pending
+    /// runs is `part_pending` whatever else it is, so a skipped piece of that
+    /// shape is counted in `part_pending` and `hist[5]`, and in neither
+    /// `dispatch_skipped` nor `skipped_pieces`. Its bytes are in exactly one
+    /// term (`balances()` still holds), and the histogram is what says the
+    /// piece was split out rather than dispatched.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn account(pieces: impl IntoIterator<Item = LookPiece>) -> Account {
         let mut a = Account::default();
@@ -1493,6 +1507,14 @@ pub(crate) mod instrument {
         pub moved_late: u64,
         pub appeared: u64,
         pub appeared_late: u64,
+        /// Words in a cell at this look in the copies first printed after the
+        /// anchor: §10's "a cell in a `late` copy", which can neither make a
+        /// FAIL nor be the only obstacle to a PASS. It is the look's own fact
+        /// (`LookFacts.in_cell_late`), carried here so that `Terms::of` reads it
+        /// instead of a caller restating it — a look that reports 0 here while
+        /// its join kept late words is the S1 hole with the late copies' names
+        /// on it, and `population_ok` prints it.
+        pub in_cell_late: u64,
         /// The residual: in a cell then, in none now, and no explained exit.
         /// Counted beside the fate table, so the two can disagree.
         pub anchor_only: u64,
@@ -1632,6 +1654,7 @@ pub(crate) mod instrument {
             // Only meaningful under `population_ok`; printed with it.
             appeared: facts.in_cell.saturating_sub(kept),
             appeared_late: facts.in_cell_late.saturating_sub(kept_late),
+            in_cell_late: facts.in_cell_late,
             anchor_only,
             no_side,
             population_ok: facts.in_cell >= kept && facts.in_cell_late >= kept_late && facts.in_cell_late <= facts.in_cell,
@@ -1652,9 +1675,10 @@ pub(crate) mod instrument {
 
     /// The numbers §10's decision list reads. The ledger's own facts are
     /// carried, not the caller's summary of them: `basis`, `closes`,
-    /// `identity_ok`, `population_ok`, `no_side` and `sent_ever_lost` are what
-    /// the T036 rule and V4/V5 are about, and `verdict` refuses on each of them
-    /// itself. Build it with [`Terms::of`] from a ledger.
+    /// `identity_ok`, `population_ok`, `no_side`, the late split,
+    /// `late_split_ok`, `late_cell` and `sent_ever_lost` are what the T036
+    /// rule and V4/V5 are about, and `verdict` refuses on each of them
+    /// itself. Build it with [`Terms::of`] from a ledger and a `Knowns`.
     #[cfg_attr(not(test), allow(dead_code))]
     #[derive(Clone, Copy, Default, Debug)]
     pub(crate) struct Terms {
@@ -1663,7 +1687,19 @@ pub(crate) mod instrument {
         pub moved: u64,
         pub appeared: u64,
         pub anchor_only: u64,
+        /// Words in a cell at this look in the copies printed after the anchor
+        /// — the ledger's own `in_cell_late` (§10's step 5).
         pub late_cell: u64,
+        /// The anchor join's late sub-counts, carried from the ledger. On that
+        /// join a late copy has no anchor words, so a nonzero split is an
+        /// instrument fault (V4) — not a fact about the layer.
+        pub persisted_late: u64,
+        pub moved_late: u64,
+        /// …and its reading, so the `Default` (which has never seen a ledger)
+        /// is INCONCLUSIVE rather than silently clean: `false` on the anchor
+        /// join when the split is nonzero, `true` on the previous join, where
+        /// the split is the attributable form and not a fault.
+        pub late_split_ok: bool,
         pub basis: Basis,
         pub closes: bool,
         pub identity_ok: bool,
@@ -1679,39 +1715,52 @@ pub(crate) mod instrument {
     }
 
     impl Terms {
-        /// A ledger's own terms, plus the three facts a single look cannot
-        /// know: whether V1-V7 passed, the late copies' cells, and the
-        /// `sent_ever_lost` count.
+        /// A ledger's own terms, plus the one fact a ledger cannot know:
+        /// whether V1-V7 passed. Everything else is read here — the late
+        /// split, the late-cell count and the `sent_ever_lost` count included
+        /// — because each of them is exactly what S1 was about: a caller that
+        /// passes 0 for one of them reinstates the hole (lost marks zero every
+        /// `sent` bit, the repairs read `vanished`, `identity_ok` still holds
+        /// and the run PASSes).
         #[cfg_attr(not(test), allow(dead_code))]
-        pub(crate) fn of(ledger: &Ledger, gates_ok: bool, late_cell: u64, sent_ever_lost: u64) -> Terms {
+        pub(crate) fn of(ledger: &Ledger, gates_ok: bool, knowns: &Knowns) -> Terms {
+            let (persisted_late, moved_late) = (ledger.persisted_late, ledger.moved_late);
             Terms {
                 gates_ok,
-                persisted: ledger.fates[Fate::Persisted as usize] - ledger.persisted_late,
-                moved: ledger.fates[Fate::Moved as usize] - ledger.moved_late,
+                persisted: ledger.fates[Fate::Persisted as usize] - persisted_late,
+                moved: ledger.fates[Fate::Moved as usize] - moved_late,
                 appeared: ledger.appeared,
                 anchor_only: ledger.anchor_only,
-                late_cell,
+                late_cell: ledger.in_cell_late,
+                persisted_late,
+                moved_late,
+                // V4: the anchor join cannot hold a late word at all, so a
+                // nonzero split there is the instrument's fault. The previous
+                // join is where the split does its work (§4.5), so it is not
+                // a fault there.
+                late_split_ok: ledger.join != Join::Anchor || persisted_late + moved_late == 0,
                 basis: ledger.basis,
                 closes: ledger.closes(),
                 identity_ok: ledger.identity_ok(),
                 population_ok: ledger.population_ok,
                 no_side: ledger.no_side,
-                sent_ever_lost,
+                sent_ever_lost: knowns.lost,
             }
         }
     }
 
     /// §10's one ordered list. The gates come first — a failed V1-V7 is no
     /// claim at all — then the instrument's own witnesses (`basis`, `closes`,
-    /// `identity_ok`, `population_ok`, `no_side`, `sent_ever_lost`), so a
-    /// drained basis or a lost mark cannot reach a PASS by a caller forgetting
-    /// to AND it in; then FAIL, which `appeared` can no longer veto.
+    /// `identity_ok`, `population_ok`, the late split, `no_side`,
+    /// `sent_ever_lost`), so a drained basis, a lost mark or an anchor ledger
+    /// carrying late words cannot reach a PASS by a caller forgetting to AND
+    /// it in; then FAIL, which `appeared` can no longer veto.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn verdict(t: &Terms) -> Verdict {
         if !t.gates_ok {
             return Verdict::Inconclusive;
         }
-        if t.basis != Basis::Own || !t.closes || !t.identity_ok || !t.population_ok {
+        if t.basis != Basis::Own || !t.closes || !t.identity_ok || !t.population_ok || !t.late_split_ok {
             return Verdict::Inconclusive;
         }
         if t.sent_ever_lost > 0 || t.no_side > 0 {
@@ -2722,6 +2771,34 @@ mod tests {
         assert!(line.contains("(11 now pending)"), "{line}");
         assert!(line.contains("population ok"), "{line}");
         assert!(line.contains("(0 without a card side)"), "{line}");
+        // The map is runs, not words (S9), and this is the only place the
+        // coalescer runs: every other fixture adds one word per piece, so a
+        // mutation that dropped one of the five attributes from the comparison
+        // would change no other assertion. Three contiguous words of one piece
+        // that agree on all five are one run; each word after them changes
+        // exactly one of the five, so each clause of the comparison has its own
+        // kill, and a word past the run's end is not joined to it.
+        fn word(word: u32, cell: Cell, sent: SentHow, take: u64, late: bool) -> Before {
+            Before { id: 9, piece: 0, word, cell, sent, take, late }
+        }
+        let mut coalesced = map_of(200, (0..3).map(|w| word(w, Cell::CardOnly, SentHow::Never, 41, false)));
+        assert_eq!((coalesced.len(), coalesced.runs()), (3, 1), "three words of one piece, one run");
+        for (next, runs, what) in [
+            (word(3, Cell::CpuOnly, SentHow::Never, 41, false), 2, "the cell"),
+            (word(4, Cell::CpuOnly, SentHow::Whole, 41, false), 3, "the send attribute"),
+            (word(5, Cell::CpuOnly, SentHow::Whole, 42, false), 4, "the take note"),
+            (word(6, Cell::CpuOnly, SentHow::Whole, 42, true), 5, "the late bit"),
+            (word(8, Cell::CpuOnly, SentHow::Whole, 42, true), 6, "the word gap"),
+        ] {
+            coalesced.add(next);
+            assert_eq!(coalesced.runs(), runs, "{what} starts a run");
+        }
+        assert_eq!(coalesced.len(), 8, "every word counted, however it was stored");
+        assert_eq!(
+            coalesced.iter().take(3).map(|b| b.word).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "a run expands back to the words it covers"
+        );
     }
 
     /// The T036 lesson, at the ledger: a total drained on another cadence is
@@ -2796,6 +2873,9 @@ mod tests {
                 appeared,
                 anchor_only,
                 late_cell,
+                persisted_late: 0,
+                moved_late: 0,
+                late_split_ok: true,
                 basis: Basis::Own,
                 closes: true,
                 identity_ok: true,
@@ -2834,10 +2914,12 @@ mod tests {
         assert_eq!(verdict(&terms(0, 0, 0, 0, 0)), Verdict::Pass);
     }
 
-    /// S1: the verdict reads the instrument's own witnesses. A drained basis,
-    /// an identity that does not hold, a lost mark, a copy without a card side
-    /// and a population that does not cover its cells are each INCONCLUSIVE
-    /// **through `verdict`**, not through a caller's `gates_ok`.
+    /// S1: the verdict reads the instrument's own witnesses — and the witnesses
+    /// are the ledger's and the `Knowns`', never a zero the caller wrote down.
+    /// A drained basis, an identity that does not hold, a lost mark, a copy
+    /// without a card side, a population that does not cover its cells and an
+    /// **anchor ledger carrying late words** are each INCONCLUSIVE **through
+    /// `verdict`**, not through a caller's `gates_ok`.
     #[test]
     fn the_verdict_refuses_what_the_ledger_knows() {
         let map = map_of(100, (0..4).map(|i| was(7, i, 0, Cell::CardOnly, 1)));
@@ -2845,29 +2927,73 @@ mod tests {
         // now, nothing unexplained, no fail — a PASS.
         let repaired = |_: &Before| Now { sent: true, ..now_at(Standing::Same, 1) };
         let facts = LookFacts::default();
+        let intact = Knowns::default();
         let l = ledger(Join::Anchor, &map, stamp(100, 4), repaired, facts);
         assert_eq!(l.fates[Fate::Repaired as usize], 4);
         assert!(l.closes() && l.identity_ok() && l.population_ok);
-        assert_eq!(verdict(&Terms::of(&l, true, 0, 0)), Verdict::Pass);
+        assert_eq!(verdict(&Terms::of(&l, true, &intact)), Verdict::Pass);
         // A basis that is not the map's.
         let drained = ledger(Join::Anchor, &map, stamp(99, 4), repaired, facts);
-        assert_eq!(verdict(&Terms::of(&drained, true, 0, 0)), Verdict::Inconclusive, "drained basis");
+        assert_eq!(verdict(&Terms::of(&drained, true, &intact)), Verdict::Inconclusive, "drained basis");
         // An identity that does not hold.
         let mut bad = l.clone();
         bad.anchor_only = 1;
-        assert_eq!(verdict(&Terms::of(&bad, true, 0, 0)), Verdict::Inconclusive, "anchor-only != vanished");
-        // A mark the cap took.
-        assert_eq!(verdict(&Terms::of(&l, true, 0, 1)), Verdict::Inconclusive, "sent_ever_lost");
+        assert_eq!(verdict(&Terms::of(&bad, true, &intact)), Verdict::Inconclusive, "anchor-only != vanished");
+        // A mark the cap took. The lost marks zero every `sent` bit, so the
+        // words a send repaired read `vanished` and the residual moves with
+        // them — the ledger's own numbers cannot tell that from a landing.
+        let mut lost = Knowns::new(1);
+        let span = (0u64, 2 * PIECE as u64);
+        lost.mark(7, span, &[(0, 2 * PIECE)]);
+        lost.mark(8, span, &[(0, 2 * PIECE)]);
+        assert_eq!(lost.lost, 2, "the second mark cleared the first: two pieces lost their mark");
+        let vanished = |_: &Before| now_at(Standing::Same, 1);
+        let blind = ledger(Join::Anchor, &map, stamp(100, 4), vanished, facts);
+        assert_eq!(
+            (blind.fates[Fate::Repaired as usize], blind.fates[Fate::Vanished as usize]),
+            (0, 4),
+            "repaired by a send, filed vanished: the two are the same shape without the bit"
+        );
+        assert!(blind.identity_ok(), "identity still holds — 4 vanished, 4 anchor-only");
+        // And the count is what refuses: the PASS-clean ledger above is a PASS
+        // only while nothing was lost.
+        assert_eq!(verdict(&Terms::of(&l, true, &lost)), Verdict::Inconclusive, "sent_ever_lost");
+        assert_eq!(verdict(&Terms::of(&blind, true, &lost)), Verdict::Inconclusive);
+        // An anchor ledger with a nonzero late split. A late copy has no anchor
+        // words, so the split is the instrument's fault (V4) — and the FAIL set
+        // is empty because the late exclusion took it, so a `Terms` that
+        // subtracted the split and forgot it would read PASS.
+        let keep = |_: &Before| now_at(Standing::In(Cell::CardOnly), 1);
+        let late = map_of(100, (0..4).map(|i| Before { late: true, ..was(7, i, 0, Cell::CardOnly, 1) }));
+        let in_cell = LookFacts { in_cell: 4, in_cell_late: 4, ..Default::default() };
+        let el = ledger(Join::Anchor, &late, stamp(100, 4), keep, in_cell);
+        assert_eq!((el.persisted_late, el.moved_late), (4, 0));
+        assert_eq!(el.fail_count(), 0, "the late exclusion empties the FAIL set");
+        assert_eq!(verdict(&Terms::of(&el, true, &intact)), Verdict::Inconclusive, "late words on the anchor join");
+        // The same split on the previous join is where §4.5 says it does its
+        // work: V4 asks for the zero only on the anchor, so the split is not a
+        // fault there (the verdict still refuses that look for its late *cell*).
+        let ep = ledger(Join::Previous, &late, stamp(100, 4), keep, in_cell);
+        assert_eq!(ep.fail_count(), 0);
+        assert!(Terms::of(&ep, true, &intact).late_split_ok, "attributable, not a fault");
+        assert!(!Terms::of(&el, true, &intact).late_split_ok, "the anchor join: a fault");
+        // The split is the *map's* fact, not the look's count, so it refuses on
+        // its own: with the late cell taken out of the terms, the split is what
+        // is left, and it is enough (V4).
+        let mut split_only = Terms::of(&el, true, &intact);
+        split_only.late_cell = 0;
+        assert_eq!(verdict(&split_only), Verdict::Inconclusive, "the split alone");
+        assert_eq!((split_only.persisted_late, split_only.moved_late), (4, 0), "carried, not subtracted and forgotten");
         // A word that left the population with its copy's card side.
         let mut side = l.clone();
         side.no_side = 1;
-        assert_eq!(verdict(&Terms::of(&side, true, 0, 0)), Verdict::Inconclusive, "no card side now");
+        assert_eq!(verdict(&Terms::of(&side, true, &intact)), Verdict::Inconclusive, "no card side now");
         // And the gates still come first: a FAIL is no claim if a gate failed.
         let mut fail = l.clone();
         fail.fates[Fate::Persisted as usize] = 1;
         fail.fates[Fate::Repaired as usize] = 3;
-        assert_eq!(verdict(&Terms::of(&fail, true, 0, 0)), Verdict::Fail);
-        assert_eq!(verdict(&Terms::of(&fail, false, 0, 0)), Verdict::Inconclusive);
+        assert_eq!(verdict(&Terms::of(&fail, true, &intact)), Verdict::Fail);
+        assert_eq!(verdict(&Terms::of(&fail, false, &intact)), Verdict::Inconclusive);
     }
 
     /// S4: the two epochs are two windows. A send **before** the anchor is not
@@ -2906,26 +3032,45 @@ mod tests {
     /// unless the look counted at least the words the join kept. An
     /// under-count saturates to `appeared 0`, prints `population MISMATCH` and
     /// the verdict refuses it; the late split is bounded by the whole.
+    ///
+    /// The fixture is built so that the population witness is the **only** term
+    /// that can refuse (S-C): with both words `Persisted` a mutated gate would
+    /// read FAIL and the assertion would hold for the wrong reason. The
+    /// under-count is therefore shown on the previous→current ledger, where a
+    /// late word can be in `kept` and out of the FAIL set — on the anchor join
+    /// a late word is an instrument fault before it is anything else (test 13).
     #[test]
     fn appeared_cannot_be_bought_by_an_under_count() {
         let map = map_of(100, (0..2).map(|i| was(7, i, 0, Cell::CardOnly, 1)));
         let keep = |_: &Before| now_at(Standing::In(Cell::CardOnly), 1);
+        let intact = Knowns::default();
         // Three words in a cell now, two of them W1's: one appeared.
         let up = ledger(Join::Anchor, &map, stamp(100, 2), keep, LookFacts { in_cell: 3, ..Default::default() });
         assert!(up.population_ok);
         assert_eq!(up.appeared, 1);
         assert!(up.line().contains("population ok"), "{}", up.line());
-        // One word in a cell now, two of W1's still in one: the count cannot be
-        // read, `appeared` saturates to zero, and the print says why.
-        let under = ledger(Join::Anchor, &map, stamp(100, 2), keep, LookFacts { in_cell: 1, ..Default::default() });
-        assert!(!under.population_ok);
-        assert_eq!(under.appeared, 0, "saturated, not a zero to trust");
+        // Two late words, both still in their cell; the look counted one word
+        // in a cell and none of them late. `kept` is 2 and all of it late, so
+        // the FAIL set is empty, `appeared` saturates to 0 and every other term
+        // is clean — a PASS, unless the population witness refuses it.
+        let late = map_of(100, (0..2).map(|i| Before { late: true, ..was(7, i, 0, Cell::CardOnly, 1) }));
+        let under = ledger(Join::Previous, &late, stamp(100, 2), keep, LookFacts { in_cell: 1, ..Default::default() });
+        assert_eq!(
+            (under.fail_count(), under.appeared, under.anchor_only, under.in_cell_late),
+            (0, 0, 0, 0),
+            "every other term is PASS-clean: the population witness is the only one left"
+        );
+        assert!(under.closes() && under.identity_ok());
+        assert!(!under.population_ok, "two words kept, one counted");
         assert!(under.line().contains("population MISMATCH"), "{}", under.line());
-        assert_eq!(verdict(&Terms::of(&under, true, 0, 0)), Verdict::Inconclusive, "an under-count buys nothing");
-        // The late split cannot exceed the whole: that is the same fault the
-        // other way round.
-        let late = ledger(Join::Anchor, &map, stamp(100, 2), keep, LookFacts { in_cell: 2, in_cell_late: 3, ..Default::default() });
-        assert!(!late.population_ok);
-        assert_eq!(verdict(&Terms::of(&late, true, 0, 0)), Verdict::Inconclusive);
+        assert_eq!(verdict(&Terms::of(&under, true, &intact)), Verdict::Inconclusive, "an under-count buys nothing");
+        // The late split cannot exceed the whole: the same fault the other way
+        // round. (The late-cell term refuses this look as well — the printed
+        // bound is the witness, not the only one.)
+        let repaired = |_: &Before| Now { sent: true, ..now_at(Standing::Same, 1) };
+        let over = ledger(Join::Anchor, &map, stamp(100, 2), repaired, LookFacts { in_cell: 0, in_cell_late: 1 });
+        assert!(!over.population_ok);
+        assert_eq!(over.appeared, 0);
+        assert_eq!(verdict(&Terms::of(&over, true, &intact)), Verdict::Inconclusive);
     }
 }
