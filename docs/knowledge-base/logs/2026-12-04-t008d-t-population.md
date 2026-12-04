@@ -2,13 +2,13 @@
 
 Branch `leotux-t008d-t-population`, worktree `worktrees/t008d-t-population`,
 from `8a694ca0` (master, after the T017 ledger merge). Scope:
-`tests/test_frame_budget.py` + this log. **This round is tests only.** No
-parser, no build, no test run: the orchestrator measures the intentional RED and
-the controls.
+`tests/test_frame_budget.py`, `scripts/frame_budget.py` and this log.
 
-State: `tests-ready`. The four new tests fail at `8a694ca0` for the reasons
-predicted below; the production round is a change to `journal_gate` only (see
-"What the parser must publish").
+State: `production-ready`. The tests were committed alone at `c3210e26`
+(`tests-ready`) and measured RED by the orchestrator
+(`run-dirs/review-gates/t008d-t/red-c3210e26.log`: Ran 25 tests, 4 failures,
+01-21 green); the production round is the commit above this log, and the
+orchestrator's GREEN is what makes it `production-ready`.
 
 ## The defect, in one paragraph
 
@@ -118,24 +118,92 @@ sample it should have kept, fails here.
   at `:2338` -- the gate does not report the dropped count at all; the verdicts
   and `T` above it already agree, which is the point of the control.
 
-## What the parser must publish (production round)
+Measured by the orchestrator at `c3210e26`
+(`run-dirs/review-gates/t008d-t/red-c3210e26.log`): **Ran 25 tests, FAILED
+(failures=4)** -- test_22 `0 != 44698 : T is the world values' median, not the
+zeros'`, test_23 exit 0 against the expected 2, test_24 `0.0 != 1014.5 : the
+last 30 nonzero samples are 1,000..1,029`, test_25 the `t_dropped` count; tests
+01-21 green. Exactly the four predicted, at the four predicted assertions.
 
-`journal_gate` reads `analysis["report"]["metrics"]`, which holds medians only,
-so the gate cannot see the sample list. The production round must pass the raw
-`card_pieces` series through `parse_trace`'s return value (e.g.
-`"card_pieces": card_pieces`) and read it in `journal_gate`: walk the series
-from the end, keep the nonzero values until thirty are held, count the zeros
-passed, `T = statistics.median(kept)`; if `kept` is empty, `ReportError` naming
-the CARD_STATS input; `samples["t_dropped"]` is the count; the text line prints
-it beside `t`. Nothing else in `journal_gate` changes, and `metric_median`
-keeps the behaviour its other callers rely on. `parse_trace`'s `report` is
-unchanged, so `track_run.py` and tests 01-21 see what they saw.
+# Production round: the rule, implemented
+
+Two files change: `scripts/frame_budget.py` (the sample series out, the gate's
+T block, the text line) and this log. No test changes: the tests committed at
+`c3210e26` are the contract and this round makes them pass unedited.
+
+## T's population is now nonzero-world, and why
+
+**A zero CARD_STATS sample is an absent observation, not a measurement.** The
+host drains CARD_STATS on every meter tick, so the series is printed while the
+title is still in its menu, still loading, or between levels; in those ticks the
+card is not comparing anything and the line says `0 pieces compared on the
+card`. That is not evidence that the compare rate is zero -- it is evidence that
+there was no compare to measure. A median is only meaningful over observations
+of the quantity, so zeros are dropped before the window, and what remains is the
+last thirty samples of *world* compare: T's population is nonzero-world.
+
+The alternative -- keeping the zeros and windowing first -- was rejected on
+run109's own numbers and on test 24: with ten of seventeen samples zero, or
+twenty of the last thirty lines zero, the zeros still dominate the median and
+`P/T` is null or tiny for a reason that has nothing to do with the game. The
+window is thirty observations of the compare rate, not thirty lines.
+
+## What the parser publishes
+
+`parse_trace` returns the CARD_STATS samples themselves, in file order, under
+`analysis["card_pieces"]` (the list's length is the trace's sample count, which
+the metric record -- a window median -- cannot give). The
+`card.pieces_compared[...]` metric is untouched: same window, same median over
+every sample including the zeros, same printed record (`n=17 median=0` on
+run109's shape, pinned by test 22).
+
+## What the gate does
+
+`nonzero_window(values, window)` walks the series from the end, keeps the
+nonzero values until `window` are held, and counts the zeros it passed; T is
+`statistics.median` of the kept values and `samples.t_dropped` is the count.
+Two refusals, both exit 2 naming the input: no CARD_STATS sample at all (the
+message that was already there), and samples that are all zero ("every
+card.pieces_compared sample says 0 pieces compared on the card: N CARD_STATS
+samples, none of them nonzero ... and T is not 0"). Text mode prints
+
+    samples: ticks=16 p=79700 t=44698 (nonzero median, 10 zero samples dropped) f=...
+
+and the window footnote now states T's population beside F's.
+
+`metric_median` was T's only caller and is removed with it: with T read from the
+series, the `(n=K)` resolver had no caller left, and leaving a dead helper whose
+docstring explains a lookup nothing performs is the kind of thing the next
+reader has to disprove. `PER_FRAME_SCOPE` and `scoped_key` are still used by
+`parse_trace` for the metric keys, which are unchanged.
+
+Nothing else moves: `P`, `F` (still the traffic window's median), `D`, `U`,
+`M`, `d_p10`, the three special terms, the other refusals, the verdict rules and
+every metric key/value. `journal_gate` changes in its T block, one `samples` key
+and the text line only.
+
+## Expected GREEN
+
+    cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/t008d-t-population
+    python -I tests/test_frame_budget.py
+
+**Ran 25 tests, OK.** The four RED tests now pass on their own assertions
+(test_22 `t = 44698`, `t_dropped = 10`, `p_t` 1.783 holding; test_23 exit 2
+naming `pieces compared on the card`; test_24 `t = 1014.5`, `t_dropped = 30`;
+test_25 the recorded GO and `p_t` STOP with `t_dropped = 0`), and 01-21 are
+green because no fixture they feed moved: every gate fixture but 22-24 carries
+only nonzero CARD_STATS samples, so their T is what it was, and `t_dropped` is
+0 in all of them (which is also why test_17's one-sample/thirty-sample
+`samples` equality still holds).
 
 ## Record
 
 - Base `8a694ca0`; branch `leotux-t008d-t-population`; worktree
   `worktrees/t008d-t-population`.
-- One file changes: `tests/test_frame_budget.py` (the contract docstring's `T`
-  paragraph and refusal list, `RUN109_*` constants, `journal_trace(t_series=...)`,
-  tests 22-25).
+- `tests/test_frame_budget.py`: the contract docstring's `T` paragraph and
+  refusal list, `RUN109_*` constants, `journal_trace(t_series=...)`, tests 22-25
+  (committed at `c3210e26`, unchanged since).
+- `scripts/frame_budget.py`: `analysis["card_pieces"]`, `nonzero_window`, the
+  gate's T block and `samples.t_dropped`, the text line and footnote, the
+  module and `journal_gate` docstrings, `metric_median` removed.
 - tracker/strategy/TODO/closed-paths untouched.
