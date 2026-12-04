@@ -20,7 +20,7 @@ table are unreadable at `f58f2b65`.
 
 Commits, pushed to `origin`:
 
-- `HEAD` — the six tests and this log; `tests-ready`.
+- `309e3a7d` — the six tests and this log, no production change; `tests-ready`.
 
 ---
 
