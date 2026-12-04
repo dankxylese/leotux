@@ -725,12 +725,28 @@ span-keyed needs p >= 0.914 at k 5.7).
 **The mask is merged at `750ff518`** (`census-mask`): the per-copy
 `dword-only A / B declared` pair — §8 (b), the conservative distinct-piece
 share, NOT the gate's `D` (whose denominator is the per-frame joined-piece
-sum). 27 tests in the diagnostics feature, five mutation controls lethal. It is
-*unwired*: nothing on the host side passes a declaration's `from`/`to` yet, so a
-live run prints `0 / 0` on every copy until the wiring lane lands. Read `B`
-against the copy's grid (`pieces_of` of the key), never against the `N pieces`
-field beside it, which is the joined-range sum. The non-feature serial is
-unchanged at 614/2/43 because the module is compiled out of it.
+sum). 27 tests in the diagnostics feature, five mutation controls lethal. Read
+`B` against the copy's grid (`pieces_of` of the key), never against the
+`N pieces` field beside it, which is the joined-range sum. The non-feature
+serial is unchanged because the module is compiled out of it.
+
+**The mask is wired at `8081fd3c`** (`leotux-t008-mask-wiring`, from
+`f58f2b65`): `card_before`'s pre-join loop passes each declaration's own
+`[start, end)` as offsets from the copy's start, under a pure
+`cardcensus::in_copy(from, to, span)` whose arithmetic is pinned numerically on
+13 boundary rows (a whole-copy declaration is taken, including a copy ending
+mid-piece; zero-length is legal; one byte outside is not). Focused
+`cardcensus --features diagnostics` **34 passed** (27 + 7); prefixed serial
+636/2/43, the two descriptor failures, module compiled out of the default
+build. Two verdicts: the first PASS WITH NOTES with one substantive finding
+(the guard's operators were unpinned — `<=`→`<` survived every test), the
+second PASS WITH NOTES, cosmetic only, on the corrected head. The text contract
+still reads presence, not composition: a reversed `in_copy` argument order
+passes it and fails closed (`mask` never called → `0 / 0`, which is why a live
+`0 / 0` now means "no declaration reached the mask for this copy", not
+"unwired"). A census re-run on a build of master is now the arm that reads the
+conservative share for real; it needs a new candidate, conditions and the
+owner's green light.
 
 **GUARD_BATCH is merged at `6477fe88`** (switch `VICTORY_GUARD_BATCH`, default
 off). Bounded page-granular batching: cap 64 calls a frame spent lazily against
