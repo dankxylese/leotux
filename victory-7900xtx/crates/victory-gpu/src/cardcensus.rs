@@ -63,9 +63,9 @@
 //! Printing, one line per interval and only when the map held something:
 //!
 //! ```text
-//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB); journal-covered 97.8% (78300 pieces), fallback 2.2% (1800 pieces: unknown view 1100, unknown stage 0, other class 400, no twin 300); marks at most 353 (compute 353, pixel unbounded 1); the most:
-//!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered (cs 78300/ps 0), marks<=353, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1), fallback 1700 (view 1000, stage 0, class 400, no twin 300)
-//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 0% covered (cs 0/ps 0), marks<=0+gfx, stages ?, pre-join 0 (no declarations recorded), fallback 100 (view 100, stage 0, class 0, no twin 0) (VICTORY_CARD_CENSUS)
+//! card census per frame: 2 copies, 31 declarations, 80100 pieces declared (5249.4 MB), 79800 compared (5229.8 MB); journal-covered 97.8% (78300 pieces), fallback 2.2% (1800 pieces: unknown view 1100, unknown stage 0, other class 400, no twin 300); marks at most 353 (compute 353, pixel unbounded 1); dword-only 78300 / 80000 declared; the most:
+//!   0x88af0000+0xae00000: 80000 pieces, 30 declarations, 79700 compared, 0 picked, 98% covered (cs 78300/ps 0), marks<=353, dword-only 78300 / 80000 declared, stages cs, pre-join 29 (79700 pieces: dword 27, atomic 1, none 1), fallback 1700 (view 1000, stage 0, class 400, no twin 300)
+//!   0x10000+0x200000: 100 pieces, 1 declaration, 100 compared, 100 picked, 0% covered (cs 0/ps 0), marks<=0+gfx, dword-only 0 / 0 declared, stages ?, pre-join 0 (no declarations recorded), fallback 100 (view 100, stage 0, class 0, no twin 0) (VICTORY_CARD_CENSUS)
 //! ```
 //!
 //! `covered (cs A/ps B)` is the covered pieces split by the stage that
@@ -89,11 +89,52 @@
 //! [`planned`] has no argument for. `U` counts both, which is the conservative
 //! direction; the line does not pretend to separate them.
 //!
+//! `dword-only A / B declared` is §8 (b): the conservative, piece-level share
+//! of the journal question, over the pieces **named** — the token the line
+//! prints is `declared`, but the field is the distinct pieces at least one
+//! declaration named, counted once: the set a journal could cover. It is not
+//! §5's gate `D`, and this module does not call it the gate's unit: `D`'s
+//! denominator is the head's per-frame sum of joined-range pieces, while `B` is
+//! a pre-join, per-copy set of distinct pieces, so the same copy can print
+//! 34 686 `pieces declared` at the head and carry `B ≤ 2 784` in its pair. The
+//! pair's share is therefore systematically the larger of the two — and it is
+//! the one §8 says decides whether any journal work follows: §5.3's model puts
+//! the safe (per-piece) share far below the declaration-level 0.232 the same
+//! run printed, and only a measured pair can say where it really sits. `B` is
+//! never the copy's piece count either: a copy of 80 000 pieces with one piece
+//! declared prints `1 / 1`, not `1 / 80000`. [`mask`] holds the per-copy grid
+//! that makes the pair: a piece is not declared, then dword-only, then other
+//! for good — a later non-dword, union, or unnameable declaration (a
+//! `Stage::Unknown` one included, which is what [`why`] does to coverage)
+//! clears a piece, and nothing clears it back. The pre-join class counts cannot
+//! stand in for this: they count declarations, not the pieces those
+//! declarations touch, and a piece declared five times is one piece.
+//!
+//! Neither number is divided by the interval's frames, unlike every count
+//! beside it: they are a set of the copy's pieces, and a copy does not grow
+//! with the frame rate. `B` is at most the copy's own grid — its bytes cut at
+//! multiples of 64 KiB of title memory and clipped to the copy (`pieces_of` of
+//! the key the line prints), the same cut `host::upcheck::piece_index` and
+//! `shadow::pieces_of` use, which is `len / 64 KiB` only for an aligned copy.
+//! Read `B` against that grid, never against the `N pieces` field beside it:
+//! that field is the tick's per-frame sum of joined-range pieces
+//! (`Copy::pieces`), which can exceed the grid, so a copy with a few pieces
+//! named can show a high share over very little of itself — `100 / 100` on a
+//! copy of 80 000 pieces. The mask costs two bits a piece,
+//! four to a byte — 696 B for the widest copy run109 printed (2 784 pieces),
+//! 2 KiB at [`MASK_PIECES`], the cap — allocated once per copy by the first
+//! declaration that touches it. A copy wider than the cap allocates nothing,
+//! and its line prints `dword-only ? / N declared` with the refusal named, `N`
+//! being the copy's piece count rather than a share over bytes nothing
+//! measured. One tick holds at most [`MAX_SPANS`] copies, so its masks are at
+//! most 8 MiB in all.
+//!
 //! Against §2.3's sketch this adds the fields the counters really have —
 //! `picked`, the covered split, the pre-join count with what it declared and of
 //! what classes, the per-key fallback with its four counts, an `unknown stage`
-//! fallback bucket, a `no twin` one, and `+gfx` on a copy whose marks no
-//! ceiling covers — so the four fallback buckets and the covered share
+//! fallback bucket, a `no twin` one, `+gfx` on a copy whose marks no
+//! ceiling covers, and the per-copy `dword-only A / B declared` pair — so the
+//! four fallback buckets and the covered share
 //! partition the declared pieces exactly. The fallback's pieces are printed,
 //! not only its rate: four rounded percentages need not add up to the rounded
 //! whole, and the counts do. §2.3 prints the `Why::Whole` number twice, once as
@@ -113,6 +154,11 @@
 //! a computed index), which needs a flag [`planned`] has no argument for — it
 //! reads as whatever its class says, and §2.3's term has no count. The stage a
 //! table view declares with is `draw.rs`'s, carried to the joined range.
+//! Not wired either: nothing on the host side calls [`mask`] with a
+//! declaration's `from`/`to` yet, so until the host passes them beside
+//! [`declaration`] every copy line and the head print `0 / 0`. That is
+//! **unwired**, not a measured zero — the pair means nothing until the first
+//! run prints one over a copy with declarations on it.
 //!
 //! What the plumbing does to `D` itself, in the fail-closed direction and
 //! visible on the first run: an extent declared once by a classed view and once
@@ -150,6 +196,9 @@ use victory_shader::emit::store::StoreClass;
 /// reports fetched pieces in.
 const PIECE: f64 = 65536.0;
 
+/// The same piece in bytes, as the integer the mask's grid indexes by.
+const PIECE_BYTES: u64 = 65536;
+
 /// How many copies the line names: the heaviest by declared pieces.
 const TOP: usize = 8;
 
@@ -157,6 +206,23 @@ const TOP: usize = 8;
 /// scene (a bad address would make one), and the map is drained once a tick
 /// anyway: this is the bound on a single tick, not on the run.
 const MAX_SPANS: usize = 4096;
+
+/// The most pieces one copy's mask will allocate for: 8 192 64 KiB pieces, a
+/// 512 MiB copy. The widest copy run109 printed is the gate's key at 2 784
+/// pieces (696 B of mask), and the rest are under 1 000; nearly three times
+/// the widest is headroom, not a guess at a bigger scene. A copy above it allocates
+/// nothing and the line prints `dword-only ? / N declared` with the refusal
+/// named ([`Refused::Cap`]), so one tick's masks are at most
+/// `MAX_SPANS × MASK_PIECES / 4` = 8 MiB — two bits a piece, four to a byte.
+const MASK_PIECES: usize = 8192;
+
+/// The mask's three states, two bits a piece. Only one move is possible —
+/// [`UNDECLARED`] to [`DWORD_ONLY`] or [`OTHER`], and [`DWORD_ONLY`] to
+/// [`OTHER`] — because a piece a non-dword declaration touched may never be
+/// journaled on the strength of a later dword one.
+const UNDECLARED: u8 = 0;
+const DWORD_ONLY: u8 = 1;
+const OTHER: u8 = 2;
 
 /// The stage of the pipeline whose declarations a copy's pieces come from:
 /// what decides whether a marks ceiling can be computed at all. A draw's
@@ -253,6 +319,83 @@ struct Copy {
     why: [u64; WHY],
     /// The stages that declared pieces of this copy, a [`Stage::bit`] each.
     stages: u8,
+    /// The per-piece mask: how many of the copy's own 64 KiB pieces are
+    /// dword-only, and how many were named at all — §8 (b)'s safe piece-level
+    /// share (`run-dirs/fleet/journal-granularity.md`), the pre-join named set,
+    /// not the gate's `D`. Not divided by the interval's frames: it is a set of
+    /// the copy's pieces, not a rate.
+    mask: Mask,
+}
+
+/// One copy's per-piece mask: what the tick's declarations said about each
+/// 64 KiB piece of it.
+///
+/// A piece has one of three states and only ever moves one way: not declared,
+/// dword-only (every declaration touching it was exactly [`StoreClass::DWORD`]
+/// through a stage that is not [`Stage::Unknown`]), and other (a non-dword, a
+/// union, or a declaration from a stage that could not be named touched it —
+/// and it stays other). The two declared states are counted as they change,
+/// so the pair is read without a popcount over the bits.
+///
+/// Memory: two bits a piece, four to a byte — one cell per piece of the copy's
+/// own grid, 696 B for run109's widest copy (2 784 pieces) and 2 KiB at
+/// [`MASK_PIECES`], the cap. They are allocated once per copy, by the first
+/// declaration that touches it, and never above the cap: a wider copy holds no
+/// bits at all and the line prints `dword-only ? / N declared` with the refusal
+/// named ([`Refused`]), never a number nothing measured. A tick holds at most
+/// [`MAX_SPANS`] copies, so its masks are at most 8 MiB, and only the copies
+/// a declaration named hold any.
+#[derive(Default)]
+struct Mask {
+    /// Two bits a piece, packed four to a byte: empty until the first
+    /// declaration touches the copy, and empty when the mask was refused.
+    bits: Vec<u8>,
+    /// Pieces in the dword-only state.
+    dword_only: u64,
+    /// Pieces declared at all: the two declared states, counted once.
+    declared: u64,
+    /// Why there is no mask for this copy, if there is none.
+    refused: Option<Refused>,
+}
+
+impl Mask {
+    /// The pair the line prints: `dword-only A / B declared`, or the named
+    /// unknown of a refused copy. `pieces` is the copy's own piece count — the
+    /// most it could have declared — printed as `N` in place of a denominator
+    /// no mask measured.
+    fn printed(&self, pieces: u64) -> String {
+        match self.refused {
+            None => format!(
+                "dword-only {} / {} declared",
+                self.dword_only, self.declared
+            ),
+            Some(Refused::Cap) => format!(
+                "dword-only ? / {pieces} declared (mask refused: copy {pieces} pieces over the \
+                 {}-piece cap)",
+                MASK_PIECES
+            ),
+            Some(Refused::Beyond) => format!(
+                "dword-only ? / {pieces} declared (mask refused: a declaration lies outside the \
+                 copy)"
+            ),
+            Some(Refused::Alloc) => format!(
+                "dword-only ? / {pieces} declared (mask refused: the mask's allocation failed)"
+            ),
+        }
+    }
+}
+
+/// Why a copy has no mask: all three are refusals, not guesses, and the line
+/// names the one that happened.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Refused {
+    /// The copy is wider than [`MASK_PIECES`]: nothing is allocated.
+    Cap,
+    /// A declaration's extent is not inside the copy, so the grid it indexes
+    /// is not the copy's: nothing may be counted over it.
+    Beyond,
+    /// The mask's own allocation could not be made.
+    Alloc,
 }
 
 /// What the tick's draws and dispatches would cost a journal of this copy.
@@ -407,6 +550,136 @@ pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: S
     declared.stages |= pipeline_stage.bit();
 }
 
+/// One declaration's extent against the copy: the pieces `[from, to)` of the
+/// copy's own grid it touches, `from` and `to` byte offsets from the copy's
+/// start, and the class and stage that decide what those pieces may ever be.
+///
+/// Called once per declaration before the join, beside [`declaration`] — which
+/// keeps the count and the class histogram — because the plan cannot see which
+/// pieces a declaration touched once the join has merged them, and the gate's
+/// safe share is a per-piece question (`journal-granularity.md` §8).
+///
+/// A piece is [`DWORD_ONLY`] while every declaration touching it is exactly
+/// [`StoreClass::DWORD`] through a stage that is not [`Stage::Unknown`] — the
+/// same veto [`why`] puts on coverage, so the mask cannot be less conservative
+/// than the gate it feeds — and [`OTHER`] once any other declaration (a
+/// non-dword class, a union, or an unnameable stage) touches it, for good. The
+/// two counters move with the states, so the pair is read without a popcount.
+/// The pair it feeds is `dword-only / declared` over the declared set — §8 (b),
+/// not the gate's `D`: `declared` counts the pieces at least one declaration
+/// named, never the copy's piece count, which only bounds it from above.
+///
+/// The bits are allocated by the first declaration that touches the copy, two
+/// a piece and four to a byte, and never above [`MASK_PIECES`]. Nothing is
+/// allocated and the pair becomes `?` with the reason named if the copy is
+/// wider than the cap, if a declaration's extent is not inside the copy, or if
+/// the allocation itself cannot be made — three refusals, never a share over a
+/// grid the mask did not hold. `to == from` touches no piece and declares none;
+/// a reversed extent (`to < from`) is refused like one outside the copy.
+pub(crate) fn mask(span: (u64, u64), from: u64, to: u64, class: StoreClass, stage: Stage) {
+    let mut all = spans().lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    if all.len() >= MAX_SPANS && !all.contains_key(&span) {
+        return;
+    }
+    let (start, len) = span;
+    let pieces = pieces_of(span);
+    let mask = &mut all.entry(span).or_default().copy.mask;
+    // A refusal is the copy's answer for the tick: the first one stands, and
+    // the line names it rather than mixing a count with a grid that is not
+    // the copy's.
+    if mask.refused.is_some() {
+        return;
+    }
+    if pieces > MASK_PIECES as u64 {
+        // Nothing to zero, unlike `Beyond` below: the cap is decided before a
+        // single piece is counted, and a span's piece count cannot change
+        // between calls, so a copy refused here already holds `declared == 0`,
+        // `dword_only == 0` and no bits. The invariant is why this arm can
+        // return bare and still leave the pair unreadable rather than partial.
+        mask.refused = Some(Refused::Cap);
+        return;
+    }
+    if from > len || to > len || to < from {
+        // Not the copy's grid: whatever these offsets index, it is not the
+        // pieces the compare cuts, so nothing may be counted over it — and
+        // unlike the cap, this can arrive after declarations were counted, so
+        // the counts are cleared: a partial count printed beside a `?` would
+        // read as a share of a grid nothing measured.
+        mask.refused = Some(Refused::Beyond);
+        mask.bits = Vec::new();
+        mask.dword_only = 0;
+        mask.declared = 0;
+        return;
+    }
+    if to == from {
+        // A declaration that touches no byte touches no piece.
+        return;
+    }
+    if mask.bits.is_empty() {
+        let cells = pieces.div_ceil(4) as usize;
+        let mut bits: Vec<u8> = Vec::new();
+        // Refused, not retried: an allocation that cannot be made leaves the
+        // pair unknown, which is a printed `?`, not a number read from an
+        // empty grid.
+        if bits.try_reserve_exact(cells).is_err() {
+            mask.refused = Some(Refused::Alloc);
+            return;
+        }
+        bits.resize(cells, 0);
+        mask.bits = bits;
+    }
+    let wanted = if class.covered() && stage != Stage::Unknown {
+        DWORD_ONLY
+    } else {
+        OTHER
+    };
+    // The copy's own grid, cut where the compare cuts it: piece 0 is the piece
+    // holding offset 0, and the count is `pieces_of` — the ledger's
+    // `piece_index` arithmetic, on a copy-relative offset.
+    let base = start / PIECE_BYTES;
+    let first = (start + from) / PIECE_BYTES - base;
+    let last = (start + to - 1) / PIECE_BYTES - base;
+    for index in first..=last {
+        let at = index as usize;
+        let shift = (at % 4) as u32 * 2;
+        let state = (mask.bits[at / 4] >> shift) & 3;
+        if state == OTHER {
+            // Final: nothing a later declaration says buys the piece back.
+            continue;
+        }
+        if state == DWORD_ONLY {
+            if wanted == OTHER {
+                mask.dword_only = mask.dword_only.saturating_sub(1);
+                mask.bits[at / 4] = (mask.bits[at / 4] & !(3u8 << shift)) | (OTHER << shift);
+            }
+            continue;
+        }
+        debug_assert_eq!(state, UNDECLARED, "the third state is the undeclared one");
+        // The first declaration to touch the piece declares it, and only a
+        // dword one makes it dword-only.
+        mask.declared = mask.declared.saturating_add(1);
+        if wanted == DWORD_ONLY {
+            mask.dword_only = mask.dword_only.saturating_add(1);
+        }
+        mask.bits[at / 4] = (mask.bits[at / 4] & !(3u8 << shift)) | (wanted << shift);
+    }
+}
+
+/// How many pieces a copy of `(start, len)` has in the compare's grid: the
+/// pieces cut at multiples of 64 KiB of title memory, clipped to the copy, so
+/// piece 0 holds offset 0 whatever the copy's alignment — the count
+/// `host::upcheck`'s `piece_index` indexes, and the one `shadow`'s `pieces_of`
+/// yields. Not `len / 64 KiB` for a copy that does not begin on a boundary.
+fn pieces_of((start, len): (u64, u64)) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let piece = PIECE_BYTES as usize;
+    let (start, len) = (start as usize, len as usize);
+    ((start + len - 1) / piece - start / piece) as u64 + 1
+}
+
 /// The one drain and the one printer: what the meter interval since the last
 /// call counted, over that interval's own `frames` — never a five-second
 /// block's (§2.4).
@@ -501,12 +774,46 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
         .saturating_add(head_why[Why::UnknownView.at()])
         .saturating_add(head_why[Why::UnknownStage.at()])
         .saturating_add(head_why[Why::Other.at()]);
+    // The mask's pair over the tick's copies: the same two numbers the copy
+    // lines print, added up. A refused copy contributes its piece bound to `N`
+    // and no numerator, so the head's share is `?` too — a total over masks
+    // that were never allocated is not a number.
+    let mut mask_dword = 0u64;
+    let mut mask_declared = 0u64;
+    let mut mask_refused = 0u64;
+    for (span, s) in &copies {
+        match s.copy.mask.refused {
+            None => {
+                mask_dword = mask_dword.saturating_add(s.copy.mask.dword_only);
+                mask_declared = mask_declared.saturating_add(s.copy.mask.declared);
+            }
+            Some(_) => {
+                mask_refused = mask_refused.saturating_add(1);
+                mask_declared = mask_declared.saturating_add(pieces_of(*span));
+            }
+        }
+    }
+    let mask_text = if mask_refused > 0 {
+        // The `? / N` total below mixes the two kinds under one word: a
+        // measured copy adds its distinct named pieces, a refused one adds its
+        // grid bound (`pieces_of(*span)`), because a refused copy named nothing
+        // that could be counted. So `N` here is a bound and not a count — which
+        // is why the numerator is `?` and the text names the refusal rather
+        // than printing a share over it.
+        format!(
+            "dword-only ? / {mask_declared} declared (mask refused on {} {})",
+            mask_refused,
+            plural(mask_refused, "copy", "copies")
+        )
+    } else {
+        format!("dword-only {mask_dword} / {mask_declared} declared")
+    };
     let mut lines = Vec::with_capacity(TOP + 1);
     lines.push(format!(
         "card census per frame: {} {copies_text}, {} {declarations_text}, {} pieces declared ({:.1} MB), \
          {} compared ({:.1} MB); journal-covered {:.1}% ({} pieces), \
          fallback {:.1}% ({} pieces: unknown view {}, unknown stage {}, other class {}, \
-         no twin {}); marks at most {:.0} (compute {:.0}, pixel unbounded {}); the most:",
+         no twin {}); marks at most {:.0} (compute {:.0}, pixel unbounded {}); {mask_text}; the most:",
         copies.len(),
         shown(declarations),
         shown(declared),
@@ -530,9 +837,10 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
         let c = &s.copy;
         let stages = c.stages | s.declared.stages;
         let declarations_text = plural(shown(c.declarations), "declaration", "declarations");
+        let mask_text = c.mask.printed(pieces_of(*span));
         let mut text = format!(
             "  {}: {} pieces, {} {declarations_text}, {} compared, {} picked, \
-             {}% covered (cs {}/ps {}), marks<={:.0}{}, stages {}",
+             {}% covered (cs {}/ps {}), marks<={:.0}{}, {mask_text}, stages {}",
             key(*span),
             shown(c.pieces),
             shown(c.declarations),
@@ -719,7 +1027,10 @@ fn class_list(counts: &[u64; CLASSES]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Stage, WHY, Why, declaration, drained, key, pending, planned, take, why};
+    use super::{
+        MASK_PIECES, Stage, WHY, Why, declaration, drained, key, mask, pending, pieces_of, planned,
+        take, why,
+    };
     use std::sync::{Mutex, MutexGuard};
     use victory_shader::emit::store::StoreClass as Class;
 
@@ -2257,5 +2568,291 @@ mod tests {
             .filter(|&&(_, open, close)| open < at && at < close)
             .min_by_key(|&&(_, open, close)| close - open)
             .map(|&(_, open, close)| (open, close))
+    }
+
+    // ---- the per-copy piece mask ------------------------------------------
+    //
+    // §8 (b)'s safe piece-level share (`journal-granularity.md`), the pre-join
+    // named set and not the gate's `D`: per copy, the pieces every declaration
+    // touching them called dword, against the pieces any declaration named at
+    // all. A piece moves undeclared -> dword-only -> other and never back, and a
+    // copy wider than the cap refuses the mask and prints `?` with its reason.
+
+    /// The `dword-only A / B declared` pair in `text`, with `A` as printed
+    /// (`?` when the mask was refused), or `None` when the line carries none.
+    fn mask_pair(text: &str) -> Option<(&str, &str)> {
+        let at = text.find("dword-only ")? + "dword-only ".len();
+        let (a, rest) = text[at..].split_once(" / ")?;
+        let (b, _) = rest.split_once(" declared")?;
+        Some((a.trim(), b.trim()))
+    }
+
+    /// The copy line of `span` in what a drain printed.
+    fn copy_line(lines: &[String], span: (u64, u64)) -> String {
+        let prefix = format!("  {}: ", key(span));
+        lines
+            .iter()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no line starting {prefix:?} in {lines:?}"))
+            .clone()
+    }
+
+    #[test]
+    fn a_dword_declaration_over_a_copy_gives_dword_only_equal_to_declared() {
+        let _turn = fresh();
+        // Two 64 KiB pieces, one dword declaration over both: every piece the
+        // declaration touched is declared, and every one of them is dword-only,
+        // so the safe share of this copy is 1.
+        const SPAN: (u64, u64) = (0x1_0000, 0x2_0000);
+        mask(SPAN, 0, 0x2_0000, Class::DWORD, Stage::Compute);
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, SPAN);
+        assert_eq!(mask_pair(&copy), Some(("2", "2")), "{copy}");
+        // Beside the existing fields, between the marks ceiling and the stages:
+        // the pair is one more group of the same line, appended in a fixed
+        // place, and nothing before it moved. (The stages read `?` because this
+        // copy's census was fed by the mask alone — `mask` does not speak for
+        // the stage labels, which `planned` and `declaration` set.)
+        assert!(
+            copy.contains(", marks<=0, dword-only 2 / 2 declared, stages "),
+            "{copy}"
+        );
+        // The head adds up the same two numbers over the tick's copies.
+        assert_eq!(mask_pair(&lines[0]), Some(("2", "2")), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_typed_declaration_clears_the_dword_piece_it_touches() {
+        let _turn = fresh();
+        // One piece, declared dword, then half of it declared typed: the whole
+        // 64 KiB piece is other now. The piece is the unit — one non-dword
+        // declaration poisons it, which is the unclassed-declaration mechanism
+        // at piece scale — so the share is 0/1, not 1/2.
+        const SPAN: (u64, u64) = (0x11_0000, 0x1_0000);
+        mask(SPAN, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        mask(SPAN, 0, 0x8000, Class::TYPED, Stage::Compute);
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, SPAN);
+        assert_eq!(mask_pair(&copy), Some(("0", "1")), "{copy}");
+    }
+
+    #[test]
+    fn a_dword_after_a_typed_declaration_still_leaves_the_piece_other() {
+        let _turn = fresh();
+        // The order cannot matter: a piece that is other is other for good, so
+        // a later dword declaration does not buy it back. Two copies, the two
+        // orders, one piece each, one dword and one typed declaration over it.
+        const DWORD_FIRST: (u64, u64) = (0x21_0000, 0x1_0000);
+        const TYPED_FIRST: (u64, u64) = (0x31_0000, 0x1_0000);
+        mask(DWORD_FIRST, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        mask(DWORD_FIRST, 0, 0x1_0000, Class::TYPED, Stage::Compute);
+        mask(TYPED_FIRST, 0, 0x1_0000, Class::TYPED, Stage::Compute);
+        mask(TYPED_FIRST, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        let lines = drained(1.0);
+        for span in [DWORD_FIRST, TYPED_FIRST] {
+            let copy = copy_line(&lines, span);
+            assert_eq!(mask_pair(&copy), Some(("0", "1")), "{copy}");
+        }
+    }
+
+    #[test]
+    fn two_dword_declarations_over_an_overlapping_piece_count_it_once() {
+        let _turn = fresh();
+        // Three pieces; the two declarations share the middle one. The
+        // declarations overlap, the pieces do not: 3 dword-only, 3 declared.
+        const SPAN: (u64, u64) = (0x41_0000, 0x3_0000);
+        mask(SPAN, 0, 0x2_0000, Class::DWORD, Stage::Compute);
+        mask(SPAN, 0x1_0000, 0x3_0000, Class::DWORD, Stage::Compute);
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, SPAN);
+        assert_eq!(mask_pair(&copy), Some(("3", "3")), "{copy}");
+    }
+
+    #[test]
+    fn the_copy_line_prints_the_pair_and_the_head_aggregates_it() {
+        let _turn = fresh();
+        const FIRST: (u64, u64) = (0x51_0000, 0x2_0000);
+        const SECOND: (u64, u64) = (0x61_0000, 0x2_0000);
+        // One copy with a dword piece and a typed one, one with both dword.
+        mask(FIRST, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        mask(FIRST, 0x1_0000, 0x2_0000, Class::TYPED, Stage::Compute);
+        mask(SECOND, 0, 0x2_0000, Class::DWORD, Stage::Compute);
+        // Three frames to the interval. Every count beside the pair is divided
+        // by them; the pair is not — a copy's pieces do not grow with the frame
+        // rate — so a printer that ran it through `shown()` reads 1/1 here.
+        let lines = drained(3.0);
+        let head = &lines[0];
+        assert_eq!(mask_pair(head), Some(("3", "4")), "{head}");
+        assert!(
+            head.contains("; dword-only 3 / 4 declared; the most:"),
+            "{head}"
+        );
+        assert_eq!(mask_pair(&copy_line(&lines, FIRST)), Some(("1", "2")));
+        assert_eq!(mask_pair(&copy_line(&lines, SECOND)), Some(("2", "2")));
+    }
+
+    #[test]
+    fn a_copy_above_the_mask_cap_prints_the_named_unknown() {
+        let _turn = fresh();
+        // One piece more than the cap: no mask is allocated, and the line says
+        // so instead of dividing something it never measured. `N` is the
+        // copy's piece count — the most it could have declared — and the
+        // reason names the cap.
+        const SPAN: (u64, u64) = (0x71_0000, (MASK_PIECES as u64 + 1) * 0x1_0000);
+        mask(SPAN, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, SPAN);
+        assert_eq!(
+            mask_pair(&copy).map(|(a, b)| (a, b.parse::<usize>().ok())),
+            Some(("?", Some(MASK_PIECES + 1))),
+            "{copy}"
+        );
+        let reason = format!(
+            "(mask refused: copy {} pieces over the {}-piece cap)",
+            MASK_PIECES + 1,
+            MASK_PIECES
+        );
+        assert!(copy.contains(&reason), "{copy}");
+        assert!(!copy.contains("dword-only 0"), "{copy}");
+        // And the head cannot total a mask that was never allocated: it is `?`
+        // too, with the refusal counted.
+        assert!(
+            lines[0].contains(&format!(
+                "; dword-only ? / {} declared (mask refused on 1 copy); the most:",
+                MASK_PIECES + 1
+            )),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn a_dword_declaration_through_an_unknown_stage_leaves_the_piece_other() {
+        let _turn = fresh();
+        // A dword store through a stage the translator could not name is not a
+        // writer the journal can trust: nothing says those bytes were stored as
+        // dwords of this piece, so the piece is other, never dword-only — the
+        // same veto `why()` puts on coverage, or the mask would be more
+        // optimistic than the gate it feeds. Twice, because the veto has two
+        // jobs: it must not make a piece dword-only, and it must clear a piece
+        // a nameable stage already made dword-only.
+        const ALONE: (u64, u64) = (0x81_0000, 0x1_0000);
+        const AFTER: (u64, u64) = (0x91_0000, 0x1_0000);
+        mask(ALONE, 0, 0x1_0000, Class::DWORD, Stage::Unknown);
+        mask(AFTER, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        mask(AFTER, 0, 0x1_0000, Class::DWORD, Stage::Unknown);
+
+        let lines = drained(1.0);
+        for span in [ALONE, AFTER] {
+            let copy = copy_line(&lines, span);
+            assert_eq!(
+                mask_pair(&copy),
+                Some(("0", "1")),
+                "one piece, touched by a dword store whose stage is unknown: other, and not \
+                 dword-only: {copy}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_off_the_grid_is_cut_where_the_compare_cuts_it() {
+        let _turn = fresh();
+        // T017 F10's shape: a copy that begins and ends inside a piece. Its own
+        // grid is the compare's — the bytes cut at 64 KiB of title memory and
+        // clipped to the copy, piece 0 holding the copy's offset 0 — so this
+        // copy is three pieces, not the two `len / 64 KiB` gives.
+        const SPAN: (u64, u64) = (0x1_8000, 0x2_0000);
+        assert_eq!(
+            pieces_of(SPAN),
+            3,
+            "the compare's cut clips to the copy: 0x18000..0x38000 is three pieces, not \
+             len / 64 KiB's two"
+        );
+        // A declaration over the whole copy declares every piece of that grid,
+        // the last of which is half outside the copy.
+        mask(SPAN, 0, 0x2_0000, Class::DWORD, Stage::Compute);
+        // And a declaration whose last byte lands mid-piece marks the piece it
+        // lands in and no other: this copy's two pieces are cut from 0x38000,
+        // so [0xf000, 0x16000) is the tail of the second alone. The pair's
+        // denominator is the pieces a declaration *named* — the set a journal
+        // could cover — and not the copy's two-piece grid: the first piece was
+        // never declared, so one declaration over one piece reads `1 / 1` and
+        // the copy's grid is only the bound above it.
+        const MID: (u64, u64) = (0x3_8000, 0x1_8000);
+        assert_eq!(pieces_of(MID), 2, "0x38000..0x50000 is two pieces");
+        mask(MID, 0xf000, 0x16000, Class::DWORD, Stage::Compute);
+
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, SPAN);
+        let (dword, declared) = mask_pair(&copy).expect("the pair");
+        // The tie below holds because this declaration covers the whole copy:
+        // the pieces it named and the copy's grid are then the same set.
+        assert_eq!(
+            declared.parse::<u64>().expect("a count"),
+            pieces_of(SPAN),
+            "a declaration over the whole copy declares every piece of its own grid: {copy}"
+        );
+        assert_eq!((dword, declared), ("3", "3"), "{copy}");
+        let copy = copy_line(&lines, MID);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("1", "1")),
+            "one piece declared, and dword-only: the denominator is the declared set, not this \
+             copy's two-piece grid: {copy}"
+        );
+        // And it moves with what is declared, not with the copy: a second tick
+        // re-declares the tail and adds the first piece — which no declaration
+        // had named — and the same copy reads `2 / 2`, its whole grid. (The tail
+        // is declared again because a tick's mask is that tick's declarations:
+        // the drain above dropped the last one.)
+        mask(MID, 0xf000, 0x16000, Class::DWORD, Stage::Compute);
+        mask(MID, 0, 0x8000, Class::DWORD, Stage::Compute);
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, MID);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("2", "2")),
+            "both pieces declared now, both dword-only: the copy is unchanged and the \
+             denominator grew to its grid: {copy}"
+        );
+    }
+
+    #[test]
+    fn a_dword_union_is_other_not_dword_only() {
+        let _turn = fresh();
+        // A union holding DWORD and ATOMIC carries the dword bit and is not
+        // covered: `covered()` is exactly DWORD and nothing beside it, because
+        // a journal would have to write the atomic's bytes too. So the
+        // undeclared -> dword-only transition is reached by no other class —
+        // a test of the bit (`holds(Class::DWORD)`) instead of the class would
+        // read 1 / 1 here and hand the gate a share it cannot journal. Sniffed
+        // twice: as the only declaration on the piece, and after a dword one.
+        const ALONE: (u64, u64) = (0xa1_0000, 0x1_0000);
+        const AFTER: (u64, u64) = (0xb1_0000, 0x1_0000);
+        mask(
+            ALONE,
+            0,
+            0x1_0000,
+            Class::DWORD.or(Class::ATOMIC),
+            Stage::Compute,
+        );
+        mask(AFTER, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        mask(
+            AFTER,
+            0,
+            0x1_0000,
+            Class::DWORD.or(Class::ATOMIC),
+            Stage::Compute,
+        );
+
+        let lines = drained(1.0);
+        for span in [ALONE, AFTER] {
+            let copy = copy_line(&lines, span);
+            assert_eq!(
+                mask_pair(&copy),
+                Some(("0", "1")),
+                "one piece, touched by a dword-atomic union: other, and not dword-only: {copy}"
+            );
+        }
     }
 }
