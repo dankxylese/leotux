@@ -69,7 +69,20 @@ What has been tried, measured, and closed — so it is not re-litigated. Each en
 
 ## Open levers (as of 2026-11-28)
 
-- **VICTORY_CARD_TOUCHED=1** (A/B next run): compare only changed copies — cuts the 5-10 ms GPU hash.
+- **VICTORY_CARD_TOUCHED as a compare lever**: CLOSED by inspection (2026-12-04,
+  at `abf29d75`). The compare plan is built from the submission's **declared**
+  ranges (`host.rs:5405-5448`, `plan.ranges.push`), never from `card_dirty`; the
+  switch only changes how `card_dirty` collects the **copy** list
+  (`shadow.rs:906-944`), and both branches return the same copies with the same
+  joined dirty ranges. It therefore cannot cut the 5-10 ms compare hash — the
+  sentence that claimed it could was a conflation of the compare with the copy
+  list. The arm was authored (`conditions-run108-card-touched.txt`) and **not
+  run**: a run whose mechanism counter cannot move cannot decide anything. The
+  compare's cost is the price of writing through declarations we cannot see
+  (the run107b divergence is card-only and never sent), so cutting it needs the
+  producer named, not a switch.
+- **VICTORY_PROTECT_COALESCE (merged 21b2742b)**: the A/B is still the open
+  lever, not this file's — `toggled!` makes it in-band flippable; see TODO.
 - Joining `To::Slot` card fills is closed by T009's 0.7% alignment ceiling above;
   `To::Copy` joining remains T028's separate, unmeasured population.
 - Protection-call coalescing is merged (21b2742b) with the handler fallback and full unit/review gates; prologue A/B and its keep/revert verdict are the next run slot.
