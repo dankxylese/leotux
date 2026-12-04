@@ -50,10 +50,14 @@ fn covered_fault(block: usize) -> bool; // the handler's branch, see below
   call a run with coalescing off. **The batch can never make a frame's calls more than
   today's.**
 - Over-coverage: a span reaches at most `BATCH_GAP_MAX` blocks past a range into blocks no
-  range of the plan covers. Those are recorded in a new per-shard set,
-  `Guards::covered` (`watch.rs:3964`'s neighbourhood): read-only by our hand (the
-  `PROTECTED` bit stands over them, `watch.rs:5653`) but **not watched** — not in
-  `g.protected`, not in `g.clean`, so no copy is told their bytes were taken or written.
+  range of the plan covers. A block of the span that is no range's **and that no copy has
+  taken** (`!clean`) is recorded in a new per-shard set, `Guards::covered` (beside
+  `foreign`/`desynced`, `watch.rs:3964`): the span made it read-only, so the `PROTECTED` bit
+  stands over it (`watch.rs:5653`), but nothing of it is a copy's — it is the `covers` class
+  `guard` already keeps apart (`watch.rs:5100-5110`), and the span's note must **not** clean
+  it (only `cover_here`/`seen_elsewhere` may, once every view of the page is read-only). A
+  span block that is clean is left exactly as it was: it is some copy's, and the span only
+  saved a call over it.
 - A fault on a covered block: `covered_fault` gives the write access back **for that block
   alone** (`make_writable(&[block])`, `watch.rs:6198`), notes nothing, and clears the bit
   and the record. The span's ranges keep their bits, their protection and their `clean`
@@ -96,7 +100,7 @@ entries (`arm_guard_batch`, `arm_batch_cap`), the idiom `arm_open_one_view` alre
 | --- | --- |
 | `batch_watches_exactly_the_pages_its_ranges_cover` | (a) two views, blocks 0 and 16 written: batch off → `[(0,1),(16,17)]`, on → `[(0,17)]`; the watch set (`protected ∧ clean`) is the same set both ways, and every range's page is inside a span |
 | `batch_joins_only_across_a_gap_of_the_batch_max` | the merge's contract without a view: gap 16 joins, gap 23 does not, every range inside a span, `None` above the cap, bounds pinned at (16, 64) |
-| `batch_fault_on_a_covered_block_is_foreign` | (b) the span's gap is `covered` and not watched; `covered_fault` answers true, the block is given back and holds no record of ours, no bit, and **both ranges of the span are still read-only and clean**; the store then lands |
+| `batch_fault_on_a_covered_block_is_foreign` | (b) a block `guard` puts in `covers` (read-only, `protected`, not clean) between two ranges: the span covers it and does not clean it; `covered_fault` answers true, gives it back alone, and **both ranges of the span are still read-only and clean**; the store then lands |
 | `batch_above_the_cap_falls_back_to_the_ranges` | (c) the same plan with the allowance at 1 → today's four calls; at 2 → the batch's two spans; same watch set either way |
 | `batch_off_makes_the_calls_it_makes_today` | (d) switch off, blocks 0/12/24/36/48 written: exactly 5 calls, each over its own block |
 | `batch_of_nothing_protects_nothing` | (e) nothing written since the copy: no protect call with the switch on |
@@ -128,9 +132,12 @@ error inside a test would be a test defect instead.
    → `if false`): the on-arm makes two calls; `assert_eq!(on, &vec![(0, 17)])` red.
 2. (a2) `next.0.saturating_sub(prev.1) <= gap` → `< gap`: the 16-block gap stops joining and
    `assert!(batched(&ranges, 16, 64).is_some())` red.
-3. (b) in `covered_fault`, give back the whole span instead of the block (`make_writable(&[from])`
+3. (b) in `covered_fault`, give back the whole span instead of the block (`make_writable(&[from, to])`
    over the span): `assert_eq!(protection_of(range * BLOCK), PAGE_READONLY)` red — the
    coverage invariant, and the reason the block-alone give-back is not an optimisation.
+   The other half of (b) is killed in `apply_runs`' note: clean every block of the span
+   (`clean.insert` outside the `watched` test) → `!g.clean.contains(&block)` red, and with
+   it every block of a page shown at another view is taken for a copy's without a cover.
 4. (c) in the allowance test, ignore the cap (`spent + spans.len() <= cap` → `true`): the
    cap-of-1 arm makes two calls; `assert_eq!(one, ...)` red.
 5. (d) `guard_batch()` → `true` (a default left on): the off arm makes one call; the count

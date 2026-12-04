@@ -16692,39 +16692,55 @@ mod whole_span_verifier_tests {
     /// access is given back for that block alone and nothing of it is charged,
     /// and no byte of either range of the span goes with it.
     ///
-    /// The state is the batch's own: blocks 0 and 16 written, one span over
-    /// 0..17, the fifteen blocks between them read-only by that call and
-    /// `covered` — inside a protected span, outside every watched range. A copy
-    /// of ours took none of their bytes, so a write there is no title write to
-    /// note: `covered_fault` gives the block back, and `PROTECTED` and `clean`
-    /// are not its answer. What must not happen is the cheaper one — the whole
-    /// span given back — which would leave the two ranges writable with nothing
-    /// of ours over them, the one state the handler declines.
+    /// The block is one `guard` puts in `covers` — read-only by our hand, held
+    /// in `protected`, and **not clean**, so no copy of ours has taken its bytes
+    /// (the block of a page shown at another view, or one not cleaned because it
+    /// could not be made so). It lies between two ranges of the plan, so the
+    /// batch's span covers it: inside a protected span and a range of none.
+    ///
+    /// Two things the span may not do with it, both asserted. It may not note it
+    /// clean (only `cover_here`/`seen_elsewhere` may, and only once every view
+    /// of its page is read-only), and a fault on it may not be charged as a
+    /// title write to a copy — none took it. What must not happen is the cheaper
+    /// give-back, the whole span's: that would leave the two ranges writable with
+    /// nothing of ours over them, the one state the handler declines.
     #[test]
     fn batch_fault_on_a_covered_block_is_foreign() {
         let _seams = seams::armed();
         let (section, view) = one_view_one_shard(BATCH_BLOCKS * BLOCK);
         let _views = Views::take(section, &[(view, BATCH_BLOCKS * BLOCK)]);
         batch_guard_whole(view);
+        let first = view / BLOCK;
+        let block = first + 4;
+        // The `covers` state of the block the span will cover: read-only and in
+        // `protected` already, and clean no longer — no copy of ours has it.
+        {
+            let mut g = Guards::lock(shard_of(block));
+            assert!(g.clean.remove(block), "the fixture's block was clean");
+        }
         seams::arm_guard_batch(true);
         batch_written_into(view, &[0, 16]);
         let _ = seams::take_calls();
-        assert_eq!(guard(view, view + BATCH_BLOCKS * BLOCK).map(|pages| pages.len()), Some(2), "the two blocks written");
+        assert_eq!(
+            guard(view, view + BATCH_BLOCKS * BLOCK).map(|pages| pages.len()),
+            Some(3),
+            "the two blocks written, and the covers block (not clean, so reported as written, as it is today)"
+        );
         let calls = seams::take_calls();
         assert_eq!(calls.len(), 1, "one call over the span: {calls:#x?}");
-        assert_eq!(batch_offsets(view, &calls), vec![(0, 17)], "the span, the gap included");
-        let first = view / BLOCK;
+        assert_eq!(batch_offsets(view, &calls), vec![(0, 17)], "the span, the block between the ranges inside it");
+        // Inside the span and no range's: marked apart, and clean by nothing.
         let covered: Vec<usize> = (calls[0].0..calls[0].1)
             .filter(|&block| guarded(block, |g| g.covered.contains(&block)))
             .map(|block| block - first)
             .collect();
-        assert_eq!(covered, (1..16usize).collect::<Vec<_>>(), "the gap between the ranges, and only the gap, is covered");
-        let block = first + 4;
-        assert_eq!(protection_of(block * BLOCK), PAGE_READONLY, "the spanning call made the gap read-only");
+        assert_eq!(covered, vec![block - first], "the block between the ranges is the batch's, and only it");
+        assert_eq!(protection_of(block * BLOCK), PAGE_READONLY, "the spanning call made it read-only");
         assert!(
-            guarded(block, |g| !g.clean.contains(&block) && !g.protected.contains(&block)),
-            "and no copy of ours watches it"
+            guarded(block, |g| !g.clean.contains(&block)),
+            "and the span's note did not clean it: only a cover over every view of its page may"
         );
+        assert!(PROTECTED.any(block, block + 1), "the bit of ours stands over it until its fault");
         assert!(covered_fault(block), "a covered block's fault is foreign, not the title's");
         // The write is given back; nothing is noted; no bit of ours is left.
         assert_ne!(protection_of(block * BLOCK), PAGE_READONLY, "the store goes on");
@@ -16733,8 +16749,8 @@ mod whole_span_verifier_tests {
             "nothing of the covered block is charged to a copy"
         );
         assert!(!PROTECTED.any(block, block + 1), "and no bit of ours stands over it");
-        // Every byte of both ranges is still watched: the give-back was the gap
-        // block's alone, not the span's.
+        // Every byte of both ranges is still watched: the give-back was the
+        // covered block's alone, not the span's.
         for &range in &[first, first + 16] {
             assert_eq!(protection_of(range * BLOCK), PAGE_READONLY, "the range's block {range:#x} was opened with the gap");
             assert!(
