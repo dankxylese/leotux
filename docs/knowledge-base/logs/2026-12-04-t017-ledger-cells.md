@@ -30,6 +30,9 @@ Commits, pushed to `origin`:
   `TOP_SPANS`, `spans_line`, `printed_cells`, the tally's two matrices and its
   `at()`, `finish(&self)`, `LookMap::cells`, `Look::origin`, the two call sites in
   `look()`, the two `LookReport` vectors; `production-ready`.
+- `72e26387` — one attribute: `printed`'s `attribution` helper is dead in a
+  production build and now carries the module's per-item `cfg_attr`, so the
+  non-feature profile stays warning-clean (see §5, "the non-feature build").
 
 ---
 
@@ -365,6 +368,19 @@ fail-count 3)` and `refuses: appeared under-count`, and test 4's
 `0x100000000+40B 10w 1pc CARD-ONLY/never-sent copy 0x100000000` are the strings
 the code produces. What a unit cannot say is whether a **real** ledger's numbers
 make those tokens read well — that is run107's reading, not a test's.
+
+### The non-feature build
+
+`host.rs:4564` declares `pub(crate) mod upcheck;` **without** a feature gate, so
+this module compiles in the plain profile as well as `--features diagnostics` and
+must be warning-clean there. Everything this round added is reached from
+production (`look()` → `printed_cells` → the cells and spans lines; `record()` and
+`at_rest` unchanged), with three exceptions, each carrying the module's per-item
+`#[cfg_attr(not(test), allow(dead_code))]`: `Cells::refusal` (the `line` reads
+`refusals()`, the tests read the first), and `printed` plus its `attribution`
+helper (`look()` prints `printed_cells`; `printed` survives for the S1 test and
+for any reader that wants the ledger/verdict half). A new warning is a gate item,
+so this is stated rather than left to the build.
 
 ### What only a live run can show
 
