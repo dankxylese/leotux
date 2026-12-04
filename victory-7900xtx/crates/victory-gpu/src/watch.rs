@@ -8355,16 +8355,31 @@ pub(crate) fn install() {
             // would find it writable and let the store go on onto it. Every
             // view of the page is opened at once here — resumed only if all of
             // them are writable — or the store is declined: nothing goes on
-            // onto half a page.)
+            // onto half a page.
+            //
+            // (T043, run111: the open's answer is not the page's proof. A region
+            // of the block the walk cannot see — not the census's, or not ours —
+            // can stay read-only while every view's give-back answers "back",
+            // and a store resumed onto it faults the same page again, for ever.
+            // The page is asked, as the door's branch below asks it, and a block
+            // that does not prove is recorded before the decline.)
             if refused {
-                if !open_every_view(block) {
+                let every_view = open_every_view(block);
+                if !every_view || !writable(at) {
                     // (A page away for a mapping change is not a genuine
                     // protection refusal: wait for the change and open it as
-                    // before. With no mapping change, a genuine refusal still
-                    // declines rather than being retried through came_back.)
+                    // before — and the page is asked again after it, for the
+                    // same reason. With no mapping change, a genuine refusal
+                    // still declines rather than being retried through
+                    // came_back.)
                     let moved = mapping_before != changes() || !changes().is_multiple_of(2);
-                    if moved && came_back_with_record(block) {
+                    if moved && came_back_with_record(block) && writable(at) {
                         return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    {
+                        let mut g = guards_at(at);
+                        g.clean.remove(block);
+                        g.desynced.insert(block);
                     }
                     return terminal_decline(
                         at,
@@ -8397,6 +8412,20 @@ pub(crate) fn install() {
                 };
                 if guarded_again {
                     continue;
+                }
+                // (T043, run111: the give-back counted the block as given back
+                // — `opened`, the group's answer — and the page the store came
+                // at is read-only still, because a region the walk could not see
+                // is the one it did not give back. Then the block is read-only
+                // by our hand with no bit and no entry, and without the record
+                // this store and every one after it is declined with nothing
+                // saying why: `desynced_block`'s provenance is exactly this
+                // state, and it is what the fallback and the Δ door take a block
+                // by. The page has been asked already, so nothing extra is.)
+                {
+                    let mut g = guards_at(at);
+                    g.clean.remove(block);
+                    g.desynced.insert(block);
                 }
                 break;
             }
@@ -8456,8 +8485,15 @@ pub(crate) fn install() {
                 // the walk agrees is writable is resumed: a region the
                 // give-back did not touch that is read-only still is no page to
                 // resume onto, and this window is the one the run's fatal store
-                // came out of.)
-                if make_writable(&[block]) && regions_writable(block) {
+                // came out of.
+                //
+                // (T043, run111: the walk's agreement is the block's, and the
+                // page is the fault's. A region the census does not have — a
+                // view the walk cannot see, or another section's in the same
+                // block — is skipped by both the give-back and the proof, so
+                // the block is proved and the page is read-only still; the page
+                // is asked too, as the door's branch asks it.)
+                if make_writable(&[block]) && regions_writable(block) && writable(at) {
                     // (T042: `offlock = GiveBack::Back` would be dead — the
                     // store goes on and no record follows, which is why a
                     // record that ever printed `back` is the capture being
@@ -8514,7 +8550,13 @@ pub(crate) fn install() {
                 // (The give-back first: the store goes on only onto a page that
                 // is writable, and nothing is noted as opened unless it is.)
                 if one_view {
-                    if make_writable(&[block]) {
+                    // (T043, run111: `make_writable`'s answer is the block's,
+                    // and a region of the block the walk cannot see can stay
+                    // read-only while it answers "back" — the same one answer
+                    // the three sites before this one stopped trusting. The
+                    // walk is asked beside it, and a block it does not prove
+                    // keeps its record and reads `fallback=refused` below.)
+                    if make_writable(&[block]) && regions_writable(block) {
                         // (As above: `fallback = GiveBack::Back` would be dead
                         // — the store goes on and no record follows.)
                         g.clean.remove(block);
@@ -8656,11 +8698,13 @@ pub(crate) enum Gate {
     Tail = 0,
     /// A give-back the guards asked for was refused and the page could not be
     /// made writable: `open_every_view` could not open every view of a copy's
-    /// block whose open was refused, or — with `VICTORY_GUARD_BATCH` — the
-    /// one-block give-back of a block a batch's span covered was refused
-    /// ([`covered_fault`]'s `Cover::Refused`). No other way is tried for that
-    /// one — it is no copy's, and the paths below would charge the write to a
-    /// copy — so the store is declined here rather than fallen through.
+    /// block whose open was refused — or every view came back and the page is
+    /// read-only still, a region of the block the walk cannot see (T043,
+    /// run111) — or, with `VICTORY_GUARD_BATCH`, the one-block give-back of a
+    /// block a batch's span covered was refused ([`covered_fault`]'s
+    /// `Cover::Refused`). No other way is tried for that one — it is no copy's,
+    /// and the paths below would charge the write to a copy — so the store is
+    /// declined here rather than fallen through.
     EveryViewRefused = 1,
     /// The `desynced` fallback's all-view open could not open every view.
     FallbackRefused = 2,
@@ -9292,7 +9336,10 @@ fn delta_door() -> bool {
 /// Whether the write at `at` (block `block`) is the state T043's door is for:
 /// the page read-only by our hand, a region of the block the walk calls ours,
 /// and nothing of the guards' — no bit, entry, covered fault, claim, clean note,
-/// record of an open, other view — saying anything of it.
+/// other view — saying anything of it. A `desynced` record is not a refusal: it
+/// is "read-only by our hand, and nothing else", which is the state the door is
+/// for — the handler records one where an open's give-back counted a block whose
+/// page did not come back, and the door is what can still open it.
 ///
 /// Fails closed for everything else, and each clause is a refusal: a page not
 /// `PAGE_READONLY` exactly (code, `PAGE_NOACCESS`, a `PAGE_GUARD`, a protection
