@@ -994,7 +994,8 @@ fn class_list(counts: &[u64; CLASSES]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MASK_PIECES, Stage, WHY, Why, declaration, drained, key, mask, pending, planned, take, why,
+        MASK_PIECES, Stage, WHY, Why, declaration, drained, key, mask, pending, pieces_of, planned,
+        take, why,
     };
     use std::sync::{Mutex, MutexGuard};
     use victory_shader::emit::store::StoreClass as Class;
@@ -2689,5 +2690,109 @@ mod tests {
             "{}",
             lines[0]
         );
+    }
+
+    #[test]
+    fn a_dword_declaration_through_an_unknown_stage_leaves_the_piece_other() {
+        let _turn = fresh();
+        // A dword store through a stage the translator could not name is not a
+        // writer the journal can trust: nothing says those bytes were stored as
+        // dwords of this piece, so the piece is other, never dword-only — the
+        // same veto `why()` puts on coverage, or the mask would be more
+        // optimistic than the gate it feeds. Twice, because the veto has two
+        // jobs: it must not make a piece dword-only, and it must clear a piece
+        // a nameable stage already made dword-only.
+        const ALONE: (u64, u64) = (0x81_0000, 0x1_0000);
+        const AFTER: (u64, u64) = (0x91_0000, 0x1_0000);
+        mask(ALONE, 0, 0x1_0000, Class::DWORD, Stage::Unknown);
+        mask(AFTER, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        mask(AFTER, 0, 0x1_0000, Class::DWORD, Stage::Unknown);
+
+        let lines = drained(1.0);
+        for span in [ALONE, AFTER] {
+            let copy = copy_line(&lines, span);
+            assert_eq!(
+                mask_pair(&copy),
+                Some(("0", "1")),
+                "one piece, touched by a dword store whose stage is unknown: other, and not \
+                 dword-only: {copy}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_off_the_grid_is_cut_where_the_compare_cuts_it() {
+        let _turn = fresh();
+        // T017 F10's shape: a copy that begins and ends inside a piece. Its own
+        // grid is the compare's — the bytes cut at 64 KiB of title memory and
+        // clipped to the copy, piece 0 holding the copy's offset 0 — so this
+        // copy is three pieces, not the two `len / 64 KiB` gives.
+        const SPAN: (u64, u64) = (0x1_8000, 0x2_0000);
+        assert_eq!(
+            pieces_of(SPAN),
+            3,
+            "the compare's cut clips to the copy: 0x18000..0x38000 is three pieces, not \
+             len / 64 KiB's two"
+        );
+        // A declaration over the whole copy declares every piece of that grid,
+        // the last of which is half outside the copy.
+        mask(SPAN, 0, 0x2_0000, Class::DWORD, Stage::Compute);
+        // And a declaration whose last byte lands mid-piece marks the piece it
+        // lands in and no other: this copy's two pieces are cut from 0x38000,
+        // so [0xf000, 0x16000) is the tail of the second alone.
+        const MID: (u64, u64) = (0x3_8000, 0x1_8000);
+        assert_eq!(pieces_of(MID), 2, "0x38000..0x50000 is two pieces");
+        mask(MID, 0xf000, 0x16000, Class::DWORD, Stage::Compute);
+
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, SPAN);
+        let (dword, declared) = mask_pair(&copy).expect("the pair");
+        assert_eq!(
+            declared.parse::<u64>().expect("a count"),
+            pieces_of(SPAN),
+            "a declaration over the whole copy declares every piece of its own grid: {copy}"
+        );
+        assert_eq!((dword, declared), ("3", "3"), "{copy}");
+        let copy = copy_line(&lines, MID);
+        assert_eq!(mask_pair(&copy), Some(("1", "2")), "{copy}");
+    }
+
+    #[test]
+    fn a_dword_union_is_other_not_dword_only() {
+        let _turn = fresh();
+        // A union holding DWORD and ATOMIC carries the dword bit and is not
+        // covered: `covered()` is exactly DWORD and nothing beside it, because
+        // a journal would have to write the atomic's bytes too. So the
+        // undeclared -> dword-only transition is reached by no other class —
+        // a test of the bit (`holds(Class::DWORD)`) instead of the class would
+        // read 1 / 1 here and hand the gate a share it cannot journal. Sniffed
+        // twice: as the only declaration on the piece, and after a dword one.
+        const ALONE: (u64, u64) = (0xa1_0000, 0x1_0000);
+        const AFTER: (u64, u64) = (0xb1_0000, 0x1_0000);
+        mask(
+            ALONE,
+            0,
+            0x1_0000,
+            Class::DWORD.or(Class::ATOMIC),
+            Stage::Compute,
+        );
+        mask(AFTER, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        mask(
+            AFTER,
+            0,
+            0x1_0000,
+            Class::DWORD.or(Class::ATOMIC),
+            Stage::Compute,
+        );
+
+        let lines = drained(1.0);
+        for span in [ALONE, AFTER] {
+            let copy = copy_line(&lines, span);
+            assert_eq!(
+                mask_pair(&copy),
+                Some(("0", "1")),
+                "one piece, touched by a dword-atomic union: other, and not dword-only: {copy}"
+            );
+        }
     }
 }

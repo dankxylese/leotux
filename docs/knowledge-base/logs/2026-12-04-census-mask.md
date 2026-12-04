@@ -6,14 +6,18 @@ Branch `leotux-census-mask`, worktree `worktrees/census-mask`, from `a607ce8d`
 no `host.rs`, no `draw.rs`, no translator, no `TODO.md`, no `strategy.md`, no
 `closed-paths.md`.
 
-Lane state: **`production-ready`**. The RED was measured at `ce368f42`
-(orchestrator: **18 passed, 6 failed**, the six new tests panicking at
-`cardcensus.rs:537` `todo!("the per-copy piece mask: the production round")`;
-log `run-dirs/review-gates/census-mask/red-ce368f42.log`). The state machine,
-the allocation and the three refusals landed in the round after it; expected at
-this head is **24 passed, 0 failed, 0 ignored**. No `cargo`, no `rustc`, no test
-binary, no game, no systemd unit was run: the orchestrator compiles and runs
-every gate.
+Lane state: **`tests-ready`**, again, at the head that adds the three tests the
+green round named as unpinned (the `Stage::Unknown` veto on the mask, the clipped
+grid, and a union's DWORD bit). Expected at this head is **27 passed, 0 failed,
+0 ignored**: the production round's 24 — measured green by the orchestrator at
+`5d9a252e`, log `run-dirs/review-gates/census-mask/green-5d9a252e.log` — and the
+three below. The first RED was measured at `ce368f42` (orchestrator: **18
+passed, 6 failed**, the six new tests panicking at `cardcensus.rs:537`
+`todo!("the per-copy piece mask: the production round")`; log
+`run-dirs/review-gates/census-mask/red-ce368f42.log`). The state machine, the
+allocation and the three refusals landed in the round after it. No `cargo`, no
+`rustc`, no test binary, no game, no systemd unit was run: the orchestrator
+compiles and runs every gate.
 
 ## Why this pair, and what it replaces
 
@@ -165,7 +169,7 @@ cargo test -p victory-gpu --lib cardcensus --features diagnostics \
 
 from a shell whose cwd is `victory-7900xtx/` (the pinned 1.98.1 toolchain puts
 the Windows std in scope there; see `2026-12-03-t008b-cardcensus.md`). Expected
-at this head: **24 passed, 0 failed, 0 ignored**.
+at this head: **27 passed, 0 failed, 0 ignored**.
 
 `rustfmt --check --edition 2024` on the file reports the same 8 diffs master
 does (all pre-existing, in the T008b/T008c test block); this lane adds none, in
@@ -210,28 +214,73 @@ stage)` beside `declaration()` in the pre-join loop. Read the pair as
 | 7 | the copy printer's `printed()` run through `shown()` (divided by `frames`) | `the_copy_line_prints_the_pair_and_the_head_aggregates_it` — `FIRST` reads `0 / 1` and the head `1 / 1` at 3 frames |
 | 8 | the head's `mask_refused > 0` branch → `false` | `a_copy_above_the_mask_cap_prints_the_named_unknown` — the head reads `0 / 0` instead of `? / 8193` |
 | 9 | the pair's `{mask_text}` moved after `stages` | `a_dword_declaration_over_a_copy_gives_dword_only_equal_to_declared` — the placement assertion |
+| 10 | `class.covered() && stage != Stage::Unknown` → `class.covered()` in `mask`'s `wanted` (the stage veto dropped) | `a_dword_declaration_through_an_unknown_stage_leaves_the_piece_other` — `ALONE` reads `1 / 1` (fails at `cardcensus.rs:2714`) |
+| 11 | `pieces_of` → `(len / PIECE_BYTES)` (the unclipped count) | `a_copy_off_the_grid_is_cut_where_the_compare_cuts_it` — `pieces_of(0x18000, 0x20000)` reads 2 (fails at `:2731`) |
+| 12 | `class.covered()` → `class.bits() & StoreClass::DWORD.bits() != 0` (any class holding the dword bit) | `a_dword_union_is_other_not_dword_only` — `ALONE` reads `1 / 1` (fails at `:2791`) |
 
 #2 and #4 are the two halves of "a share, not a count of declarations": one
 stops a piece from escaping a later non-dword declaration, the other stops a
 piece being counted once per declaration that touches it. Either alone leaves
 `A / B` readable as a number and wrong as the gate's share.
 
-### Unpinned, and named as such
+### Unpinned at the production round, and now pinned
 
-- **The `Stage::Unknown` veto is not pinned by any of the six.** A mutation
-  dropping `&& stage != Stage::Unknown` survives the whole module today. It is
-  the same veto `why()` applies and the brief asks for it, so the code has it,
-  but no test reads it: the seventh test should be *a dword declaration through
-  an unknown stage leaves the piece other* (`0 / 1` over one piece). It was not
-  added in this round because the orchestrator's expected count is 24 and the
-  RED was measured against exactly six new names.
-- **The clipped grid is not pinned** either: every test span starts on a 64 KiB
-  boundary, where the clipped grid and `at / 64 KiB` agree. A test on a
-  non-aligned copy (`start = PIECE - 1`, `len = 2` → two pieces) would pin it —
-  that is the F10 shape, and the seventh/eighth tests' natural home.
-- **`Refused::Beyond` and `Refused::Alloc`** have no test; both are reachable
-  only by a caller bug or by OOM, and both print a named `?`. Deliberate: a
-  fixture for OOM is not worth a test, and `Beyond`'s print is one line.
+- **The `Stage::Unknown` veto was not pinned** by any of the six: a mutation
+  dropping `&& stage != Stage::Unknown` survived the whole module. It is the
+  same veto `why()` applies, so the code had it but nothing read it. Pinned
+  now by `a_dword_declaration_through_an_unknown_stage_leaves_the_piece_other`
+  (mutation #10): one piece, `DWORD`/`Unknown` alone and `DWORD`/`Compute` then
+  `DWORD`/`Unknown`, both `0 / 1`.
+- **The clipped grid was not pinned** either: every one of those fixtures
+  started on a 64 KiB boundary, where the clipped grid and `len / 64 KiB`
+  agree. Pinned now by `a_copy_off_the_grid_is_cut_where_the_compare_cuts_it`
+  (mutation #11): `pieces_of(0x18000, 0x20000) == 3` against `len / 64 KiB`'s
+  2, a whole-copy declaration reading `3 / 3` over it, and `[0xf000, 0x16000)`
+  on a copy cut from `0x38000` reading `1 / 2` — a declaration whose last byte
+  lands mid-piece marks that piece and no other.
+- **A union holding DWORD was pinned on `why()`'s side only**
+  (`a_piece_is_in_one_bucket`, `classes_union_and_never_default_to_dword`); the
+  mask's own `wanted` was not. Pinned now by `a_dword_union_is_other_not_dword_only`
+  (mutation #12): `DWORD|ATOMIC` alone and after a dword declaration, both
+  `0 / 1` — the transition is exactly `StoreClass::DWORD`, never a class that
+  merely holds its bit.
+- **`Refused::Beyond` and `Refused::Alloc`** still have no test; both are
+  reachable only by a caller bug or by OOM, and both print a named `?`.
+  Deliberate: a fixture for OOM is not worth a test, and `Beyond`'s print is one
+  line.
+
+## The three tests added after the green round
+
+Same file, same fixtures (a `const SPAN` and one or two `mask(...)` calls), same
+assertion vocabulary (`copy_line`, `mask_pair`): the pieces are read off the copy
+line the drain prints, not off the mask's fields. Each is one `#[test]` in
+`cardcensus::tests`, added at the end of the mask block. Nothing in production
+changed: no test found a defect, and the numbers below are arithmetic on the
+fixtures — the mask's `base`/`first`/`last` and `pieces_of` evaluated by hand,
+not a run.
+
+| # | test (`cardcensus::tests::…`) | first `mask(...)` | fixture → pair | pins |
+|---|---|---|---|---|
+| g | `a_dword_declaration_through_an_unknown_stage_leaves_the_piece_other` | `cardcensus.rs:2707` | `(0x810000, 0x10000)` one piece, `DWORD`/`Unknown`; `(0x910000, 0x10000)`, `DWORD`/`Compute` then `DWORD`/`Unknown` → **`0 / 1`** both | the veto has two jobs: it must not make a piece dword-only, and it must clear one a nameable stage already made dword-only |
+| h | `a_copy_off_the_grid_is_cut_where_the_compare_cuts_it` | `:2739` | `(0x18000, 0x20000)`: `pieces_of` = **3** (not `len / 64 KiB`'s 2), whole-copy declaration → **`3 / 3`**; `(0x38000, 0x18000)`: `pieces_of` = 2, declaration over `[0xf000, 0x16000)` → **`1 / 2`** | piece 0 holds the copy's offset 0 whatever its alignment; the last piece is clipped to the copy, half outside it; a declaration whose last byte lands mid-piece marks that piece and no other |
+| i | `a_dword_union_is_other_not_dword_only` | `:2772` | `(0xa10000, 0x10000)`, `DWORD\|ATOMIC` alone; `(0xb10000, 0x10000)`, `DWORD` then `DWORD\|ATOMIC` → **`0 / 1`** both | `undeclared → dword-only` is reached by exactly `StoreClass::DWORD`; a class that merely holds the dword bit is `other`, in either order |
+
+Predicted RED, one mutation at a time (#10–#12 above). The mask is real at this
+head, so no test panics inside its first `mask(...)` any more; each reaches its
+mask calls and fails at the assertion that names the number:
+
+- **#10**, the stage veto dropped: `ALONE` prints `1 / 1`, `mask_pair` differs
+  from `Some(("0", "1"))` — test **g**, `cardcensus.rs:2714`.
+- **#11**, `pieces_of` → `len / PIECE_BYTES`: the fixture's own assert reads 2 —
+  test **h**, `:2731` (then `MID`'s at `:2744` reads 1; and even with both gone
+  the tie at `:2750` reads the mask's 3 declared pieces against `pieces_of`'s 2,
+  because the grid the mask indexes is not the count it allocates by).
+- **#12**, any class holding the dword bit treated as covered: `ALONE` prints
+  `1 / 1` — test **i**, `:2791`.
+
+At HEAD, with no mutation, all three are green: `3 / 3` is what a whole-copy
+dword declaration over a 3-piece clipped grid must print, `1 / 2` is one piece
+of two, and `0 / 1` is one declared-but-other piece.
 
 ## The commits
 
@@ -240,8 +289,10 @@ piece being counted once per declaration that touches it. Either alone leaves
 - `ce368f42` — the lane log (RED measured by the orchestrator at this head).
 - `3a9b9471` — this round: `mask()` and `pieces_of` real, `Refused::Alloc`, the
   state constants, the docs (`production-ready`).
-- the commit after it — this log's production section, the mutation list and
-  the unpinned list.
+- `5d9a252e` — this log's production section, the mutation list and the
+  unpinned list (green: 24 passed, measured by the orchestrator).
+- `48694902` — tests g–i, their section, and mutation rows #10–#12
+  (`tests-ready`, expected 27).
 
 ## Open questions carried
 
