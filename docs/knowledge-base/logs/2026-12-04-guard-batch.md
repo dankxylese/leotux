@@ -237,29 +237,73 @@ notice the production question behind it.** Settled one by one:
   `viewed`), so no black-box test can kill it. The claim is withdrawn; the test stays as the
   brief's regression pin.
 
-Eight tests now: the six above, `batch_above_the_cap…` unchanged, plus these two. The focused
-`batch_` filter therefore selects **12 passed, 1 ignored** (eight of mine + the four
-pre-existing; `indirect::tests::batch_costs` stays ignored).
+Those were eight tests. The gate-verdict round below adds three, so the filter now selects
+**15 passed, 1 ignored** (eleven of mine + the four pre-existing).
+
+## Gate verdict round: three findings, all three fixed here
+
+Verdict at `ce641fa5` was PASS WITH NOTES — mergeable with the switch off, not enableable.
+Three findings, and the first was a default-path regression risk in the merge itself:
+
+1. **A span could reach over a hole, a placeholder with nothing in it, or memory that is no
+   view.** The check consulted `g.foreign` (the guards' record of former-absent blocks), not
+   the survey's `Surveyed::foreign`, and never `absent`/`held`, and the merge had no view
+   boundary — so a span between two pieces of a streaming view could cross a hole. If
+   `VirtualProtect` refused it, the whole span went to `back` and every range in it lost its
+   protection (under-coverage, the one thing the switch may not have); if it succeeded, a
+   private page was left read-only by our hand, the state `view_until` exists to keep out.
+   **Fixed by `span_callable`** (`watch.rs:5591`): a span is one call's only where every block
+   of it lies in one run the survey found to be committed view memory — which ends at a hole,
+   at a placeholder with nothing in it, at another's memory and at a view's end — and none of
+   them is another asking's claim, a page shown twice, the kernel's, or a block the guards'
+   record calls someone else's. A span that fails it is not joined: the asking protects one
+   call a run, which is today's path exactly. **And the refusal is now survivable**: a
+   batched span whose call did not land has each of its ranges protected with its own call
+   under the shard's lock (the pre-`PROTECT_OFFLOCK` path, `watch.rs:5967`), so a refused
+   span costs its gaps their protection and never its ranges'.
+   Tests: `batch_a_span_never_reaches_over_a_hole_or_anothers_memory` (the rule, over the
+   survey's own run shape) and `batch_a_refused_span_keeps_its_ranges` (the refusal, through
+   `seams::arm_refused_call`: the span is refused, both ranges are re-protected by their own
+   calls, every gap block is given back with no bit and nothing recorded).
+2. **`guard_batch()` read the environment inside the write handler on every fault** — an
+   allocation and a lock on a thread that may hold any of ours, against `install()`'s own rule
+   for the journal's block, and it did it with the switch *off* too. **Cached in a `OnceLock`
+   after the `cfg(test)` seam** (`watch.rs:5501`): the handler's read is now one atomic load
+   (`OnceLock::get_or_init` on the initialised cell) with no allocation, no lock and no
+   environment read. The off-test still passes because it pins the switch's *value*, which
+   nothing changes mid-run.
+3. **A refused give-back in `covered_fault` fell through** to `titlewrite::store`/`open_fault`,
+   which can take the write for a copy's — contrary to the doc. **The answer is now a
+   three-way `Cover`** (`No`/`Given`/`Refused`) and the handler **declines** on `Refused`
+   (`watch.rs:8244`, `Gate::EveryViewRefused`, before `titlewrite`), instead of falling
+   through. Test: `batch_a_covered_blocks_refused_give_back_is_a_decline`.
+
+Cosmetics, also here: `Marks` gained `covered` (both record lines print it), the range cursor
+is hoisted out of the per-span loop (spans and ranges are both in address order), and the
+stray blank line and drifted line numbers in this file are corrected.
 
 ## Mutations, one per behavioural test (after GREEN; each must kill exactly its test)
 
-Line numbers are this head's `crates/victory-gpu/src/watch.rs` (tests at 15524-15905).
+Line numbers are this head's `crates/victory-gpu/src/watch.rs` (tests at 15524-16120).
 Apply one at a time, run `batch_`, revert.
 
 | # | line | the one-line change | must kill |
 | --- | --- | --- | --- |
-| 1 | 5587 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
-| 2 | 5587 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
-| 3 | 8075 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
-| 4 | 5967 | in the note, drop `PROTECTED.set(block)` from the covered branch | `batch_fault_on_a_covered_block_is_foreign` (`PROTECTED.any(block)` false) |
-| 4b | 5968 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(block)` false) |
-| 5 | 5542 | in `batch_allowed`, `spent + calls > cap` → `false` (the frame's comparison ignored) | `batch_the_frame_allowance_stops_after_its_calls` (the second asking batches) |
-| 6 | 5496 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (it reads the switch, not a seam: 5 calls become 1) |
-| 7 | 8071 | in `covered_fault`, drop `|| g.protected.contains(block)` | `batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on` (the block is opened and charged to nothing) |
-| 8 | 5819 | in the span's validation, `!g.protecting.contains_key(&block)` → `true` (a span may claim another asking's block) | none of the eight: the one-claim-per-block invariant, which a single-threaded fixture cannot see. A review item. |
-| — | 5684 | `apply_runs`' empty-plan `return` → `if false` | **retired: no test can kill it.** It is a fast path, not a behaviour — with an empty plan `surveyed`/`pieces`/`spans` are empty, `if !plan.is_empty()` is false and `cover_here` with nothing `viewed` makes no call, so the mutation changes nothing observable. `batch_of_nothing_protects_nothing` stays as the regression pin the brief asked for (an empty watch set protects nothing), not as evidence of a guard. |
+| 1 | 5618 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
+| 2 | 5618 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
+| 3 | 8142 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
+| 4 | 6021 | in the note, drop `PROTECTED.set(block)` from the covered branch | `batch_fault_on_a_covered_block_is_foreign` (`PROTECTED.any(block)` false) |
+| 4b | 6022 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(block)` false) |
+| 5 | 5547 | in `batch_allowed`, `spent + calls > cap` → `false` (the frame's comparison ignored) | `batch_the_frame_allowance_stops_after_its_calls` (the second asking batches) |
+| 6 | 5501 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (it reads the switch, not a seam: 5 calls become 1) |
+| 7 | 8138 | in `covered_fault`, drop `|| g.protected.contains(block)` | `batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on` (the block is opened and charged to nothing) |
+| 8 | 5598 | in `span_callable`, `!g.protecting.contains_key(&block)` → `true` | `batch_a_span_never_reaches_over_a_hole_or_anothers_memory` (a span over another asking's claim is taken) |
+| 9 | 5596 | in `span_callable`, the view-run test (`views.get(view)…`) → `true` | `batch_a_span_never_reaches_over_a_hole_or_anothers_memory` (a span across the hole is taken) |
+| 10 | 5967 | drop the retry pass (a refused span's ranges are not re-protected) | `batch_a_refused_span_keeps_its_ranges` (both ranges lose `PAGE_READONLY`) |
+| 11 | 8244 | the `Cover::Refused` arm → `Cover::Given` (fall through to the store) | `batch_a_covered_blocks_refused_give_back_is_a_decline` |
+| — | 5715 | `apply_runs`' empty-plan `return` → `if false` | **retired: no test can kill it.** It is a fast path, not a behaviour — with an empty plan `surveyed`/`pieces`/`spans` are empty, `if !plan.is_empty()` is false and `cover_here` with nothing `viewed` makes no call, so the mutation changes nothing observable. `batch_of_nothing_protects_nothing` stays as the regression pin the brief asked for, not as evidence of a guard. |
 
-(Tests: `watch.rs:15520-15790`. Lines move whenever the file grows by one; they are this
+(Tests: `watch.rs:15524-16120`. Lines move whenever the file grows by one; they are this
 head's.)
 
 Mutations 3 and 4 are the two halves of (b): the give-back must be the block's, and the span
@@ -322,11 +366,14 @@ cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windo
   -- --test-threads=1 batch_
 ```
 
-Expected: `12 passed; 0 failed; 1 ignored`. Eight of the twelve are this lane's
+Expected: `15 passed; 0 failed; 1 ignored`. Eleven of the fifteen are this lane's
 (`watch::tests::batch_watches_exactly…`, `batch_joins_only…`, `batch_fault_on_a_covered…`,
 `batch_above_the_cap…`, `batch_off_makes…`, `batch_of_nothing…`,
 `batch_the_frame_allowance_stops_after_its_calls`,
-`batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on`); the other four are the
+`batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on`,
+`batch_a_span_never_reaches_over_a_hole_or_anothers_memory`,
+`batch_a_refused_span_keeps_its_ranges`,
+`batch_a_covered_blocks_refused_give_back_is_a_decline`); the other four are the
 pre-existing tests the `batch_` substring also selects
 (`host::pending::notes_batch_into_the_highest_value`, `indirect::tests::batch_tables`,
 `indirect::tests::warp_batch_charges_every_execution`,
