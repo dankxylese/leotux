@@ -8452,8 +8452,12 @@ pub(crate) fn install() {
             if !g.protected.contains(block) {
                 // (The give-back first: a store let through onto a page that
                 // did not get its write access back faults here again. Its
-                // success clears the bit, as before.)
-                if make_writable(&[block]) {
+                // success clears the bit, as before — and, T043, only a block
+                // the walk agrees is writable is resumed: a region the
+                // give-back did not touch that is read-only still is no page to
+                // resume onto, and this window is the one the run's fatal store
+                // came out of.)
+                if make_writable(&[block]) && regions_writable(block) {
                     // (T042: `offlock = GiveBack::Back` would be dead — the
                     // store goes on and no record follows, which is why a
                     // record that ever printed `back` is the capture being
@@ -8465,8 +8469,10 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
-                // (Refused: the bit went with the attempt whatever Windows
-                // answered ([`writable_one`]) and there was no entry, so
+                // (Refused — or a region of the block the give-back did not
+                // touch is read-only still: the bit went with the attempt
+                // whatever Windows answered ([`writable_one`]) and there was no
+                // entry, so
                 // without the record the block is read-only by our hand and
                 // nothing of the guards' says so — the store below declined,
                 // and every store after it declined the same way, with no
@@ -8570,10 +8576,21 @@ pub(crate) fn install() {
                 // does not come back, and counts it — off unless a run says the
                 // door is what the block needed.)
                 if delta_door() && delta_without_record(at, block) && door_may_open(block) {
-                    if open_every_view(block) {
+                    // (The open gives back the regions of the block the walk
+                    // owns; the page the store came at is what says whether that
+                    // was enough. A region the walk does not own can be
+                    // read-only still while the open answers "every view came
+                    // back", and this is the one resume in the handler whose
+                    // page is asked only before the open, never after it.)
+                    if open_every_view(block) && writable(at) {
                         let _ = DOOR_RESUMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return EXCEPTION_CONTINUE_EXECUTION;
                     }
+                    // (Opened, or not, and the page is read-only still: nothing
+                    // of the block the store is in is the guards' to open. The
+                    // record is what says so, and the store declines.)
+                    let mut g = guards_at(at);
+                    g.desynced.insert(block);
                 }
                 terminal_decline(at, block, Gate::Tail, passes, opened_last, refused_last, came, offlock, fallback)
             }
@@ -9069,7 +9086,8 @@ pub(crate) enum GiveBack {
     None,
     /// Tried and the write access came back: the store went on.
     Back,
-    /// Tried and Windows refused: the bit is gone and `desynced` was recorded.
+    /// Tried and Windows refused — or the walk did not agree the block came
+    /// back (T043): the bit is gone and `desynced` was recorded.
     Refused,
 }
 
