@@ -72,7 +72,7 @@ the word); the tests pin it, so a production implementer reads it here.
 
 ## 3. The tests
 
-All at the end of `watch::tests` (`watch.rs:17817-18235`), one thread
+All in `watch::tests` (`watch.rs:16395-16813`, after the guard-batch tests), one thread
 (`--test-threads=1`), each with `seams::armed()` held.
 
 | # | test | fixture | what it must show | state |
@@ -215,8 +215,9 @@ land:
 
 | commit | what |
 |---|---|
-| this one (`tests: t043 guard give-back — …`) | the six tests, `PrivateBlock`, the `regions_at_want` helper, the two seam pairs, `delta_door`/`DOOR_RESUMED`/`door_resumed_in_test` (inert: nothing calls the switch yet), one `#[cfg(test)]` statement in `regions_of` |
-| the log commit | this file |
+| `ce3c5f51` | the six tests, `PrivateBlock`, the `regions_at_want` helper, the two seam pairs, `delta_door`/`DOOR_RESUMED`/`door_resumed_in_test` (inert: nothing calls the switch yet), one `#[cfg(test)]` statement in `regions_of` — appended at the file's end, which is `mod whole_span_verifier_tests`, so the gate failed `E0425: cannot find type Views` before any test ran |
+| `6fe16542` | the section moved whole into `watch::tests` (`:16395-16813`): the harness (`Views`, `one_view_one_shard`, `guarded`, `DecliningProbe`, `forget_terminal`, `PrivateBlock`) is that module's, and nothing is duplicated. The rule, for the next round: a test section is appended **before `mod tests`'s closing brace**, not at the end of the file — the file's last module is not `mod tests` |
+| `c99ad41b` | this log |
 
 `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
 `docs/knowledge-base/logs/2026-12-04-t043-guard-giveback.md`.
