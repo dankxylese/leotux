@@ -916,3 +916,43 @@ means (`LookFacts` 5 fields, `Terms` 15, `Ledger` 16), so **a fixture that fills
 some of them ends in `..Default::default()`** and never enumerates the fields it
 does not care about. The fix and the scripted sweep of all eleven literals of
 the four types this round touched (none other short) are in the log, §8.
+
+---
+
+## 14. The wiring round: the seams the sequence needs
+
+Lane `leotux-t017-ledger-wiring` (`worktrees/t017-ledger-wiring`, from master
+`750ff518`), log
+[`2026-12-04-t017-ledger-wiring.md`](logs/2026-12-04-t017-ledger-wiring.md).
+State: **`tests-ready`** — nine tests, no production.
+
+§9 and §12 are the order; this section is what the order needs that §2 did not
+have. Two of its items are *sequence*, which §2's pure seams cannot express:
+
+- **`JoinTally`** — the decision list of `ledger()`, met word by word, because the
+  join must be answered as the pass walks the pieces: this look's answers for the
+  previous map's words cannot be kept (that is S9's 1.7 GB one look later).
+  `ledger()` is re-expressed through it, so the streamed join and the tested one
+  are one implementation, and a word met twice fails `closes()`.
+- **`Ledgers` / `Look`** — the state across looks (the previous map, the anchor's,
+  the anchor's ids, the `Knowns`, the at-send totals) and the look driven on it:
+  `begin` decides the anchor (§5.1: the first look whose copies exceed the last
+  look's by `ANCHOR_JUMP`), `piece` fills the population and meets the older
+  maps, `end` prints the population line, then each ledger, then builds `Terms`
+  with the same `Knowns`, then `clear_look` — **after** the joins, never before.
+
+The ingress is `Looked` (a piece: id, piece, len, card side, mapped, skipped,
+piece-relative pending ranges, take) plus the piece's word reads; `Now.sent`,
+`Before.sent`, `card_side`, `mapped` and `pending` are filled from those, never
+from a caller's `Sample`, so no caller can declare a repair or a scope. The three
+printers are `population_line` (V2's `compared/carded` and the closure),
+`send_line` (§4.3's whole/part split, the cap's drop, the full list's mark) and
+the existing `Ledger::line`; the harness's V7 call is `faultbook::v7`, composing
+`calibration_missing` → `derive_offset` → `onset_frame` rather than deriving a
+second estimator.
+
+**One contract change, §5's step:** `Terms` gains `w1` (from the ledger) and
+`verdict` refuses `w1 == 0` with the other instrument witnesses, before FAIL — a
+ledger that scored no words is not a PASS. `gates_ok` is still the only
+caller-supplied term; the wiring's intent is a flag the arm sets, default off, so
+an unasserted gate prints INCONCLUSIVE.
