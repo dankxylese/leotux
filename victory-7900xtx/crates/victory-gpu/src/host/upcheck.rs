@@ -5439,4 +5439,109 @@ mod tests {
         assert!(!line.contains("fails CARD-ONLY 4/0/0"), "not the older look's sent-whole: {line}");
         assert!(line.contains("total 4 = fail-count 4"), "{line}");
     }
+
+    /// The anchor→confirm send axis: the anchor epoch is the only place it
+    /// differs from the look epoch, and the FAIL matrix must file by it. A send
+    /// after the anchor and before the first accept look is in both epochs
+    /// there; that look's end clears only the look's, so the second accept look
+    /// has `never-sent` in its own interval and `sent-part` in the anchor's.
+    /// The two ledgers beside the same words must print `0/0/4` and `0/4/0` —
+    /// the assertion a swap of the two epochs, or a FAIL set filed by
+    /// `kept_now`'s epoch, dies on.
+    #[test]
+    fn anchor_join_send_axis_is_the_anchor_epoch() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.origin(7, 0x1_0000_0000);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        // The burst: the anchor map is this look's, taken at frame 200.
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        assert!(burst.anchor(), "the first look past the jump is the anchor");
+        burst.origin(7, 0x1_0000_0000);
+        burst.piece(looked(7, 0, 16), &[card_only(); 4]);
+        burst.end(true);
+        // A send after the anchor, half the piece: `sent-part` in the anchor
+        // epoch from here to the end of the run.
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 8)])], |_| true);
+        // The first accept look sees the send in both epochs.
+        let mut accept = ledgers.begin(300, 1 + ANCHOR_JUMP);
+        accept.origin(7, 0x1_0000_0000);
+        accept.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r1 = accept.end(true);
+        assert_eq!(r1.cells.len(), 2, "both joins answer after the anchor: {:?}", r1.cells);
+        assert!(r1.cells[1].contains("fails CARD-ONLY 0/4/0"), "the anchor epoch's send: {}", r1.cells[1]);
+        // Its end clears only the look epoch: the second accept look has no send
+        // in its own interval, and the anchor's is still there.
+        let mut confirm = ledgers.begin(400, 1 + ANCHOR_JUMP);
+        confirm.origin(7, 0x1_0000_0000);
+        confirm.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r2 = confirm.end(true);
+        assert_eq!(r2.cells.len(), 2, "both joins answer: {:?}", r2.cells);
+        assert!(
+            r2.cells[0].starts_with(
+                "up-copy cells at rest, since frame 300 (previous join; cell at this look, send since frame 300): "
+            ),
+            "{}",
+            r2.cells[0]
+        );
+        assert!(
+            r2.cells[1].starts_with(
+                "up-copy cells at rest, since frame 200 (anchor join; cell at this look, send since frame 200): "
+            ),
+            "{}",
+            r2.cells[1]
+        );
+        assert!(r2.cells[0].contains("fails CARD-ONLY 0/0/4"), "no send in the previous join's interval: {}", r2.cells[0]);
+        assert!(r2.cells[1].contains("fails CARD-ONLY 0/4/0"), "the anchor epoch still holds the send: {}", r2.cells[1]);
+        assert!(!r2.cells[1].contains("fails CARD-ONLY 0/0/4"), "not the look epoch's never-sent: {}", r2.cells[1]);
+        for line in &r2.cells {
+            assert!(line.contains("closes yes"), "both matrices close on the same words: {line}");
+        }
+    }
+
+    /// The span's grid at the two places the address arithmetic is easiest to
+    /// get wrong: piece 0 of a copy that does not begin on a 64 KiB line (the
+    /// clip at the copy's start — the shape of every unaligned single-piece
+    /// copy), and a span that crosses the line into the next piece (the count on
+    /// absolute addresses, not on the copy's own start).
+    #[test]
+    fn span_grid_clips_the_first_piece_and_counts_a_crossing() {
+        const SKEWED: u64 = 0x1_0000_1234;
+        // Piece 0 of a copy at SKEWED: the piece starts at the copy, not at the
+        // 64 KiB line below it (`0x1_0000_0000`).
+        let head = map_of(100, (0..4u32).map(|w| celled(7, 0, w, Cell::CardOnly, SentHow::Never)));
+        let (l, tally) = counted(&head, Some(SKEWED), |_| now_at(Standing::In(Cell::CardOnly), 41));
+        let row = tally.spans().rows()[0];
+        assert_eq!(
+            (row.at, row.bytes, row.words, row.pieces),
+            (SKEWED, 16, 4, 1),
+            "piece 0 is clipped at the copy's start: {row:?}"
+        );
+        let line = spans_line(&l, tally.spans());
+        assert!(line.contains("0x100001234+16B 4w 1pc CARD-ONLY/never-sent copy 0x100001234"), "{line}");
+
+        // The last word of piece 0 (SKEWED + 0xEDC8 = 0x1_0000_FFFC) and the
+        // first word of piece 1 (0x1_0001_0000) are contiguous across the line:
+        // one span of two words, and two pieces when the count is on the
+        // absolute addresses.
+        let cross = map_of(
+            100,
+            [
+                celled(7, 0, 0xEDC8 / 4, Cell::CardOnly, SentHow::Never),
+                celled(7, 1, 0, Cell::CardOnly, SentHow::Never),
+            ],
+        );
+        let (l, tally) = counted(&cross, Some(SKEWED), |_| now_at(Standing::In(Cell::CardOnly), 41));
+        assert_eq!(l.fail_count(), 2);
+        assert_eq!(tally.spans().found(), 1, "the two words are one span: {:?}", tally.spans().rows());
+        let row = tally.spans().rows()[0];
+        assert_eq!(
+            (row.at, row.bytes, row.words, row.pieces),
+            (0x1_0000_FFFC, 8, 2, 2),
+            "a span across the line is two pieces: {row:?}"
+        );
+        let line = spans_line(&l, tally.spans());
+        assert!(line.contains("0x10000fffc+8B 2w 2pc CARD-ONLY/never-sent copy 0x100001234"), "{line}");
+    }
 }
