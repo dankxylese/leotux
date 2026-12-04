@@ -18,6 +18,12 @@ span address on the copy's real 64 KiB grid, and the cost figure corrected. No
 `cargo`, no rustc, no test binary, no Wine, no game, no systemd unit in any round:
 the orchestrator measures every gate.
 
+A second independent verdict, at `eb462590`, returned **PASS WITH NOTES** with two
+more substantive findings — the anchor→confirm epoch had no fixture, and §4/§6
+claimed a call-site pin test 6 does not give — and a cosmetic gap in the
+span-grid fixtures. §7 is that round: two tests, one corrected sentence, **no
+production change**.
+
 The gap this closes is run107 §4's row 3 (`run-dirs/fleet/run107-conditions-rationale.md`):
 `host/upcheck.rs` computes §4.4's nine cells (`Before.cell` × `Before.sent`) for
 every word of the older look's map and buckets each word into one of §4.5's ten
@@ -52,7 +58,12 @@ Commits, pushed to `origin`:
   what it carries: the test fix was staged with the production round rather than
   ahead of it. The tree is what this log describes; re-splitting the commit would
   mean a force-push, which this lane will not do without the owner's word.
-- the docs commit after it — this entry, and §6's counting of the above.
+- `b803fff0` — tests: the anchor→confirm send epoch (the second verdict's F1) and
+  the span grid's clip and crossing (F3). **GREEN at that head, not a build RED**:
+  no API was missing; the two fixtures assert behaviour the production round
+  already has, and their RED is the mutation table's (§3, rows 16-20).
+- the docs commit after it — this entry, §7, and the corrected call-site sentence
+  (§4, §6 B).
 
 ---
 
@@ -251,13 +262,15 @@ CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-gpu --lib <filter> \
 | 3 | `host::upcheck::tests::nine_buckets_print_even_when_empty` | `:5167` | (c) all nine print with zeros, the design's `CARD-ONLY`/`CPU-ONLY`/`NEITHER` and `sent-whole`/`sent-part`/`never-sent`, both matrices' rows/columns/totals, `closes yes` on zero, and the header naming both epochs |
 | 4 | `host::upcheck::tests::span_line_is_sorted_capped_and_broken_by_a_gap` | `:5207` | (d) `TOP_SPANS == 8`; ten spans print the top eight, longest first, ties by address ascending; the addresses and the exact span token; a gap starts a second span; **a copy that does not begin on a 64 KiB boundary is addressed on the title's grid (`0x100010000`, not `start + PIECE`)**; an unplaced word is counted, not addressed |
 | 5 | `host::upcheck::tests::a_cells_line_that_does_not_close_prints_mismatch_and_refuses` | `:5279` | (e) three named refusals (`fails`, `appeared`, `appeared under-count`), `MISMATCH`, no total that reads like a closing one **even when the two totals coincide**, and never `closes yes` |
-| 6 | `host::upcheck::tests::cells_lines_sit_beside_their_ledgers_and_change_no_fate` | `:5338` | (f) the print's shape: population, ledger, cells, spans, verdict per ledger; `printed` recovered from `printed_cells` line for line; the ledger's line, fates and verdict unchanged; two joins → two of each; **the spans line's content — one span, the declared address, no word unplaced — which is what a dropped `look.origin` call breaks** |
-| 7 | `host::upcheck::tests::fails_send_axis_is_the_joins_interval` | `:5408` | (g) the epoch: a word sent part-way in the interval that just closed reads `sent-part` (not the older look's `never-sent`), and the reverse reads `never-sent` (not `sent-whole`); both totals still `= fail-count 4` and close |
+| 6 | `host::upcheck::tests::cells_lines_sit_beside_their_ledgers_and_change_no_fate` | `:5338` | (f) the print's shape: population, ledger, cells, spans, verdict per ledger; `printed` recovered from `printed_cells` line for line; the ledger's line, fates and verdict unchanged; two joins → two of each; **the spans line's content — one span, the declared address, no word unplaced — which is what a dropped `Look::origin` registration, or a dropped read of it in `Look::piece`, breaks; the production call sites are run-only (§4)** |
+| 7 | `host::upcheck::tests::fails_send_axis_is_the_joins_interval` | `:5408` | (g) the epoch: a word sent part-way in the interval that just closed reads `sent-part` (not the older look's `never-sent`), and the reverse reads `never-sent` (not `sent-whole`); both totals still `= fail-count 4` and close. **Previous→current only**: here `sent_join` *is* `sent_how` (`:3110`), so it pins "not the older look's", not the anchor epoch — test 8 does |
+| 8 | `host::upcheck::tests::anchor_join_send_axis_is_the_anchor_epoch` | `:5452` | (h) the anchor epoch: a send after the anchor and before the first accept look is `sent-part` in the **anchor** FAIL matrix at the second accept look, while the previous join beside it reads `never-sent` — `0/4/0` and `0/0/4` on the same four words, both `closes yes`, headers `send since frame 200` / `300` |
+| 9 | `host::upcheck::tests::span_grid_clips_the_first_piece_and_counts_a_crossing` | `:5509` | (i) the grid's two edges: piece 0 of a copy at `0x1_0000_1234` addresses at the copy (`+16B 4w 1pc … copy 0x100001234`), and the last word of piece 0 plus the first of piece 1 are one span at `0x10000fffc+8B 2w 2pc`, not one piece |
 
-None of the seven begins with `the_`, and none contains another gate row's full
-path, so the ledger lane's seven-row table (`the_` → 9 matched / 7 run /
+None of the nine begins with `the_`, and none contains another gate row's full
+path, so the ledger lane's nine-row table (`the_` → 9 matched / 7 run /
 2 ignored, four by name, shadow 1, `faultbook::the_` → 3) and the wiring lane's
-sixteen runs still mean what they said. All seven are pure: no device, no card, no
+sixteen runs still mean what they said. All nine are pure: no device, no card, no
 process — they drive `Ledgers`/`Look`/`JoinTally` exactly as the wiring tests do.
 
 ### Predicted RED — the first round (309e3a7d), as measured
@@ -290,12 +303,12 @@ then an **assertion RED** behind it, which is the one that means something:
 |---|---|
 | the shared helper `counted` (`:5032`) | `E0061`: `JoinTally::at` now takes four arguments (copy, piece, this look's send, the join's send); the old two-argument form is gone on purpose, so a caller cannot forget the piece and silently address `start + piece·PIECE` |
 | 7 (`:5408`) | nothing at the build — it drives `Ledgers`/`Look`/`end()`, which exist at that head. Its assertions are the RED that matters: with the FAIL set bucketed by `before.cell, before.sent` (commit `0a1bf304`'s behaviour) fixture A prints `fails CARD-ONLY 0/0/4` where `0/4/0` is required, and fixture B prints `4/0/0` where `0/0/4` is required |
-| 6 (`:5338`) | assertion RED on the spans content: with either `look.origin(...)` call removed the line reads `0 of 0 spans … 4 failing words without an origin`, and `1 of 1 spans` / `0 failing words without an origin` fails |
+| 6 (`:5338`) | assertion RED on the spans content: with the origin registration dropped the line reads `0 of 0 spans … 4 failing words without an origin`, and `1 of 1 spans` / `0 failing words without an origin` fails (what this pins is the consumption path, not the production call sites — §4, §7 H) |
 | 4 (`:5207`) | assertion RED on the skewed copy: with `start + piece·PIECE` the piece addresses to `0x100011234` (`0x100001234 + 0x10000`) and the token `0x100010000+32B 8w 1pc … copy 0x100001234` does not match |
 | 5 (`:5279`) | assertion RED only if the under-count stopped gating the appeared total (it already does — see §6) |
 
-The module then holds **39 `#[test]`s**, 11 of them `#[ignore]`d: 28 ordinary, the
-21 that were there before plus seven.
+The module then holds **41 `#[test]`s**, 11 of them `#[ignore]`d: 30 ordinary, the
+21 that were there before plus nine.
 
 ### The mutation controls the production round must survive
 
@@ -308,7 +321,7 @@ Each one line; the assertion that kills it is named.
 | 3 | bucket the FAIL matrix by the **older** look's cell | test 1's `CPU-ONLY 0/0/4` and test 2's `Moved` case (both file under the cell the word stands in now) |
 | 4 | take the send axis from the older map (`before.sent`) | test 7 — both fixtures, `sent-part` ↔ `never-sent` |
 | 5 | address a span at `start + piece·PIECE + word·4` instead of the piece's own first word | test 4's skewed copy (`0x100010000`, copy `0x100001234`) |
-| 6 | drop either `look.origin(...)` call | test 6's spans content (`0 unplaced`, `1 of 1 spans`) |
+| 6 | drop `Look::origin`'s insert, or `Look::piece`'s read of it | test 6's spans content (`0 unplaced`, `1 of 1 spans`); the two production call sites are run-only (§4) |
 | 7 | `appeared` from `now − kept` over *all* in-cell words instead of the persisted+moved subset | test 1's `appeared CARD-ONLY 0/0/2` (copy 7's re-sent words would surface) |
 | 8 | refuse only on `fails` | test 5's `appeared` and `appeared under-count` cases |
 | 9 | print `closes yes` when only one side closes | test 5's `!line.contains("closes yes")` |
@@ -318,20 +331,30 @@ Each one line; the assertion that kills it is named.
 | 13 | sort the spans ascending, or by address only | test 4's `[10, 10, 9, 8, …]` and the `at(0) < at(1) < …` order |
 | 14 | cap at `TOP_SPANS + 1`, or print all | test 4's `rows.len() == TOP_SPANS` and `!line.contains(0x100080000+)` |
 | 15 | put the cells line **into** `printed`, or after the verdict | test 6's indices and `plain == printed(&r2)` |
+| 16 | take the anchor join's send from the look epoch (`Join::Anchor => sent_how`) | test 8 — at the second accept look the anchor line's `0/4/0` becomes `0/0/4` |
+| 17 | swap `at`'s last two arguments, or the two send buckets in `word` | test 8 — the anchor line reads `0/0/4`, and the previous line stops closing (`kept_now` on the anchor epoch is an `appeared under-count` against a never-sent map) |
+| 18 | file `fails` by `kept_now`'s epoch (`self.sent`) | test 8 — the anchor line `0/4/0` becomes `0/0/4` |
+| 19 | drop the `max(start)` clip in `at` | test 9 — piece 0 at `0x1_0000_1234` addresses to `0x1_0000_0000`, and the crossing splits into two one-word spans |
+| 20 | count a span's pieces from the copy's start, not the absolute addresses | test 9 — `2pc` becomes `1pc` and the token does not match |
 
 ## 4. What could not be pinned without production
 
-- **The call sites.** `look()` calls `Look::origin(shadow.id(), span.0)` for every
-  copy — the counted loop (`upcheck.rs:774`, where `start` is already in hand)
-  **and** the second loop over the pieces the compare did not dispatch (`:823`) —
-  and `printed_cells(&report)` where `printed(&report)` was (`:848`). The first
-  loop is now **pinned by test 6's content assertions**: remove that call and the
-  spans line reads `0 of 0 spans … 4 failing words without an origin`, which the
-  test fails on. The second loop's call cannot be pinned by any test: a piece that
-  was not dispatched is `gone_absent` or `unmapped`, never `persisted` or `moved`,
-  so its words never reach the span builder; the call is there so the `origins` map is
-  complete whatever a future path does with it. It stays a run-only claim, and this
-  log says so.
+- **The call sites — both run-only.** `look()` calls `Look::origin(shadow.id(),
+  span.0)` for every copy — the counted loop (`upcheck.rs:774`, where `start` is
+  already in hand) **and** the second loop over the pieces the compare did not
+  dispatch (`:823`) — and prints `printed_cells(&report)` where `printed(&report)`
+  was (`:848`). **Neither `origin` call is pinned by a test, and this log no longer
+  says one is.** Test 6 builds a `Look` itself and calls `Look::origin` before
+  `piece()` (`:5344`), so its content assertions pin the **consumption** path —
+  `origins` → `Look::piece`'s read (`:3093`) → the piece's first word →
+  `found()`/`unplaced()` — not the production tap: delete either call at `:774`/
+  `:823` and all 30 ordinary tests stay green. The live checklist is the guard on
+  the tap: after a look with any failing word, every spans line must read
+  `0 failing words without an origin` (§5), which a missing call turns into
+  `N failing words without an origin`. The second loop's call is weaker still: a
+  piece that was not dispatched is `gone_absent` or `unmapped`, never `persisted`
+  or `moved`, so its words never reach the span builder; the call is there so the
+  `origins` map is complete whatever a future path does with it.
 - **The absolute address against the real grid** — *closed in the correction
   round.* The address is the piece's own first word on the title's 64 KiB grid
   (`piece_at`: piece 0 clipped at the copy's start, piece `p` at `(start / PIECE +
@@ -400,13 +423,13 @@ division-aware figure there.
 
 ### The gate this round expects
 
-The seven new filters from §3 — their lines are `upcheck.rs:5046`, `:5114`,
-`:5167`, `:5207`, `:5279`, `:5338`, `:5408` — plus the **twenty-one pre-existing
-ordinary tests of `host::upcheck::tests`, unchanged and expected green**: the
-ledger lane's eleven, the wiring lane's nine, and
+The nine new filters from §3 — their lines are `upcheck.rs:5046`, `:5114`,
+`:5167`, `:5207`, `:5279`, `:5338`, `:5408`, `:5452`, `:5509` — plus the
+**twenty-one pre-existing ordinary tests of `host::upcheck::tests`, unchanged and
+expected green**: the ledger lane's eleven, the wiring lane's nine, and
 `notes_are_cut_to_whole_words`. The 11 `#[ignore]`d process fixtures are not run.
-That is **28 ordinary tests and 11 ignored = 39**, where the first round's gate
-was 27 and 11.
+That is **30 ordinary tests and 11 ignored = 41**, where the correction round's
+gate was 28 and 11 and the first round's 27 and 11.
 
 The S1 test is the one that proves the print did not change shape: it asserts
 `printed` is three lines and `lines[2]` is the verdict, and `printed` gets there
@@ -458,8 +481,9 @@ so this is stated rather than left to the build.
   **`0 failing words without an origin`** whenever the look has any failing word.
   This is the check the first round's prescription lacked: the count greps above
   pass on a line that reads `0 of 0 spans … N failing words without an origin`, so
-  an unwired origin would have slipped through the run gate (test 6 now catches it
-  instead, but the run must still confirm it on a real population).
+  an unwired origin would have slipped through the run gate (test 6 catches a
+  dropped registration or read, not a dropped `look()` call — §4 — so the run must
+  still confirm it on a real population).
 - That every cells line on a real run reads `closes yes`, with the header's two
   epochs matching the ledger's own `since frame`: the FAIL matrix is `fail_count`
   by construction and `kept_now ⊆ now` is a set relation of the same walk, so a
@@ -518,15 +542,18 @@ would put two nine-cell clauses of the same numbers on one line.
 ### B — the origin wiring had no test that could fail
 
 Test 6 asserted only the spans line's **prefix**, and test 4 drives `tally.at`
-directly, so neither exercised `look()` → `Look::origin`. Removing either
+directly, so neither exercised `Look::origin`'s registry. Removing either
 `look.origin(...)` call left a line that still closed, still counted, and read
 `0 of 0 spans … 4 failing words without an origin` — and the live check this log
 prescribed (`grep -c 'up-copy spans'` equal to the ledgers', no `refuses:`,
 `closes yes`) passes on exactly that line. Test 6 now asserts the content: one
 span, the declared address `0x100000000+16B 4w 1pc CARD-ONLY/never-sent copy
-0x100000000`, and `0 failing words without an origin`. The run check gains the
-same two tokens (§5, "What only a live run can show"). The second loop's
-`look.origin` call remains untestable for the reason §4 gives.
+0x100000000`, and `0 failing words without an origin`. **That pins the
+consumption path, not the call site**: test 6 registers the origin itself
+(`:5344`), so deleting either production call (`:774`, `:823`) leaves every
+ordinary test green. Both are run-only — §4 says so — and the run check's two
+tokens (§5, "What only a live run can show") are the only guard on the tap. The
+second loop's call is weaker still for the reason §4 gives.
 
 ### C–F — the cosmetic findings, folded
 
@@ -536,7 +563,8 @@ same two tokens (§5, "What only a live run can show"). The second loop's
   piece 0), computed once a piece in `at`, and `pieces_of` counts on the absolute
   addresses rather than the copy's start. No live trace was wrong (the alignment
   every carded multi-piece copy has today is recorded in §4), but the expression
-  was, and test 4 now drives a copy at `0x1_0000_1234`.
+  was, and test 4 now drives a copy at `0x1_0000_1234` (test 9 adds its piece 0
+  and a span crossing the line — §7 I).
 - **D, the cost.** `pieces_of` does two 64-bit divisions on every continuing
   failing word — the first round's "two comparisons plus one add / ~6
   instructions / under 0.5 %" was wrong. §2 now states the divisions and a
@@ -547,3 +575,63 @@ same two tokens (§5, "What only a live run can show"). The second loop's
   the case is now pinned by an assertion in test 5 so it cannot regress.
 - **F, the refusal order.** The code pushes `appeared under-count` before
   `appeared`; §2 now says so. Prose only; no behaviour changed.
+
+---
+
+## 7. The third round — the second verdict's F1 and F2
+
+A second independent verdict at `eb462590` returned **PASS WITH NOTES** with two
+substantive findings — both gaps in what the tests pin, not in what the code does
+— and one cosmetic. This round adds two tests and corrects one sentence; **no
+production code changed**, because the code was already right. The two fixtures
+are therefore **GREEN at the amended head**, not a build RED: their RED is the
+mutation table's (§3, rows 16-20), which is the form a coverage test's failure
+takes.
+
+### G — the anchor→confirm epoch had no fixture (F1)
+
+The FAIL matrix files by the join's `SentHow`, and for `Join::Previous` that is
+*literally* `sent_how` (`upcheck.rs:3110`) — the two epochs are the same
+expression, so **no previous→current fixture can tell them apart**. Test 7
+(`:5408`) proves "not the older look's", not "the join's". Every send-bearing
+fixture in the suite ended at a previous join: test 1's send-bearing second look
+is the anchor look itself and prints one `Previous` ledger (`:5070`), and test 6's
+two-join look (`:5386`) and `anchor_join_is_kept_and_labelled` (`:4815`) mark
+nothing. A swap of `at`'s last two arguments, `fails` filed by `self.sent`, or
+`Join::Anchor => sent_how` all survived all 28 ordinary tests.
+
+`anchor_join_send_axis_is_the_anchor_epoch` (`:5452`) enters the shape the epoch
+exists for: copy 7 in a cell → the anchor burst at frame 200 → a half-piece send →
+a first accept look at 300 (the send is in both epochs there) → a second accept
+look at 400 (the look epoch is cleared, the anchor's is not). At 400 the two
+ledgers over the same four words must read `fails CARD-ONLY 0/0/4` (previous,
+`send since frame 300`) and `fails CARD-ONLY 0/4/0` (anchor, `send since frame
+200`), both `closes yes`; the anchor line must not contain `0/0/4`. Rows 16-18 of
+§3 are the mutations that now die on it.
+
+### H — the call-site sentence (F2)
+
+§4 and §6 B said test 6 pins the first `look.origin(...)` call. It does not: test
+6 calls `Look::origin` itself (`:5344`) and then `piece()`/`end()`, so deleting
+either call at `:774`/`:823` leaves every ordinary test green. Both places are
+corrected: test 6 pins the **consumption** path (`origins` → `Look::piece`'s read
+→ the piece's first word → `found()`/`unplaced()`), **both production call sites
+are run-only**, and the live checklist's `0 failing words without an origin` is
+the only guard on the tap. The new content assertions stay — real progress over
+the prefix. §3's row 6 and mutation row 6 now say the same thing.
+
+### I — the span grid's two edges (F3, cosmetic)
+
+Every span fixture was one piece, so `at()`'s `.max(start)` clip (`:2267`) was a
+no-op in every test and `pieces_of` (`:2482`) never counted more than one. The
+clip's live case is exactly the unaligned *single-piece* copy §4 names (a 4 KiB
+page): piece 0, which the skewed fixture skipped by driving piece 1.
+`span_grid_clips_the_first_piece_and_counts_a_crossing` (`:5509`) drives piece 0
+of a copy at `0x1_0000_1234` (address = the copy, `+16B 4w 1pc`) and a span whose
+last word of piece 0 and first word of piece 1 meet across `0x1_0001_0000`
+(`0x10000fffc+8B 2w 2pc`). Rows 19-20 of §3 are the mutations that now die.
+
+The module now holds **41 `#[test]`s**, 11 of them `#[ignore]`d: 30 ordinary. The
+focused gate is 30 passed / 0 failed / 11 ignored; the prefixed full serial is
+635 + 9 = 644 passed / 2 failed / 43 ignored, the two the established
+descriptor-exposure pair.
