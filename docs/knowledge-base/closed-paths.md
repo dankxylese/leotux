@@ -4,6 +4,18 @@ What has been tried, measured, and closed — so it is not re-litigated. Each en
 
 ## Probes that closed a door with evidence
 
+- **The GPU write journal (T008 / strategy C1)**: CLOSED by the census, now that
+  the mask is wired. On run107b (candidate `abf29d75`, 2026-12-04) the per-copy
+  `dword-only A / B declared` pair prints for real: summed over one frame's 288
+  copies, **8,292 of 209,779 declared pieces are dword-only = 4.0 %**, and the
+  per-frame summary reads **`journal-covered 0.0-4.6 %`** with the fallback
+  95-100 % dominated by *unknown view* (47,337 of 47,342 pieces in the heavier
+  frames; two frames read 0.0 %). A journal over this store class would skip at
+  most a twentieth of the compare and usually none, so the prototype's gate —
+  the covered class must dominate — cannot be met. run109's frame-level `D =
+  0.0002` and the earlier declaration-level 0.232 pointed the same way; the
+  wired mask settles it. Evidence: `run-dirs/leotux-t017/run107b-ledger-trace.log`
+  (`card census per frame`, 18:22:40-18:23:15), TODO T008.
 - **T009 adjacent tiny-fill merge**: CLOSED as a strategic NO-GO before implementation.
   Run84's 74 in-world blocks have a median 3,162 card fills/frame, dominated by
   480 B (53.3%), 656 B (21.3%) and 32 B (11.4%). A `To::Slot` destination is a

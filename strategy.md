@@ -237,6 +237,12 @@ The GPU floor must be reduced in parallel with the CPU work.
 
 ### C1. Prototype a real GPU write journal
 
+**Closed by measurement (2026-12-04)**: the wired census reads
+`journal-covered 0.0-4.6 %` on the in-world frames of run107b, with the
+fallback dominated by *unknown view* — see `closed-paths.md`. No prototype is
+built; the remaining GPU levers are the layer's own compare/fill commands below
+and the title's floor.
+
 Whole-buffer declarations dominate the card-compare set. In sampled run84
 lines they covered roughly 10-14 GB per frame, versus approximately 5-8 MB in
 precise spans. These are declaration-coverage figures, not a claim that every
