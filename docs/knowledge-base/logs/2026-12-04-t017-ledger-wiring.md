@@ -20,8 +20,10 @@ Commits, pushed to `origin`:
 - `a779b62d` — the wiring: `JoinTally`, `Ledgers`/`Look`, `Looked`, the three
   printers, `Terms.w1`'s refusal, `record()`'s marking and `line()`'s print,
   `look()`'s split dispatch and its pass, `faultbook::v7`; `production-ready`.
-- the verifier's round (§7) — the verdict line prints, and N1-N7; still
-  `production-ready`.
+- `1a8c99e1` — the verifier's round (§7): the verdict line prints, and N1-N7;
+  still `production-ready`.
+- the merge-head commit (§7.5) — one test pins the verdict line's text and the
+  print's shape; `production-ready`, merge head.
 
 ---
 
@@ -391,11 +393,12 @@ ledger lines use, so a gate can pair each ledger with its verdict by eye or by
 
 ### 7.3 The re-gate's expected shape
 
-No test was added, so the counts stand at §6.3's: **24 ordinary tests**, fifteen
-runs, `host::upcheck::tests::the_` still 9 matched / 7 run / 2 ignored. The
-diagnostics suite is the same **709 passed, 3 failed** — the two descriptor
-failures and the pre-existing `host::stamps` failure (not this lane's, not
-touched).
+At `1a8c99e1` no test was added, so the counts were §6.3's, and the diagnostics
+suite was the predicted **709 passed, 3 failed** — the two descriptor failures and
+the pre-existing `host::stamps` failure (not this lane's, not touched). The gate
+that followed found exactly that, and one thing more: `grep -c 'up-copy verdict'`
+over the log was **0**, because the line is printed by `look()` and no test
+reaches a `Host`. §7.5 closes that.
 
 What is new to look for is a **line**, not a count, and it is checked in two
 cases and one shape of output:
@@ -420,3 +423,53 @@ run are the verdict's own: `gates_ok` hard-wired `true` must make an unasserted
 run print `Pass`/`Fail` (killed by the no-gates run above), and `verdict_line`
 printing only with `gates_ok` must leave the no-gates run silent (killed by the
 same). Both are run-level; the unit controls stand.
+
+### 7.5 The merge head: the verdict line is pinned
+
+The gate at `1a8c99e1` passed on every count and failed on one absence: the
+verdict line that S1 added is printed only by `look()`, so deleting
+`verdict_line`, or returning an empty string from it, would have left every test
+green. That is the same shape as the finding it fixed — a behaviour with no
+witness.
+
+Two halves, one test (`the_verdict_line_is_printed_beside_its_ledger`):
+
+1. **The string, all six pairs.** `verdict_line` for `Previous`/`Anchor` ×
+   `Pass`/`Fail`/`Inconclusive` asserts the exact text, join word and verdict
+   word: `up-copy verdict: {Pass|Fail|Inconclusive} ({previous|anchor} join)`.
+2. **The print's shape, through the seam.** `look()`'s printing was two loops
+   over `report.lines` and `report.verdicts`; it is now one call to
+   `printed(&report)` — the population line first, then each ledger's line with
+   its verdict's **beside** it, one verdict a ledger. That is pure, and the test
+   drives `Ledgers` for two looks (as every other wiring test does) and asserts:
+   three lines for one ledger; `lines[1]` the `(previous join)` ledger;
+   `lines[2] == "up-copy verdict: Inconclusive (previous join)"` with the gates
+   **off**; the count of `up-copy verdict:` lines equal to `verdicts.len()`; and
+   the same print with the gates **on** reading
+   `up-copy verdict: Fail (previous join)` on a join whose four words persisted.
+
+The assertion, verbatim:
+
+```rust
+assert_eq!(lines[2], "up-copy verdict: Inconclusive (previous join)", "the gates are off: it says so");
+assert_eq!(
+    lines.iter().filter(|line| line.starts_with("up-copy verdict:")).count(),
+    gated_off.verdicts.len(),
+    "one verdict a ledger"
+);
+...
+assert_eq!(printed(&gated_on)[2], "up-copy verdict: Fail (previous join)");
+```
+
+**What is still not unit-pinned, and is recorded as such:** the *call site* — that
+`look()` prints `printed(&report)` with the `frame` field — needs a `Host`, so it
+is verified by the compile (the call exists and is the only consumer) and by the
+first live run, where `grep -c 'up-copy verdict'` must be nonzero and one verdict
+line must follow each ledger line. That is the one behaviour whose evidence is a
+run, and the log says so rather than implying the unit tests cover it.
+
+Shape at this head: **25 ordinary tests** (20 in `host::upcheck::tests`, 1
+shadow, 4 faultbook), **sixteen runs** — §6.3's fifteen plus
+`host::upcheck::tests::the_verdict_line_is_printed_beside_its_ledger`. The
+diagnostics suite is **710 passed / 3 failed**: the previous 709 plus this one,
+the three failures unchanged (two descriptors, `host::stamps`).

@@ -961,12 +961,15 @@ ledger that scored no words is not a PASS. `gates_ok` is still the only
 caller-supplied term: `VICTORY_UPCOPY_GATES=1` is the arm's word, default off.
 
 **And the verdict is printed.** `Look::end` builds each join's `Terms` and
-`verdict`, and `look()` prints `verdict_line` beside that join's ledger line, with
-the `frame` field. The line prints with **every** ledger; `gates_ok` decides what
-it may say, never whether it says anything — so an unasserted run reads
+`verdict`; `printed(&report)` is the lines, in order — the population line, then
+each ledger's with its verdict's beside it — and `look()` prints those with the
+look's `frame` field. The line prints with **every** ledger; `gates_ok` decides
+what it may say, never whether it says anything — so an unasserted run reads
 `Inconclusive` (which is the point), `VICTORY_UPCOPY_GATES=1` lets it read
 `Pass`/`Fail`, and a quiet join (`W1 == 0`) reads `Inconclusive` even with the
-gates on.
+gates on. `the_verdict_line_is_printed_beside_its_ledger` pins the six texts and
+the print's shape (one verdict a ledger, gates off and on); the call site needs a
+`Host`, and its evidence is the first live run.
 
 ### What landed
 
@@ -977,7 +980,8 @@ gates on.
 | `JoinTally` | §4.5's decision list, streamed; `ledger()` is now this, driven over a whole map |
 | `Dirty`, `Marked`, `mark_sent` | the whole dirty list, marked before the cap, pruned to `CARDED` |
 | `SendTally`, `send_line` | §4.3's at-send line: whole/part, the cap's drop, the full list's mark |
-| `verdict_line` | `up-copy verdict: {verdict:?} ({join} join)`, printed beside each ledger line with the look's `frame` |
+| `verdict_line` | `up-copy verdict: {verdict:?} ({join} join)` |
+| `printed` | the lines a look prints, in order: population, then each ledger with its verdict beside it — one verdict a ledger; `look()` prints these with the look's `frame` |
 | `ANCHOR_JUMP` | 90 copies (design §5.1) |
 | `faultbook::{V7, v7}` | V7's harness answer, composing the three seams (`Covered` / `Missing` / `Uncalibrated` / `NotCovered`) |
 

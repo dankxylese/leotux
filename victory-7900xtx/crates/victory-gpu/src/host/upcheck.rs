@@ -839,13 +839,8 @@ fn look(host: &Host) -> Option<u64> {
     // beside it (§12's order, S1). The verdict is printed with every ledger: with
     // `VICTORY_UPCOPY_GATES` unset it reads `Inconclusive` — an unwired run says
     // so rather than saying nothing.
-    let mut lines = report.lines.iter();
-    if let Some(population) = lines.next() {
-        tracing::info!("{population}");
-    }
-    for (line, &(join, v)) in lines.zip(&report.verdicts) {
-        tracing::info!("{line}");
-        tracing::info!(frame, "{}", verdict_line(join, v));
+    for line in printed(&report) {
+        tracing::info!(frame, "{}", line);
     }
 
     let differs: Vec<Differs> = planned
@@ -1907,6 +1902,24 @@ pub(crate) mod instrument {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn verdict_line(join: Join, v: Verdict) -> String {
         format!("up-copy verdict: {v:?} ({} join)", join.name())
+    }
+
+    /// The lines a look prints, in order (S1): the population line first, then
+    /// each ledger's line with its verdict's **beside** it — one verdict a ledger,
+    /// never none and never two. `look()` prints these with the look's `frame`
+    /// field; being pure, a test can hold the count and the text to it without a
+    /// device.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn printed(report: &LookReport) -> Vec<String> {
+        let mut out = Vec::with_capacity(1 + 2 * report.verdicts.len());
+        if let Some(population) = report.lines.first() {
+            out.push(population.clone());
+        }
+        for (line, &(join, v)) in report.lines.iter().skip(1).zip(&report.verdicts) {
+            out.push(line.clone());
+            out.push(verdict_line(join, v));
+        }
+        out
     }
 
     /// §10's verdict.
@@ -4326,6 +4339,45 @@ mod tests {
             vec![(Join::Previous, Verdict::Inconclusive)],
             "a zero-word ledger has nothing to pass on"
         );
+    }
+
+    /// S1: the verdict is **printed**, not merely computed. The six pairs of
+    /// join × verdict are the exact text a run greps for — the join's word and
+    /// the verdict's — and a look's print holds one verdict line per ledger,
+    /// beside it, in order: with the gates off it reads `Inconclusive`, with them
+    /// on it reads what the ledger says.
+    #[test]
+    fn the_verdict_line_is_printed_beside_its_ledger() {
+        for (join, named) in [(Join::Previous, "previous"), (Join::Anchor, "anchor")] {
+            for (verdict, word) in [(Verdict::Pass, "Pass"), (Verdict::Fail, "Fail"), (Verdict::Inconclusive, "Inconclusive")] {
+                assert_eq!(verdict_line(join, verdict), format!("up-copy verdict: {word} ({named} join)"));
+            }
+        }
+        // A look's print, in order: the population line, then the ledger and its
+        // verdict. No device: the report is the seam the wiring already has.
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        let mut second = ledgers.begin(200, 1);
+        second.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let gated_off = second.end(false);
+        let lines = printed(&gated_off);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].starts_with("up-copy population"), "{}", lines[0]);
+        assert!(lines[1].contains("(previous join)"), "{}", lines[1]);
+        assert_eq!(lines[2], "up-copy verdict: Inconclusive (previous join)", "the gates are off: it says so");
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("up-copy verdict:")).count(),
+            gated_off.verdicts.len(),
+            "one verdict a ledger"
+        );
+        // The same join with the gates asserted: four words still diverged is a
+        // FAIL, and the line says that.
+        let mut third = ledgers.begin(300, 1);
+        third.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let gated_on = third.end(true);
+        assert_eq!(printed(&gated_on)[2], "up-copy verdict: Fail (previous join)");
     }
 
     /// Step 4: the `Knowns` `Terms::of` is handed is the one the marks were made
