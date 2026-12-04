@@ -4411,4 +4411,373 @@ mod tests {
         );
         assert_eq!(ledgers.knowns().lost, 129, "cumulative across looks, never reset");
     }
+
+    // ---- the cells and the spans (t017 cells): print-only attribution ----
+    //
+    // §4.4's nine cells on **both** sides of the join — the older look's cell
+    // and send attribute for the FAIL set (`persisted + moved`), the cell and
+    // send attribute a word arrived in for `appeared` — and the top of the
+    // failing spans. **None of it decides anything**: a fate, a gate, a verdict
+    // and the ledger's own line are what they were, and these two lines are
+    // printed beside them (design §4.4/§10, run107 §4 row 3).
+    //
+    // The seam names here are the production round's contract:
+    //
+    // - `Cells9`: the nine buckets, `add` / `at` / `total` / `row` / `column` /
+    //   `minus` (`(difference, under-counted)`, bucket by bucket). `Copy +
+    //   Default + PartialEq + Debug` — three fixtures pass one matrix twice, and
+    //   `JoinTally` derives `Clone + Debug`, so its fields must too.
+    // - `JoinTally::at(Option<u64>, SentHow)`: the piece about to be asked
+    //   about — its copy's start in title memory when the look declared one, and
+    //   the send attribute a word of it carries at this look. `fails()` and
+    //   `kept_now()` are the two matrices the tally counts as it walks:
+    //   `fails` is bucketed by the **older** look's `(cell, sent)` and holds no
+    //   late word (the ledger's `fail_count` set, which subtracts them);
+    //   `kept_now` is the persisted + moved words bucketed by **this** look's
+    //   `(cell, sent)`, so `now - kept_now` is `appeared` per bucket.
+    // - `LookMap::cells()`: the map's own words by `(cell, sent)` — the look's
+    //   in-cell words, and `appeared`'s subtrahend.
+    // - `Cells { ledger, fails, now, kept_now, late_excluded }`: `appeared()`,
+    //   `refusal()` (`Some("fails")` / `Some("appeared")` /
+    //   `Some("appeared under-count")`) and `line()`.
+    // - `Look::origin(id, start)`: where a copy starts in title memory, so a
+    //   span's address is absolute. A word with no declared origin is **counted**
+    //   (`SpanTop::unplaced()`), never given an address.
+    // - `TOP_SPANS`, `SpanTop`, `SpanRow`, `spans_line`, `printed_cells`, and
+    //   `LookReport::{cells, spans}`: one line per ledger each, in join order.
+
+    /// One word of an older map at a chosen cell and send attribute.
+    fn celled(id: u64, piece: u32, word: u32, cell: Cell, sent: SentHow) -> Before {
+        Before { id, piece, word, cell, sent, take: 41, late: false }
+    }
+
+    /// One look's join, driven through the seam the wiring uses: every word of
+    /// the map met once, at the piece the tally was told about. `in_cell` is the
+    /// map's own length, which is what `appeared` is subtracted from.
+    fn counted(map: &LookMap, at: Option<u64>, now: impl Fn(&Before) -> Now) -> (Ledger, JoinTally) {
+        let mut tally = JoinTally::new(Join::Previous, map);
+        for b in map.iter() {
+            tally.at(at, SentHow::Never);
+            tally.word(&b, now(&b));
+        }
+        let l = tally.finish(stamp(map.frame, map.len()), LookFacts { in_cell: map.len(), ..Default::default() });
+        (l, tally)
+    }
+
+    /// The arithmetic is the test's first assertion: the nine buckets of the
+    /// FAIL set sum to the ledger's own `fail_count`, the nine of `appeared` to
+    /// its own `appeared`, and each matrix's rows and columns to its total. A
+    /// fixture with words in three cells, three send attributes, a moved word,
+    /// a vanished word and two that appear is what makes the sums mean
+    /// something: a bucket dropped, doubled or swapped cannot close.
+    #[test]
+    fn cells_matrix_closes_to_the_ledgers_own_sets() {
+        // Three copies, one a cell, one send attribute each: the older look's
+        // map is twelve words in three of the nine.
+        let mut ledgers = Ledgers::new();
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 16)]), dirty(8, (0, 16), vec![(0, 8)])], |_| true);
+        let mut first = ledgers.begin(100, 3);
+        first.origin(7, 0x1_0000_0000);
+        first.origin(8, 0x1_0001_0000);
+        first.origin(9, 0x1_0002_0000);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.piece(looked(8, 0, 16), &[sample(1, 0, 1); 4]);
+        first.piece(looked(9, 0, 16), &[sample(1, 0, 2); 4]);
+        let r1 = first.end(true);
+        assert!(r1.cells.is_empty(), "no join, no cells matrix: {:?}", r1.cells);
+        assert!(r1.spans.is_empty(), "and no spans: {:?}", r1.spans);
+
+        // The next look: 7's four persist in CARD-ONLY and 8's in CPU-ONLY, 9's
+        // four vanish, and copy 10's two arrive in a cell — the appeared side.
+        // Copy 7 is sent again in part, so the *now* axis differs from the
+        // older one: the fails matrix is the older look's cell, not today's.
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 8)])], |_| true);
+        let mut second = ledgers.begin(200, 4 + ANCHOR_JUMP);
+        for id in [7u64, 8, 9, 10] {
+            second.origin(id, 0x1_0000_0000 + (id - 7) * 0x1_0000);
+        }
+        second.piece(looked(7, 0, 16), &[card_only(); 4]);
+        second.piece(looked(8, 0, 16), &[sample(1, 0, 1); 4]);
+        second.piece(looked(9, 0, 16), &[alike(); 4]);
+        second.piece(looked(10, 0, 16), &[card_only(); 2]);
+        let r2 = second.end(true);
+        assert_eq!(r2.cells.len(), 1, "one ledger, one cells line: {:?}", r2.cells);
+        assert_eq!(r2.spans.len(), 1, "one ledger, one spans line: {:?}", r2.spans);
+        let line = &r2.cells[0];
+        // The FAIL set: eight words, bucketed by the cell and send attribute
+        // they had at frame 100 — 7's four CARD-ONLY/sent-whole, 8's four
+        // CPU-ONLY/sent-part, nothing in NEITHER.
+        assert!(line.contains("fails CARD-ONLY 4/0/0, CPU-ONLY 0/4/0, NEITHER 0/0/0"), "{line}");
+        assert!(line.contains("rows 4/4/0"), "{line}");
+        assert!(line.contains("columns 4/4/0"), "{line}");
+        assert!(line.contains("total 8 = fail-count 8"), "{line}");
+        // `appeared`: two words, and they are bucketed by the cell and send
+        // attribute they are in **now** — CARD-ONLY, never sent.
+        assert!(line.contains("appeared CARD-ONLY 0/0/2, CPU-ONLY 0/0/0, NEITHER 0/0/0"), "{line}");
+        assert!(line.contains("total 2 = appeared 2"), "{line}");
+        assert!(line.contains("late excluded 0"), "{line}");
+        assert!(line.contains("closes yes"), "{line}");
+        // The matrix is a partition of the FAIL set, so its total is the
+        // ledger's own number on any fixture: the identity is checked, not
+        // asserted.
+        let mut spanned = Cells9::default();
+        spanned.add(Cell::CardOnly, SentHow::Whole, 4);
+        spanned.add(Cell::CpuOnly, SentHow::Part, 4);
+        assert_eq!(spanned.total(), 8, "the same nine, summed by hand");
+        assert_eq!(spanned.row(Cell::CardOnly), 4);
+        assert_eq!(spanned.column(SentHow::Part), 4);
+    }
+
+    /// A word is counted in exactly one of the nine, and its fate only decides
+    /// **which side** of the join it is counted on: a persisting word goes to
+    /// the bucket it was in at the older look, a moving word to the cell it came
+    /// from (the matrix is the older look's), and a late copy's word to neither
+    /// side of the FAIL set — it is named beside it.
+    #[test]
+    fn a_failing_word_lands_in_exactly_its_nine_bucket() {
+        let cells = [Cell::CardOnly, Cell::CpuOnly, Cell::Neither];
+        let sents = [SentHow::Whole, SentHow::Part, SentHow::Never];
+        let mut words = Vec::new();
+        for (c, &cell) in cells.iter().enumerate() {
+            for (s, &sent) in sents.iter().enumerate() {
+                words.push(celled(7, (c * 3 + s) as u32, 0, cell, sent));
+            }
+        }
+        let map = map_of(100, words);
+        let (l, tally) = counted(&map, Some(0x1_0000_0000), |b| now_at(Standing::In(b.cell), 41));
+        assert_eq!(l.fail_count(), 9, "nine words in a cell then and still");
+        // Swap two of these buckets in the bump and two of the nine fail, each
+        // naming its own cell and send attribute.
+        for &cell in &cells {
+            for &sent in &sents {
+                assert_eq!(tally.fails().at(cell, sent), 1, "one word in {}/{}", cell.name(), sent.name());
+            }
+            assert_eq!(tally.fails().row(cell), 3, "{}'s row", cell.name());
+        }
+        for &sent in &sents {
+            assert_eq!(tally.fails().column(sent), 3, "{}'s column", sent.name());
+        }
+        assert_eq!(tally.fails().total(), 9, "one word a bucket, nine in all");
+
+        // A word that changes cell: `moved`, and filed under the cell it was in.
+        let map = map_of(100, vec![celled(7, 0, 0, Cell::CardOnly, SentHow::Part)]);
+        let (l, tally) = counted(&map, Some(0x1_0000_0000), |_| now_at(Standing::In(Cell::CpuOnly), 41));
+        assert_eq!(l.fates[Fate::Moved as usize], 1);
+        assert_eq!(tally.fails().at(Cell::CardOnly, SentHow::Part), 1, "the older look's cell");
+        assert_eq!(tally.fails().total(), 1);
+
+        // A late copy's word that persists: in the ledger's persisted count, out
+        // of the FAIL set (§10 excludes it), and printed as excluded.
+        let map = map_of(100, vec![Before { late: true, ..celled(7, 0, 0, Cell::CpuOnly, SentHow::Never) }]);
+        let (l, tally) = counted(&map, Some(0x1_0000_0000), |_| now_at(Standing::In(Cell::CpuOnly), 41));
+        assert_eq!((l.persisted_late, l.fail_count()), (1, 0));
+        assert_eq!(tally.fails().total(), 0, "a late word is not the FAIL set's");
+        let now = tally.kept_now();
+        let cells = Cells { ledger: &l, fails: tally.fails(), now, kept_now: now, late_excluded: l.persisted_late + l.moved_late };
+        assert_eq!(cells.refusal(), None, "{:?}", cells.refusal());
+        assert!(cells.line().contains("late excluded 1"), "{}", cells.line());
+        assert!(cells.line().contains("total 0 = fail-count 0"), "{}", cells.line());
+    }
+
+    /// Every one of the nine prints, zeros included, under the design's names —
+    /// `CARD-ONLY`/`CPU-ONLY`/`NEITHER` by `sent-whole`/`sent-part`/`never-sent`
+    /// — with the row and column sums and the total of each matrix. A quiet
+    /// ledger has nine buckets on each side and closes on zero.
+    #[test]
+    fn nine_buckets_print_even_when_empty() {
+        let map = map_of(100, Vec::new());
+        let l = ledger(Join::Anchor, &map, stamp(100, 0), |_| now_at(Standing::Same, 1), LookFacts::default());
+        let empty = Cells9::default();
+        let cells = Cells { ledger: &l, fails: empty, now: empty, kept_now: empty, late_excluded: 0 };
+        for cell in [Cell::CardOnly, Cell::CpuOnly, Cell::Neither] {
+            for sent in [SentHow::Whole, SentHow::Part, SentHow::Never] {
+                assert_eq!(cells.fails.at(cell, sent), 0, "{}/{}", cell.name(), sent.name());
+                assert_eq!(cells.appeared().0.at(cell, sent), 0, "appeared {}/{}", cell.name(), sent.name());
+            }
+        }
+        assert_eq!((cells.fails.total(), cells.appeared().0.total()), (0, 0));
+        assert_eq!(cells.refusal(), None);
+        let line = cells.line();
+        assert!(line.starts_with("up-copy cells at rest, since frame 100 (anchor join): "), "{line}");
+        assert!(line.contains("fails CARD-ONLY 0/0/0, CPU-ONLY 0/0/0, NEITHER 0/0/0"), "{line}");
+        assert!(line.contains("appeared CARD-ONLY 0/0/0, CPU-ONLY 0/0/0, NEITHER 0/0/0"), "{line}");
+        assert_eq!(
+            line.matches("of sent-whole/sent-part/never-sent").count(),
+            2,
+            "the nine of each side carry the design's send labels: {line}"
+        );
+        assert_eq!(line.matches("rows 0/0/0").count(), 2, "{line}");
+        assert_eq!(line.matches("columns 0/0/0").count(), 2, "{line}");
+        assert!(line.contains("total 0 = fail-count 0"), "{line}");
+        assert!(line.contains("total 0 = appeared 0"), "{line}");
+        assert!(line.contains("late excluded 0"), "{line}");
+        assert!(line.ends_with("closes yes"), "{line}");
+    }
+
+    /// The span line is the top of the failing words, bounded and deterministic:
+    /// at most `TOP_SPANS` rows, longest first, ties by address ascending, so two
+    /// consecutive looks can be compared for identity by address. An address gap
+    /// — a word that stops failing — starts a new span, and a word whose copy's
+    /// origin the look never declared is counted, never address
+    /// `0x0`.
+    #[test]
+    fn span_line_is_sorted_capped_and_broken_by_a_gap() {
+        const START: u64 = 0x1_0000_0000;
+        assert_eq!(TOP_SPANS, 8, "a named constant, small enough that a run reads");
+        // Ten spans, one a piece, lengths 10, 10, 9 … 2: the two longest share
+        // their length, so the tie is decided by address.
+        let lens = [10u32, 10, 9, 8, 7, 6, 5, 4, 3, 2];
+        let mut words = Vec::new();
+        for (piece, k) in lens.iter().enumerate() {
+            for word in 0..*k {
+                words.push(celled(7, piece as u32, word, Cell::CardOnly, SentHow::Never));
+            }
+        }
+        let map = map_of(100, words);
+        let (l, tally) = counted(&map, Some(START), |_| now_at(Standing::In(Cell::CardOnly), 41));
+        assert_eq!(l.fail_count(), 64, "10 + 10 + 9 + … + 2");
+        let spans = tally.spans();
+        assert_eq!(spans.found(), 10, "ten spans of failing words");
+        assert_eq!(spans.unplaced(), 0, "every copy's origin was declared");
+        let rows = spans.rows();
+        assert_eq!(rows.len(), TOP_SPANS, "N+2 spans print N");
+        assert_eq!(rows.iter().map(|r| r.words).collect::<Vec<_>>(), vec![10, 10, 9, 8, 7, 6, 5, 4]);
+        assert_eq!(rows[0].at, START, "the longer of the two tens is the lower address's");
+        assert_eq!(rows[1].at, START + PIECE as u64);
+        assert!(rows.iter().all(|r| r.pieces == 1 && r.bytes == r.words * 4 && r.start == START), "{rows:?}");
+        assert_eq!((rows[0].cell, rows[0].sent), (Cell::CardOnly, SentHow::Never));
+        let line = spans_line(&l, spans);
+        assert!(line.contains("8 of 10 spans"), "{line}");
+        assert!(line.contains("0x100000000+40B 10w 1pc CARD-ONLY/never-sent copy 0x100000000"), "{line}");
+        let at = |piece: u64| line.find(&format!("0x{:x}+", START + piece * PIECE as u64)).expect("an address in the line");
+        assert!(at(0) < at(1) && at(1) < at(2) && at(2) < at(7), "longest first: {line}");
+        assert!(!line.contains(&format!("0x{:x}+", START + 8 * PIECE as u64)), "the ninth span is out: {line}");
+        assert!(!line.contains(&format!("0x{:x}+", START + 9 * PIECE as u64)), "the tenth span is out: {line}");
+
+        // The words at 0 and 4 fail, the one at 8 does not, and 12 and 16 fail:
+        // two spans of two, not one of four, and not four of one.
+        let mut top = SpanTop::new();
+        for offset in [0u64, 4, 12, 16] {
+            top.word(START + offset, START, Cell::CardOnly, SentHow::Never);
+        }
+        let rows = top.rows();
+        assert_eq!(rows.len(), 2, "the gap starts a second span: {rows:?}");
+        assert_eq!((rows[0].at, rows[0].words), (START, 2));
+        assert_eq!((rows[1].at, rows[1].words), (START + 12, 2));
+        assert_eq!(top.found(), 2);
+
+        // A copy whose origin the look never declared: no address is invented.
+        let mut lost = SpanTop::new();
+        lost.unplace();
+        assert!(lost.rows().is_empty());
+        assert_eq!((lost.found(), lost.unplaced()), (0, 1));
+    }
+
+    /// A matrix that does not close to its ledger is an instrument fault and it
+    /// says so: `MISMATCH`, the two numbers it was asked to reconcile, and the
+    /// name of the matrix that refused — never a total that reads like a
+    /// closing one.
+    #[test]
+    fn a_cells_line_that_does_not_close_prints_mismatch_and_refuses() {
+        let map = map_of(100, (0..3).map(|i| celled(7, i, 0, Cell::CardOnly, SentHow::Never)));
+        let l = ledger(
+            Join::Previous,
+            &map,
+            stamp(100, 3),
+            |_| now_at(Standing::In(Cell::CardOnly), 41),
+            LookFacts { in_cell: 3, ..Default::default() },
+        );
+        assert_eq!(l.fail_count(), 3);
+        let mut kept = Cells9::default();
+        kept.add(Cell::CardOnly, SentHow::Never, 3);
+
+        // The FAIL matrix short by one.
+        let mut fails = Cells9::default();
+        fails.add(Cell::CardOnly, SentHow::Never, 2);
+        let cells = Cells { ledger: &l, fails, now: kept, kept_now: kept, late_excluded: 0 };
+        assert_eq!(cells.refusal(), Some("fails"));
+        let line = cells.line();
+        assert!(line.contains("MISMATCH"), "{line}");
+        assert!(line.contains("total MISMATCH (matrix 2, fail-count 3)"), "{line}");
+        assert!(!line.contains("total 2 ="), "no total claims to close: {line}");
+        assert!(line.contains("refuses: fails"), "{line}");
+        assert!(!line.contains("closes yes"), "{line}");
+
+        // `appeared` short by two: the map has five words in a cell, three of
+        // them were in one then.
+        let mut now = Cells9::default();
+        now.add(Cell::CardOnly, SentHow::Never, 5);
+        let cells = Cells { ledger: &l, fails: kept, now, kept_now: kept, late_excluded: 0 };
+        assert_eq!(cells.refusal(), Some("appeared"), "{:?}", cells.refusal());
+        assert!(cells.line().contains("total MISMATCH (matrix 2, appeared 0)"), "{}", cells.line());
+        assert!(cells.line().contains("refuses: appeared"), "{}", cells.line());
+
+        // An under-count — more kept words than the map holds — is the same
+        // refusal and a different name: the subtraction would have been invented.
+        let mut more = Cells9::default();
+        more.add(Cell::CardOnly, SentHow::Never, 4);
+        let cells = Cells { ledger: &l, fails: kept, now: kept, kept_now: more, late_excluded: 0 };
+        assert_eq!(cells.refusal(), Some("appeared under-count"), "{:?}", cells.refusal());
+        assert!(cells.line().contains("refuses: appeared under-count"), "{}", cells.line());
+    }
+
+    /// The attribution is printed **beside** the ledger, never in its place: one
+    /// cells line and one spans line a ledger, between its line and its verdict,
+    /// and the print without them is the print that was there before — the same
+    /// lines, the same fates, the same verdict.
+    #[test]
+    fn cells_lines_sit_beside_their_ledgers_and_change_no_fate() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        let mut second = ledgers.begin(200, 1);
+        second.origin(7, 0x1_0000_0000);
+        second.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r2 = second.end(true);
+        let lines = printed_cells(&r2);
+        assert_eq!(lines.len(), 5, "population, ledger, cells, spans, verdict: {lines:?}");
+        assert!(lines[0].starts_with("up-copy population"), "{}", lines[0]);
+        assert!(lines[1].contains("(previous join)"), "{}", lines[1]);
+        assert!(lines[2].starts_with("up-copy cells at rest, since frame 100 (previous join): "), "{}", lines[2]);
+        assert!(lines[3].starts_with("up-copy spans at rest, since frame 100 (previous join): "), "{}", lines[3]);
+        assert_eq!(lines[4], "up-copy verdict: Fail (previous join)");
+        // The ledger's line, its fates and its verdict are untouched.
+        assert!(!r2.lines[1].contains("up-copy cells") && !r2.lines[1].contains("up-copy spans"));
+        assert!(r2.lines[1].contains("4 persisted (0 in late copies)"), "{}", r2.lines[1]);
+        assert!(r2.lines[1].contains("fail-count 4"), "{}", r2.lines[1]);
+        assert_eq!(r2.verdicts, vec![(Join::Previous, Verdict::Fail)]);
+        // And `printed` is the whole of `printed_cells` minus the attribution —
+        // the old print path, line for line.
+        let plain: Vec<String> = lines
+            .iter()
+            .filter(|line| !line.starts_with("up-copy cells") && !line.starts_with("up-copy spans"))
+            .cloned()
+            .collect();
+        assert_eq!(plain, printed(&r2));
+        assert_eq!(printed(&r2).len(), 3, "{:?}", printed(&r2));
+        // Two joins, two of each: the anchor's lines follow its ledger's.
+        // The look at 300 copies beyond the last is the anchor, and the one after
+        // it answers both joins (§5.1).
+        let mut third = ledgers.begin(300, 1 + ANCHOR_JUMP);
+        third.origin(7, 0x1_0000_0000);
+        third.piece(looked(7, 0, 16), &[card_only(); 4]);
+        assert!(third.anchor(), "the burst is the anchor");
+        let r3 = third.end(true);
+        assert_eq!(printed_cells(&r3).len(), 5, "the anchor look has one join: {:?}", printed_cells(&r3));
+        let mut fourth = ledgers.begin(400, 1 + ANCHOR_JUMP);
+        fourth.origin(7, 0x1_0000_0000);
+        fourth.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r4 = fourth.end(true);
+        let lines = printed_cells(&r4);
+        assert_eq!(lines.len(), 9, "two ledgers, two cells lines, two spans lines: {lines:?}");
+        assert_eq!(lines.iter().filter(|line| line.starts_with("up-copy cells")).count(), 2);
+        assert_eq!(lines.iter().filter(|line| line.starts_with("up-copy spans")).count(), 2);
+        assert!(lines[1].starts_with("up-copy ledger at rest, since frame 300 (previous join): "), "{}", lines[1]);
+        assert!(lines[2].starts_with("up-copy cells at rest, since frame 300 (previous join): "), "{}", lines[2]);
+        assert!(lines[5].starts_with("up-copy ledger at rest, since frame 300 (anchor join): "), "{}", lines[5]);
+        assert!(lines[6].starts_with("up-copy cells at rest, since frame 300 (anchor join): "), "{}", lines[6]);
+        assert_eq!(lines[4], "up-copy verdict: Fail (previous join)");
+        assert_eq!(lines[8], "up-copy verdict: Fail (anchor join)");
+    }
 }
