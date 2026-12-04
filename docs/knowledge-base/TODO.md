@@ -810,6 +810,33 @@ sample, so an H3 row reads "consistent with". The run107 conditions are written
 the lines; the `f58f2b65` candidate is therefore superseded — a fresh build of
 master is the arm's candidate.
 
+**run107 is recorded and INCONCLUSIVE by its own judged-join gate** (2026-12-04,
+candidate `5ca9e567`, SHA `950a9699…318c6a`, unit `gta6-leotux-run107-ledger`).
+The run is clean: unit success / exit 0, clean shutdown, 0 unhandled faults, 0
+whole-span/collection disagreements, 0 descriptor-record losses, off-lock
+telemetry 23-146 protections with guards waits, `verified 1` with nonzero
+collection verifications, 100 scene-burst lines, 8 qualified looks (102-103
+copies, 1069-1074 MB) to onset+114 s, and the ledger engaged completely (23
+ledgers = 23 cells = 23 spans = 23 verdicts, no `refuses:`, every cells line
+`closes yes`, every spans line `0 failing words without an origin`). But the
+anchor was claimed at frame 990 — the look where the population jumps 1 → 102
+copies — and that look's cells are empty (the divergence appears at frame 1020,
+12.69M words). So every `(anchor join)` ledger reads `w1 = 0` and `verdict()`
+refuses it: `Inconclusive` at all eight post-anchor looks. The previous join is
+the only `Fail` (frames 1050-1211), and its matrix is `CARD-ONLY 0/0/N` in every
+look — sent-whole 0, sent-part 0, **never-sent** N — totals 12,635,712 →
+21,933,179 words, with appeared 1.06M → 2.80M → 4.77M → 0.45M → 0.76M → 0.58M a
+look. Read as a diagnostic (not the arm's verdict): the card holds values the
+CPU side never had, no send covers the pieces in any interval, and the mass
+grows look to look — dynamic, never-sent, a writer on copies we never sent for
+(H3-shaped), not the send class and not a static creation fill. Next step:
+claim the anchor one look after the population jump (the first look whose
+in-cell count is nonzero), with tests and the usual verdicts, then a fresh
+candidate and arm; do not re-label this trace under amended conditions.
+Performance was the instrument, not the build: world mean 0.5 fps / median 0.45
+(the rate-1 at-rest looks hold the submission lock ~12 s); between looks the
+trace reads 30 fps / 33.3 ms.
+
 ## [ ] T018 — A/B the first GPU write-journal candidate
 
 Depends on: T008, T002 attribution, and the user's runtime green light. Not
