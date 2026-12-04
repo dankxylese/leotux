@@ -593,6 +593,21 @@ pub(crate) fn live_span_bytes() -> u64 {
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
+/// Bytes of windows outside buffers: those with a card side, less the
+/// by-address (RT BVH) arenas — which are counted in [`WINDOW_CARD_BYTES`] but
+/// carry a card side and are in [`CARDED`], so they are inside the look's
+/// population, not outside it — and those mapped with no CPU side at all
+/// (design §4.1b, §4.6). Its caller is the population print's `windows
+/// outside this population` term, which is the wiring's, not this lane's.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn window_outside_bytes() -> (u64, u64) {
+    let bvh = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed);
+    (
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_sub(bvh),
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+    )
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
@@ -1519,6 +1534,37 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
 #[cfg(test)]
 mod relay_tests {
     use super::{Flights, changed_runs, merge_piece, outside};
+    use crate::host::upcheck::pending_ranges;
+
+    /// §4.1a/§4.6: what has not come down yet is not settled. `card_dirty_now`
+    /// is the ranges that have not gone **up**; a range the relay sent and no
+    /// fetch after it has merged is in `Card::sent` and is equally pending —
+    /// the at-rest look compares against a CPU side that a landing may yet
+    /// write (upcheck.rs:530 excludes `card_dirty_now` alone).
+    #[test]
+    fn pending_is_dirty_union_sent() {
+        use super::Shadow;
+        let copy = Shadow::unbacked_with_card(0x2_0000, std::ptr::null_mut(), 0x8000, Some(0x8000));
+        {
+            let card = copy.card.as_ref().expect("a card side");
+            card.dirty.lock().unwrap_or_else(|e| e.into_inner()).push((0x1000, 0x2000));
+            card.sent.lock().unwrap_or_else(|e| e.into_inner()).note(1, vec![(0x2000, 0x3000)]);
+        }
+        assert_eq!(copy.card_dirty_now(), vec![(0x1000, 0x2000)], "the ranges that have not gone up");
+        assert_eq!(copy.card_sent_now(), vec![(0x2000, 0x3000)], "the ranges that went up and have not come down");
+        let pending = pending_ranges(&copy.card_dirty_now(), &copy.card_sent_now());
+        assert_eq!(pending, vec![(0x1000, 0x3000)], "joined, touching ranges as one");
+        // The claim that matters: the sent run is pending, and `card_dirty_now`
+        // alone never returns it.
+        assert!(
+            pending.iter().any(|&(a, b)| a <= 0x2000 && 0x3000 <= b),
+            "pending: left {pending:x?}, right a set covering 0x2000..0x3000"
+        );
+        assert_eq!(copy.card_pending_now(), pending, "the accessor is the union, not the dirty list");
+        // A copy with no card side has nothing pending.
+        let bare = Shadow::unbacked_with_card(0x3_0000, std::ptr::null_mut(), 0x8000, None);
+        assert_eq!(bare.card_pending_now(), Vec::new());
+    }
 
     /// A range two flights declared is free only when both are done, in
     /// either order; a submission that declares it many times counts once.
@@ -4766,12 +4812,14 @@ impl Shadow {
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
     /// [`Shadow::differing`] cuts them) that hold offsets `[from, to)` of
     /// the copy; `from < to`.
-    fn pieces(&self, from: usize, to: usize) -> std::ops::Range<usize> {
+    pub(crate) fn pieces(&self, from: usize, to: usize) -> std::ops::Range<usize> {
         pieces_of(self.start as usize, from, to)
     }
 
-    /// The offsets in the copy that piece `piece` holds.
-    fn piece(&self, piece: usize) -> (usize, usize) {
+    /// The offsets in the copy that piece `piece` holds: the copy's own grid,
+    /// clipped at its first and last pieces when its start is not 64 KiB
+    /// aligned ([`pieces_of`], `host/upcheck.rs`'s look).
+    pub(crate) fn piece(&self, piece: usize) -> (usize, usize) {
         piece_at(self.start as usize, self.len as usize, piece)
     }
 
@@ -7144,6 +7192,38 @@ impl Shadow {
     /// yet.
     pub(crate) fn card_dirty_now(&self) -> Vec<(usize, usize)> {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Diagnostics: the offsets a send took and no fetch sent after it has
+    /// merged — what the relay still owes the CPU's side. `Card::sent` is
+    /// pruned to sends after the last **global** fetch ([`SentRuns::forget`]),
+    /// so this is the set a look can see, not the set that ever went up: the
+    /// ledger's `sent_ever` is its own bitset for exactly that reason
+    /// (`host/upcheck.rs`, design §4.3).
+    pub(crate) fn card_sent_now(&self) -> Vec<(usize, usize)> {
+        self.card.as_ref().map_or_else(Vec::new, |c| {
+            let sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+            joined(sent.0.iter().flat_map(|(_, ranges)| ranges.iter().copied()).collect())
+        })
+    }
+
+    /// Diagnostics: what has not been settled — `dirty ∪ sent`, joined. A
+    /// range that has gone up and not come down is not a settled byte, so the
+    /// at-rest look must treat it as pending (design §4.1a, §4.6).
+    pub(crate) fn card_pending_now(&self) -> Vec<(usize, usize)> {
+        crate::host::upcheck::pending_ranges(&self.card_dirty_now(), &self.card_sent_now())
+    }
+
+    /// Diagnostics: the asking after which the page holding `at` was last
+    /// taken — on the copy's own 64 KiB grid ([`Shadow::card_piece_of`], not
+    /// `at / PIECE`), the unit the take note is per. `None` when the copy has
+    /// no card side. Its caller is `look()`'s `Before.take`, which is the
+    /// wiring's, not this lane's.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn card_take(&self, at: usize) -> Option<u64> {
+        self.card.as_ref()?;
+        let page = self.card_piece_of(at) as usize;
+        self.copied.lock().unwrap_or_else(|e| e.into_inner()).pages.get(page).copied()
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the

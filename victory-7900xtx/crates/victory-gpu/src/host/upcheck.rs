@@ -94,14 +94,14 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 
 /// A piece a refresh took: its offset in the copy, what the CPU's side held
 /// and what it holds now.
-pub(crate) struct Taken {
+pub(crate) struct Noted {
     at: usize,
     was: Vec<u8>,
     new: Vec<u8>,
 }
 
 /// Refreshes since the last send, per copy (by its number).
-static NOTED: Mutex<BTreeMap<u64, Vec<Taken>>> = Mutex::new(BTreeMap::new());
+static NOTED: Mutex<BTreeMap<u64, Vec<Noted>>> = Mutex::new(BTreeMap::new());
 
 /// At most this much is looked at per submission.
 const MOST: usize = 128 << 20;
@@ -128,7 +128,7 @@ pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
             t.new[a - t.at..b - t.at].copy_from_slice(&new[a - at..b - at]);
         }
     }
-    noted.push(Taken { at, was, new });
+    noted.push(Noted { at, was, new });
 }
 
 /// A submission's look at what it sends up, until it has run.
@@ -160,7 +160,7 @@ pub(super) fn record(
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Looks> {
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
+    let mut all: Vec<(std::sync::Arc<Shadow>, Noted)> = Vec::new();
     let mut total = 0;
     for (shadow, _) in dirty {
         for taken in noted.remove(&shadow.id()).unwrap_or_default() {
@@ -525,9 +525,21 @@ fn look(host: &Host) -> Option<u64> {
         // What has not gone up yet differs rightly.
         let dirty = shadow.card_dirty_now();
         let len = shadow.span().1 as usize & !3;
-        for at in (0..len).step_by(PIECE) {
-            let n = PIECE.min(len - at);
-            if !dirty.iter().any(|&(a, b)| a < at + n && b > at) {
+        if len == 0 {
+            continue;
+        }
+        // The copy's own pieces (§5.2): the take note, the card's compare and
+        // this pass must name one 64 KiB cell, and a copy whose start is not
+        // 64 KiB aligned has a clipped first and last piece. `at / PIECE` would
+        // be the wrong grid for those.
+        for i in shadow.pieces(0, len) {
+            let (at, end) = shadow.piece(i);
+            let end = end.min(len);
+            if at >= end {
+                continue;
+            }
+            let n = end - at;
+            if !dirty.iter().any(|&(a, b)| a < end && b > at) {
                 pieces.push((shadow.clone(), at, n));
             }
         }
@@ -658,6 +670,1113 @@ fn look(host: &Host) -> Option<u64> {
     }
     Some(words)
 }
+
+/// The ledger's pure seams (design §4.1, §4.3, §4.4, §4.5, §10): the cell, the
+/// population's closure, the sent attribute, the fates, the two joins and the
+/// verdict. Nothing here touches a device, a lock or the title, so every rule
+/// of the instrument is testable without one (`host::upcheck::tests`); `look()`
+/// and `record()` reach it as the population and print wiring lands.
+///
+/// Re-exported flat below, because the tests name these as `upcheck`'s own
+/// (`use super::*`), and the design names them in `host/upcheck.rs`.
+///
+/// **Every item carries `#[cfg_attr(not(test), allow(dead_code))]`** — "this
+/// exists for the wiring, which is the next round" — so a production build is
+/// quiet about the seams and still warns about anything nobody annotated. The
+/// four that used to hide incompleteness are read now: `KNOWN_CAP` by
+/// `Knowns::default`, `no_side`, `pending_words` and `sent_mb`/`sent_ranges` by
+/// `Ledger::line`, and the anchor epoch by `Knowns::anchor` (and so by the
+/// `repaired`/`vanished` split, §4.5).
+pub(crate) mod instrument {
+    use std::collections::BTreeMap;
+
+    use super::PIECE;
+
+    /// The most pending runs a piece may hold and still be dispatched in parts
+    /// (§4.1c). More than this and the piece is excluded whole, as
+    /// `part_pending` — named, counted, never silent.
+    pub(crate) const MAXSPLIT: usize = 4;
+
+    /// Where a word's three reads stand, of the nine cells' three classes
+    /// (§4.4).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Cell {
+        /// Title memory agrees with the CPU side; the card holds another value.
+        CardOnly,
+        /// Title memory agrees with the card; the CPU side is behind.
+        CpuOnly,
+        /// None of the three agree.
+        Neither,
+    }
+
+    impl Cell {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                Cell::CardOnly => "CARD-ONLY",
+                Cell::CpuOnly => "CPU-ONLY",
+                Cell::Neither => "NEITHER",
+            }
+        }
+    }
+
+    /// What a send did with the piece a word is in (§4.3, §4.4). `SentHow`, not
+    /// `Sent`: `host` has a `Sent` (a submission's deferred work) and this
+    /// module is re-exported into a module that globs `host` (§11.1 of the
+    /// note).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum SentHow {
+        /// A send covered the whole piece.
+        Whole,
+        /// A send covered part of it — an over-approximation, per 64 KiB piece.
+        Part,
+        /// No send covered any of it.
+        Never,
+    }
+
+    impl SentHow {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                SentHow::Whole => "sent-whole",
+                SentHow::Part => "sent-part",
+                SentHow::Never => "never-sent",
+            }
+        }
+    }
+
+    /// Whether a refresh ever took the page (§4.4): an attribute, never a
+    /// scope — `fill_copy` puts the bytes on the card, so a divergence on a
+    /// never-taken page is a live violation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Taken {
+        Taken,
+        NeverTaken,
+    }
+
+    impl Taken {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                Taken::Taken => "taken",
+                Taken::NeverTaken => "never-taken",
+            }
+        }
+    }
+
+    /// Which list a pending range came from, so the exclusion is counted by
+    /// cause (§4.1a).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum PendingCause {
+        Dirty,
+        Sent,
+    }
+
+    impl PendingCause {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                PendingCause::Dirty => "dirty",
+                PendingCause::Sent => "sent",
+            }
+        }
+    }
+
+    /// Where one word stands at one look: §4.4's ordered decision list's
+    /// answer, plus the two buckets that are validity rather than a cell.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Standing {
+        /// No CPU side to compare with: outside the population.
+        NoCardSide,
+        /// Inside a range that has not been settled: excluded, by cause.
+        Pending(PendingCause),
+        /// Title memory for the piece did not map: no reference.
+        Unmapped,
+        /// The card and the CPU side agree; whatever the pass counted, it is
+        /// not a divergence now.
+        Same,
+        /// Two reads of the title word disagree: no cell (§4.4's guard).
+        TitleMoved,
+        /// The nine cells' class.
+        In(Cell),
+    }
+
+    /// One word's three reads, and the look's own terms about its piece.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Sample {
+        pub card: u32,
+        pub cpu: u32,
+        pub title: u32,
+        /// The second read of the title word (`TITLE-MOVED`'s guard).
+        pub title_again: u32,
+        pub card_side: bool,
+        pub pending: Option<PendingCause>,
+        pub mapped: bool,
+    }
+
+    /// §4.4's decision list, first match wins — the order is the
+    /// disjointness proof.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn standing(s: Sample) -> Standing {
+        if !s.card_side {
+            return Standing::NoCardSide;
+        }
+        if let Some(cause) = s.pending {
+            return Standing::Pending(cause);
+        }
+        if !s.mapped {
+            return Standing::Unmapped;
+        }
+        if s.card == s.cpu {
+            return Standing::Same;
+        }
+        if s.title == s.cpu {
+            return Standing::In(Cell::CardOnly);
+        }
+        if s.title == s.card {
+            return Standing::In(Cell::CpuOnly);
+        }
+        if s.title != s.title_again {
+            return Standing::TitleMoved;
+        }
+        Standing::In(Cell::Neither)
+    }
+
+    /// The take note's answer for a word's page (§4.4).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn takenness(take: u64) -> Taken {
+        if take == 0 { Taken::NeverTaken } else { Taken::Taken }
+    }
+
+    /// One piece of the look's population, as `look()` enumerates it: its
+    /// bytes, whether it has a card side, whether its dispatch was skipped
+    /// (`card_sides()` was `None` at the dispatch, §4.1a), and what has not
+    /// been settled.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Debug)]
+    pub(crate) struct LookPiece {
+        pub len: usize,
+        pub card_side: bool,
+        /// The piece was in the dispatch list but could not be dispatched.
+        pub skipped: bool,
+        pub dirty: Vec<(usize, usize)>,
+        pub sent: Vec<(usize, usize)>,
+    }
+
+    /// The look's population, byte by byte (§4.1): the terms that must sum to
+    /// `carded`, the dispatch count against its cost reference, and the
+    /// histogram that makes `MAXSPLIT` a measurement.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Default, Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Account {
+        pub carded: u64,
+        /// The bytes actually dispatched. Never includes a skipped piece's.
+        pub compared: u64,
+        /// A piece in the dispatch list whose `card_sides()` was `None`.
+        /// Expected 0 — every `CARDED` entry was pushed where `card.is_some()`
+        /// — and the count is the diagnosis when it is not.
+        ///
+        /// Only the *in-scope* bytes of a skipped piece are counted here: a
+        /// skipped piece that also holds more than `MAXSPLIT` pending runs is
+        /// excluded whole before the skip is looked at, so it lands in
+        /// `part_pending` and is **not** counted in this term or in
+        /// `skipped_pieces` (see [`account`]) — the split, not the skip, is
+        /// what its bytes are filed under, and `hist[5]` is where it shows.
+        pub dispatch_skipped: u64,
+        pub skipped_pieces: u64,
+        pub pending_dirty: u64,
+        pub pending_sent: u64,
+        pub part_pending: u64,
+        pub no_card_side: u64,
+        pub in_pieces: u64,
+        pub dispatches: u64,
+        /// Pieces by pending runs: 0, 1, 2, 3, 4, 5+ — card-side pieces only.
+        pub hist: [u64; 6],
+    }
+
+    impl Account {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn pending(&self) -> u64 {
+            self.pending_dirty + self.pending_sent
+        }
+
+        /// The printed witness of §4.1c: every byte of `carded` in exactly one
+        /// of the four terms the design prints. A skipped dispatch is in none
+        /// of them, so it **breaks this witness** — which is the gate (§10 V4),
+        /// and why `dispatch_skipped` is also counted and printed.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn closes(&self) -> bool {
+            self.compared + self.pending() + self.part_pending + self.no_card_side == self.carded
+        }
+
+        /// The same accounting with `dispatch_skipped` as a fifth term: this
+        /// one holds for any input and is what proves nothing was dropped
+        /// twice or not at all.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn balances(&self) -> bool {
+            self.compared + self.dispatch_skipped + self.pending() + self.part_pending + self.no_card_side == self.carded
+        }
+
+        /// The expected number of dispatches: a piece with one pending run
+        /// splits into two. A cost bound, never a gate.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn dispatch_reference(&self) -> u64 {
+            2 * self.in_pieces
+        }
+
+        /// The most `MAXSPLIT` permits: four excluded interior runs leave five
+        /// runs. An upper bound, never an equality.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn dispatch_ceiling(&self) -> u64 {
+            (MAXSPLIT as u64 + 1) * self.in_pieces
+        }
+    }
+
+    /// `[a, b)` of `piece` outside every pending run (§4.1c). `None` when the
+    /// piece holds more than `MAXSPLIT` pending runs: it is excluded whole and
+    /// its bytes go to `part_pending`, and to no other term.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn in_scope_runs(piece: (usize, usize), pending: &[(usize, usize)]) -> Option<Vec<(usize, usize)>> {
+        let (mut at, end) = piece;
+        if at >= end {
+            return Some(Vec::new());
+        }
+        let mut inside: Vec<(usize, usize)> = pending.iter().copied().filter(|&(a, b)| a < end && b > at).collect();
+        if inside.len() > MAXSPLIT {
+            return None;
+        }
+        inside.sort_unstable();
+        let mut out = Vec::with_capacity(inside.len() + 1);
+        for (a, b) in inside {
+            let a = a.max(at);
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b.min(end));
+        }
+        if at < end {
+            out.push((at, end));
+        }
+        Some(out)
+    }
+
+    /// The look's population over `pieces`, counted so that the four printed
+    /// terms sum to `carded` exactly (§4.1c, F9) and the five-term accounting
+    /// includes every skipped byte.
+    ///
+    /// The split gate comes first: a piece with more than `MAXSPLIT` pending
+    /// runs is `part_pending` whatever else it is, so a skipped piece of that
+    /// shape is counted in `part_pending` and `hist[5]`, and in neither
+    /// `dispatch_skipped` nor `skipped_pieces`. Its bytes are in exactly one
+    /// term (`balances()` still holds), and the histogram is what says the
+    /// piece was split out rather than dispatched.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn account(pieces: impl IntoIterator<Item = LookPiece>) -> Account {
+        let mut a = Account::default();
+        for p in pieces {
+            a.carded += p.len as u64;
+            if !p.card_side {
+                a.no_card_side += p.len as u64;
+                continue;
+            }
+            let pending = pending_ranges(&p.dirty, &p.sent);
+            let Some(runs) = in_scope_runs((0, p.len), &pending) else {
+                a.part_pending += p.len as u64;
+                a.hist[5] += 1;
+                continue;
+            };
+            let in_bytes: usize = runs.iter().map(|&(a, b)| b - a).sum();
+            if p.skipped {
+                // In the dispatch list, not dispatched: the bytes are the
+                // diagnosis, never `compared` (§4.1a).
+                a.dispatch_skipped += in_bytes as u64;
+                a.skipped_pieces += 1;
+            } else {
+                a.compared += in_bytes as u64;
+                a.in_pieces += 1;
+                a.dispatches += runs.len() as u64;
+            }
+            a.hist[pending.len().min(5)] += 1;
+            // The excluded bytes, by cause: the union's runs are disjoint, and
+            // the dirty part is the intersection with the *joined* dirty list,
+            // so a run only half of which is dirty splits at the byte (C2).
+            let joined_dirty = pending_ranges(&p.dirty, &[]);
+            let mut dirty = 0usize;
+            for &(lo, hi) in &pending {
+                let (lo, hi) = (lo.min(p.len), hi.min(p.len));
+                if lo >= hi {
+                    continue;
+                }
+                for &(c, d) in &joined_dirty {
+                    let (from, to) = (lo.max(c), hi.min(d));
+                    if from < to {
+                        dirty += to - from;
+                    }
+                }
+            }
+            let excluded = p.len - in_bytes;
+            a.pending_dirty += dirty.min(excluded) as u64;
+            a.pending_sent += excluded.saturating_sub(dirty) as u64;
+        }
+        a
+    }
+
+    /// A word's page index of a copy, in the copy's own pieces: `start/PIECE +
+    /// i`, the grid the take note (`copied.pages[card_piece_of(at)]`) and the
+    /// card's compare share. **Not** `at / PIECE`: for a copy that does not
+    /// begin on a 64 KiB boundary those differ at the first and last pieces
+    /// (§4.3, F10).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn piece_index(span: (u64, u64), at: usize) -> usize {
+        let start = span.0 as usize;
+        (start + at) / PIECE - start / PIECE
+    }
+
+    /// `dirty ∪ sent`, joined. `Card::dirty` alone is not the pending set: a
+    /// range a send took and no fetch after it has merged is pending too
+    /// (§4.1, F5).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pending_ranges(dirty: &[(usize, usize)], sent: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut all: Vec<(usize, usize)> = dirty.iter().chain(sent).copied().filter(|&(a, b)| a < b).collect();
+        all.sort_unstable();
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(all.len());
+        for (a, b) in all {
+            match out.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        out
+    }
+
+    /// One bit a copy-piece.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Default, Clone, PartialEq, Eq, Debug)]
+    pub(crate) struct BitSet {
+        bits: Vec<u64>,
+    }
+
+    impl BitSet {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn set_range(&mut self, r: std::ops::Range<usize>) {
+            if r.start >= r.end {
+                return;
+            }
+            self.bits.resize(self.bits.len().max(r.end.div_ceil(64)), 0);
+            for i in r.start..r.end {
+                self.bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn get(&self, i: usize) -> bool {
+            self.bits.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn count(&self) -> u64 {
+            self.bits.iter().map(|w| u64::from(w.count_ones())).sum()
+        }
+    }
+
+    /// What a copy's sends did, per piece, in two epochs (§4.3): `any`/`whole`
+    /// answer the previous→current join and are cleared at every look
+    /// ([`Knowns::clear_look`]); `anchor_any`/`anchor_whole` answer the
+    /// anchor→confirm join, are cleared when the anchor look completes
+    /// ([`Knowns::clear_anchor`]) and are read by [`Knowns::anchor`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Default, Clone)]
+    pub(crate) struct Marks {
+        pub any: BitSet,
+        pub whole: BitSet,
+        pub anchor_any: BitSet,
+        pub anchor_whole: BitSet,
+    }
+
+    /// The most copy-pieces marked at once: four bitsets, one bit each, 8 MiB.
+    pub(crate) const KNOWN_CAP: usize = 16 << 20;
+
+    /// The `sent` attribute over the live population (§4.3). Marked from the
+    /// submission's **whole** `dirty` list, before the at-send cap can drop a
+    /// note; pruned to the copies still in `CARDED` at every look; cleared with
+    /// `lost` counted when it outgrows its cap, so the attribute is either
+    /// complete or the arm says so.
+    ///
+    /// The two epochs are the whole point of §4.5's `repaired`/`vanished`
+    /// split: a send **between** the two looks is `repaired`; a word that stops
+    /// differing with no send in that window is `vanished`, whatever a *later*
+    /// landing did. A cumulative bit would mis-file the second as the first and
+    /// turn the landing's INCONCLUSIVE into a PASS.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) struct Knowns {
+        pub map: BTreeMap<u64, Marks>,
+        pub lost: u64,
+        cap: usize,
+    }
+
+    impl Default for Knowns {
+        fn default() -> Knowns {
+            Knowns::new(KNOWN_CAP)
+        }
+    }
+
+    impl Knowns {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn new(cap: usize) -> Knowns {
+            Knowns { map: BTreeMap::new(), lost: 0, cap }
+        }
+
+        /// The copy-pieces marked now, across copies.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn marked(&self) -> usize {
+            self.map.values().map(|k| k.any.count() as usize).sum()
+        }
+
+        /// Marks `ranges` of the copy `id`, whose title-memory span is `span`,
+        /// in **both** epochs. The epochs' windows are made by
+        /// [`Knowns::clear_look`] and [`Knowns::clear_anchor`].
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn mark(&mut self, id: u64, span: (u64, u64), ranges: &[(usize, usize)]) {
+            let len = span.1.saturating_sub(span.0) as usize;
+            let (mut first, mut last) = (usize::MAX, 0);
+            for &(a, b) in ranges {
+                let b = b.min(len);
+                if a >= b {
+                    continue;
+                }
+                first = first.min(piece_index(span, a));
+                last = last.max(piece_index(span, b - 1) + 1);
+            }
+            if first >= last {
+                return;
+            }
+            if !self.map.contains_key(&id) {
+                let marked = self.marked();
+                if marked + (last - first) > self.cap {
+                    // The map is cleared, and every piece that loses its mark is
+                    // counted: `sent_ever_lost > 0` is INCONCLUSIVE (§10 V4).
+                    self.lost += marked as u64;
+                    self.map.clear();
+                }
+            }
+            let start = span.0 as usize;
+            let entry = self.map.entry(id).or_default();
+            for &(a, b) in ranges {
+                let b = b.min(len);
+                if a >= b {
+                    continue;
+                }
+                let any = piece_index(span, a)..piece_index(span, b - 1) + 1;
+                entry.any.set_range(any.clone());
+                entry.anchor_any.set_range(any);
+                // Whole pieces: those fully inside `[a, b)`. The last clipped
+                // piece counts whole when the range reaches the copy's end.
+                let wa = (start + a).div_ceil(PIECE) - start / PIECE;
+                let wb = if b == len {
+                    (start + b).div_ceil(PIECE) - start / PIECE
+                } else {
+                    (start + b) / PIECE - start / PIECE
+                };
+                if wa < wb {
+                    entry.whole.set_range(wa..wb);
+                    entry.anchor_whole.set_range(wa..wb);
+                }
+            }
+        }
+
+        /// What the sends did with `piece` of `id` in the **look** epoch.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn sent(&self, id: u64, piece: usize) -> SentHow {
+            match self.map.get(&id) {
+                Some(k) if k.whole.get(piece) => SentHow::Whole,
+                Some(k) if k.any.get(piece) => SentHow::Part,
+                _ => SentHow::Never,
+            }
+        }
+
+        /// The same, in the **anchor** epoch: sends after the anchor look.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn anchor(&self, id: u64, piece: usize) -> SentHow {
+            match self.map.get(&id) {
+                Some(k) if k.anchor_whole.get(piece) => SentHow::Whole,
+                Some(k) if k.anchor_any.get(piece) => SentHow::Part,
+                _ => SentHow::Never,
+            }
+        }
+
+        /// A look is over: the previous→current epoch starts again.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn clear_look(&mut self) {
+            for k in self.map.values_mut() {
+                k.any = BitSet::default();
+                k.whole = BitSet::default();
+            }
+        }
+
+        /// The anchor look is over: the anchor→confirm epoch starts there, so a
+        /// send made before it is not evidence for that join (§4.5).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn clear_anchor(&mut self) {
+            for k in self.map.values_mut() {
+                k.anchor_any = BitSet::default();
+                k.anchor_whole = BitSet::default();
+            }
+        }
+
+        /// The live population changed: follows `CARDED` rather than growing
+        /// with every copy the title ever made.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn prune(&mut self, live: impl Fn(u64) -> bool) {
+            self.map.retain(|id, _| live(*id));
+        }
+    }
+
+    /// Which join a ledger scores (§4.5): the look before it, or the anchor.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Join {
+        Previous,
+        Anchor,
+    }
+
+    impl Join {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                Join::Previous => "previous",
+                Join::Anchor => "anchor",
+            }
+        }
+    }
+
+    /// One word of the older look's map: the cell it was in, the send
+    /// attribute it carried, and what its page's take note said. The ingress
+    /// of [`LookMap`], not its storage.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Before {
+        pub id: u64,
+        pub piece: u32,
+        pub word: u32,
+        pub cell: Cell,
+        pub sent: SentHow,
+        pub take: u64,
+        pub late: bool,
+    }
+
+    /// The same word at this look.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Now {
+        pub carded: bool,
+        pub mapped: bool,
+        pub take: u64,
+        pub part_pending: bool,
+        pub pending: Option<PendingCause>,
+        /// A send covered the piece between the two looks.
+        pub sent: bool,
+        pub standing: Standing,
+    }
+
+    /// What became of a word of `W1` (§4.5). The discriminants are the order of
+    /// its decision list.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Fate {
+        GoneAbsent,
+        Unmapped,
+        LeftNever,
+        LeftPartPending,
+        LeftPending,
+        Repaired,
+        TitleMoved,
+        Persisted,
+        Moved,
+        Vanished,
+    }
+
+    /// The number of fates, and the length of a ledger's counts.
+    pub(crate) const FATES: usize = 10;
+
+    /// §4.5's decision list, first match wins: every word of `W1` takes exactly
+    /// one fate, and the order is the disjointness proof.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn fate(before: &Before, now: &Now) -> Fate {
+        if !now.carded || now.standing == Standing::NoCardSide {
+            return Fate::GoneAbsent;
+        }
+        if !now.mapped {
+            return Fate::Unmapped;
+        }
+        if before.take > 0 && now.take == 0 {
+            return Fate::LeftNever;
+        }
+        if now.part_pending {
+            return Fate::LeftPartPending;
+        }
+        if now.pending.is_some() {
+            return Fate::LeftPending;
+        }
+        if now.sent && now.standing == Standing::Same {
+            return Fate::Repaired;
+        }
+        if now.standing == Standing::TitleMoved {
+            return Fate::TitleMoved;
+        }
+        if let Standing::In(cell) = now.standing {
+            return if cell == before.cell { Fate::Persisted } else { Fate::Moved };
+        }
+        Fate::Vanished
+    }
+
+    /// One run of words of a piece that share everything the join reads: the
+    /// words `word .. word + words` of piece `piece` of copy `id`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Run {
+        pub word: u32,
+        pub words: u32,
+        pub cell: Cell,
+        pub sent: SentHow,
+        pub take: u64,
+        pub late: bool,
+    }
+
+    /// One piece's runs at the older look.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Debug)]
+    pub(crate) struct PieceCells {
+        pub id: u64,
+        pub piece: u32,
+        pub runs: Vec<Run>,
+    }
+
+    /// The words in a cell at one look, **per piece and per run of words that
+    /// share a cell**, not per word (§4.5). `Before` is 40 bytes a word: at
+    /// run102's last look (42 663 936 words) a dense map is 1.7 GB, and the
+    /// design's own estimate is "a few hundred records" for the anchor's 365
+    /// differing pieces. A run is 24 bytes and covers as many words as the
+    /// cell holds, so the anchor map is tens of KiB and the last look's is a
+    /// few hundred KiB.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Default, Clone)]
+    pub(crate) struct LookMap {
+        pub frame: u64,
+        pieces: Vec<PieceCells>,
+        words: u64,
+    }
+
+    impl LookMap {
+        /// An empty map of `frame`. A constructor rather than a struct literal:
+        /// `pieces` and `words` are the map's own business, and a `..Default`
+        /// outside this module could not read them.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn new(frame: u64) -> LookMap {
+            LookMap { frame, pieces: Vec::new(), words: 0 }
+        }
+
+        /// Adds one word. Words must come in piece order and then word order
+        /// (which is how `look()` enumerates a copy), so a word that continues
+        /// the last run coalesces into it.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn add(&mut self, before: Before) {
+            self.words += 1;
+            let last = self.pieces.last_mut().filter(|p| p.id == before.id && p.piece == before.piece);
+            if let Some(p) = last {
+                if let Some(run) = p.runs.last_mut()
+                    && run.word + run.words == before.word
+                    && run.cell == before.cell
+                    && run.sent == before.sent
+                    && run.take == before.take
+                    && run.late == before.late
+                {
+                    run.words += 1;
+                    return;
+                }
+                p.runs.push(Run {
+                    word: before.word,
+                    words: 1,
+                    cell: before.cell,
+                    sent: before.sent,
+                    take: before.take,
+                    late: before.late,
+                });
+                return;
+            }
+            self.pieces.push(PieceCells {
+                id: before.id,
+                piece: before.piece,
+                runs: vec![Run {
+                    word: before.word,
+                    words: 1,
+                    cell: before.cell,
+                    sent: before.sent,
+                    take: before.take,
+                    late: before.late,
+                }],
+            });
+        }
+
+        /// The words of the map, expanded: `W1`'s size and the join's input.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn len(&self) -> u64 {
+            self.words
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn is_empty(&self) -> bool {
+            self.words == 0
+        }
+
+        /// Every word, in the order it was added.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn iter(&self) -> impl Iterator<Item = Before> + '_ {
+            self.pieces.iter().flat_map(|p| {
+                p.runs.iter().flat_map(move |r| {
+                    (0..r.words).map(move |k| Before {
+                        id: p.id,
+                        piece: p.piece,
+                        word: r.word + k,
+                        cell: r.cell,
+                        sent: r.sent,
+                        take: r.take,
+                        late: r.late,
+                    })
+                })
+            })
+        }
+
+        /// The runs, for a print that has to say how compact the map is.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn runs(&self) -> usize {
+            self.pieces.iter().map(|p| p.runs.len()).sum()
+        }
+    }
+
+    /// What a counter or a print line says a map holds — kept only so that a
+    /// disagreement with the map is printed (§4.5, the T036 rule: a drained
+    /// total is not a tick).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct MapStamp {
+        pub frame: u64,
+        pub words: u64,
+    }
+
+    /// Whether the ledger's basis is the map's own.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Basis {
+        Own,
+        Drained,
+    }
+
+    /// What the look knows about itself, for the ledger's print and for the
+    /// check that `appeared` is not bought by an under-count (S8).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub(crate) struct LookFacts {
+        /// Words in a cell at this look, over the whole population…
+        pub in_cell: u64,
+        /// …and in the copies first printed after the anchor.
+        pub in_cell_late: u64,
+        /// The look's at-send terms for the `repaired by …` clause.
+        pub sent_mb: u64,
+        pub sent_ranges: u64,
+        /// Words inside a pending run at this look (`left scope for pending`
+        /// prints it).
+        pub pending_words: u64,
+    }
+
+    /// One join's ledger (§4.5).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Debug)]
+    pub(crate) struct Ledger {
+        pub join: Join,
+        pub since_frame: u64,
+        pub w1: u64,
+        pub basis: Basis,
+        pub fates: [u64; FATES],
+        pub persisted_late: u64,
+        pub moved_late: u64,
+        pub appeared: u64,
+        pub appeared_late: u64,
+        /// Words in a cell at this look in the copies first printed after the
+        /// anchor: §10's "a cell in a `late` copy", which can neither make a
+        /// FAIL nor be the only obstacle to a PASS. It is the look's own fact
+        /// (`LookFacts.in_cell_late`), carried here so that `Terms::of` reads it
+        /// instead of a caller restating it — a look that reports 0 here while
+        /// its join kept late words is the S1 hole with the late copies' names
+        /// on it, and `population_ok` prints it.
+        pub in_cell_late: u64,
+        /// The residual: in a cell then, in none now, and no explained exit.
+        /// Counted beside the fate table, so the two can disagree.
+        pub anchor_only: u64,
+        /// Words that left the population because their copy has no card side
+        /// now. Expected 0 (every `CARDED` entry was pushed where
+        /// `card.is_some()`); folded into `gone_absent` and given to the
+        /// verdict, which refuses on it (§11.1 of the note).
+        pub no_side: u64,
+        /// `in_cell ≥ kept` (and the late split inside the whole): without it
+        /// `appeared` is a number about nothing (S8).
+        pub population_ok: bool,
+        pub sent_mb: u64,
+        pub sent_ranges: u64,
+        pub pending_words: u64,
+    }
+
+    impl Ledger {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn scored(&self) -> u64 {
+            self.fates.iter().sum()
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn closes(&self) -> bool {
+            self.basis == Basis::Own && self.scored() == self.w1
+        }
+
+        /// `persisted + moved`, the late copies' words aside (§10's FAIL).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn fail_count(&self) -> u64 {
+            (self.fates[Fate::Persisted as usize] - self.persisted_late)
+                + (self.fates[Fate::Moved as usize] - self.moved_late)
+        }
+
+        /// The two computations of one set must agree, and the arithmetic must
+        /// close, before the identity means anything (§4.5, V4/V5).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn identity_ok(&self) -> bool {
+            self.closes() && self.anchor_only == self.fates[Fate::Vanished as usize]
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn line(&self) -> String {
+            format!(
+                "up-copy ledger at rest, since frame {} ({} join): {} words in a cell then; {} persisted ({} in late \
+                 copies), {} moved cell ({} in late copies), fail-count {}; {} repaired by {} MB sent in {} ranges; {} \
+                 left scope for pending ({} now pending), {} with a piece excluded whole, {} left scope for never-taken, \
+                 {} gone with their copies ({} without a card side), {} unmapped now, {} title moved under the read, {} \
+                 no longer differing with no send; sum {} closes {}; appeared {} words in a cell now that were not then \
+                 ({} in late copies, population {}); anchor-only {} (must equal vanished {}: {})",
+                self.since_frame,
+                self.join.name(),
+                self.w1,
+                self.fates[Fate::Persisted as usize],
+                self.persisted_late,
+                self.fates[Fate::Moved as usize],
+                self.moved_late,
+                self.fail_count(),
+                self.fates[Fate::Repaired as usize],
+                self.sent_mb,
+                self.sent_ranges,
+                self.fates[Fate::LeftPending as usize],
+                self.pending_words,
+                self.fates[Fate::LeftPartPending as usize],
+                self.fates[Fate::LeftNever as usize],
+                self.fates[Fate::GoneAbsent as usize],
+                self.no_side,
+                self.fates[Fate::Unmapped as usize],
+                self.fates[Fate::TitleMoved as usize],
+                self.fates[Fate::Vanished as usize],
+                self.scored(),
+                if self.closes() { "yes" } else { "no" },
+                self.appeared,
+                self.appeared_late,
+                if self.population_ok { "ok" } else { "MISMATCH" },
+                self.anchor_only,
+                self.fates[Fate::Vanished as usize],
+                if self.identity_ok() { "identity_ok" } else { "MISMATCH" },
+            )
+        }
+    }
+
+    /// One look's ledger over the map it joins from. `now` answers for a word
+    /// of the older map at this look; `facts` are what the look knows about
+    /// itself — how many words are in a cell now (all copies, late copies), the
+    /// at-send terms for the `repaired` clause, and how many words are pending
+    /// now.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn ledger(
+        join: Join,
+        map: &LookMap,
+        claimed: MapStamp,
+        now: impl Fn(&Before) -> Now,
+        facts: LookFacts,
+    ) -> Ledger {
+        let w1 = map.len();
+        let mut fates = [0u64; FATES];
+        let (mut persisted_late, mut moved_late, mut anchor_only, mut no_side) = (0, 0, 0, 0);
+        for before in map.iter() {
+            let at = now(&before);
+            let f = fate(&before, &at);
+            fates[f as usize] += 1;
+            if at.standing == Standing::NoCardSide {
+                no_side += 1;
+            }
+            if before.late {
+                match f {
+                    Fate::Persisted => persisted_late += 1,
+                    Fate::Moved => moved_late += 1,
+                    _ => {}
+                }
+            }
+            // The residual, computed apart from the fate table: no cell now,
+            // and none of §4.5's explained exits.
+            let explained = !at.carded
+                || at.standing == Standing::NoCardSide
+                || !at.mapped
+                || (before.take > 0 && at.take == 0)
+                || at.part_pending
+                || at.pending.is_some()
+                || at.sent
+                || matches!(at.standing, Standing::TitleMoved | Standing::In(_));
+            if !explained {
+                anchor_only += 1;
+            }
+        }
+        let kept = fates[Fate::Persisted as usize] + fates[Fate::Moved as usize];
+        let kept_late = persisted_late + moved_late;
+        Ledger {
+            join,
+            since_frame: map.frame,
+            w1,
+            basis: if claimed.frame == map.frame && claimed.words == w1 { Basis::Own } else { Basis::Drained },
+            fates,
+            persisted_late,
+            moved_late,
+            // Only meaningful under `population_ok`; printed with it.
+            appeared: facts.in_cell.saturating_sub(kept),
+            appeared_late: facts.in_cell_late.saturating_sub(kept_late),
+            in_cell_late: facts.in_cell_late,
+            anchor_only,
+            no_side,
+            population_ok: facts.in_cell >= kept && facts.in_cell_late >= kept_late && facts.in_cell_late <= facts.in_cell,
+            sent_mb: facts.sent_mb,
+            sent_ranges: facts.sent_ranges,
+            pending_words: facts.pending_words,
+        }
+    }
+
+    /// §10's verdict.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Verdict {
+        Fail,
+        Inconclusive,
+        Pass,
+    }
+
+    /// The numbers §10's decision list reads. The ledger's own facts are
+    /// carried, not the caller's summary of them: `basis`, `closes`,
+    /// `identity_ok`, `population_ok`, `no_side`, the late split,
+    /// `late_split_ok`, `late_cell` and `sent_ever_lost` are what the T036
+    /// rule and V4/V5 are about, and `verdict` refuses on each of them
+    /// itself. Build it with [`Terms::of`] from a ledger and a `Knowns`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub(crate) struct Terms {
+        pub gates_ok: bool,
+        pub persisted: u64,
+        pub moved: u64,
+        pub appeared: u64,
+        pub anchor_only: u64,
+        /// Words in a cell at this look in the copies printed after the anchor
+        /// — the ledger's own `in_cell_late` (§10's step 5).
+        pub late_cell: u64,
+        /// The anchor join's late sub-counts, carried from the ledger. On that
+        /// join a late copy has no anchor words, so a nonzero split is an
+        /// instrument fault (V4) — not a fact about the layer.
+        pub persisted_late: u64,
+        pub moved_late: u64,
+        /// …and its reading, so the `Default` (which has never seen a ledger)
+        /// is INCONCLUSIVE rather than silently clean: `false` on the anchor
+        /// join when the split is nonzero, `true` on the previous join, where
+        /// the split is the attributable form and not a fault.
+        pub late_split_ok: bool,
+        pub basis: Basis,
+        pub closes: bool,
+        pub identity_ok: bool,
+        pub population_ok: bool,
+        pub no_side: u64,
+        pub sent_ever_lost: u64,
+    }
+
+    impl Default for Basis {
+        fn default() -> Basis {
+            Basis::Drained
+        }
+    }
+
+    impl Terms {
+        /// A ledger's own terms, plus the one fact a ledger cannot know:
+        /// whether V1-V7 passed. Everything else is read here — the late
+        /// split, the late-cell count and the `sent_ever_lost` count included
+        /// — because each of them is exactly what S1 was about: a caller that
+        /// passes 0 for one of them reinstates the hole (lost marks zero every
+        /// `sent` bit, the repairs read `vanished`, `identity_ok` still holds
+        /// and the run PASSes).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn of(ledger: &Ledger, gates_ok: bool, knowns: &Knowns) -> Terms {
+            let (persisted_late, moved_late) = (ledger.persisted_late, ledger.moved_late);
+            Terms {
+                gates_ok,
+                persisted: ledger.fates[Fate::Persisted as usize] - persisted_late,
+                moved: ledger.fates[Fate::Moved as usize] - moved_late,
+                appeared: ledger.appeared,
+                anchor_only: ledger.anchor_only,
+                late_cell: ledger.in_cell_late,
+                persisted_late,
+                moved_late,
+                // V4: the anchor join cannot hold a late word at all, so a
+                // nonzero split there is the instrument's fault. The previous
+                // join is where the split does its work (§4.5), so it is not
+                // a fault there.
+                late_split_ok: ledger.join != Join::Anchor || persisted_late + moved_late == 0,
+                basis: ledger.basis,
+                closes: ledger.closes(),
+                identity_ok: ledger.identity_ok(),
+                population_ok: ledger.population_ok,
+                no_side: ledger.no_side,
+                sent_ever_lost: knowns.lost,
+            }
+        }
+    }
+
+    /// §10's one ordered list. The gates come first — a failed V1-V7 is no
+    /// claim at all — then the instrument's own witnesses (`basis`, `closes`,
+    /// `identity_ok`, `population_ok`, the late split, `no_side`,
+    /// `sent_ever_lost`), so a drained basis, a lost mark or an anchor ledger
+    /// carrying late words cannot reach a PASS by a caller forgetting to AND
+    /// it in; then FAIL, which `appeared` can no longer veto.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn verdict(t: &Terms) -> Verdict {
+        if !t.gates_ok {
+            return Verdict::Inconclusive;
+        }
+        if t.basis != Basis::Own || !t.closes || !t.identity_ok || !t.population_ok || !t.late_split_ok {
+            return Verdict::Inconclusive;
+        }
+        if t.sent_ever_lost > 0 || t.no_side > 0 {
+            return Verdict::Inconclusive;
+        }
+        if t.persisted + t.moved > 0 {
+            return Verdict::Fail;
+        }
+        if t.appeared > 0 || t.anchor_only > 0 || t.late_cell > 0 {
+            return Verdict::Inconclusive;
+        }
+        Verdict::Pass
+    }
+}
+
+pub(crate) use instrument::*;
 
 #[cfg(test)]
 mod tests {
@@ -1362,5 +2481,596 @@ mod tests {
                 assert_eq!(host.log_messages(), None);
             }
         }
+    }
+
+    // ---- the ledger: the cell, the population, the fates, the verdict ----
+    //
+    // The API these tests name is the contract of §4.1/§4.3/§4.4/§4.5; what
+    // each test asserts is in its doc comment, so the gate can tell "the seam
+    // is missing" from "the ledger is wrong".
+
+    fn was(id: u64, piece: u32, word: u32, cell: Cell, take: u64) -> Before {
+        Before { id, piece, word, cell, sent: SentHow::Never, take, late: false }
+    }
+
+    /// The word at this look, in scope, mapped, nothing pending, still
+    /// differing in `standing`'s cell.
+    fn now_at(standing: Standing, take: u64) -> Now {
+        Now { carded: true, mapped: true, take, part_pending: false, pending: None, sent: false, standing }
+    }
+
+    /// An older look's map, built the way `look()` builds one: word by word,
+    /// in piece then word order, coalesced into runs.
+    fn map_of(frame: u64, words: impl IntoIterator<Item = Before>) -> LookMap {
+        let mut map = LookMap::new(frame);
+        for word in words {
+            map.add(word);
+        }
+        map
+    }
+
+    fn stamp(frame: u64, words: u64) -> MapStamp {
+        MapStamp { frame, words }
+    }
+
+    /// §4.4's decision list is total and ordered over the whole grid: five
+    /// equality classes of `(card, cpu, title)` — all equal, `card == cpu`,
+    /// `card == title`, `cpu == title`, all apart — times sent (whole/part)
+    /// times taken (taken/never) times pending times unmapped (2⁴), plus the
+    /// no-card-side case, each run with §4.4's title guard agreeing and
+    /// disagreeing: 162 cases, every one landing in exactly one bucket.
+    #[test]
+    fn the_two_axes_cover_every_word_once() {
+        let values: [(u32, u32, u32); 5] = [
+            (7, 7, 7),   // all equal: not diverged, whatever the look counted
+            (7, 7, 9),   // card == cpu side: not diverged
+            (7, 9, 7),   // title == card: CPU-ONLY
+            (9, 7, 7),   // title == cpu side: CARD-ONLY
+            (7, 9, 11),  // all apart: NEITHER, or TITLE-MOVED under the guard
+        ];
+        let (mut same, mut card_only, mut cpu_only, mut neither, mut moved_title) = (0, 0, 0, 0, 0);
+        let (mut no_side, mut pending, mut unmapped, mut cases) = (0, 0, 0, 0);
+        for (card, cpu, title) in values {
+            for cause in [None, Some(PendingCause::Dirty)] {
+                for mapped in [true, false] {
+                    for again in [title, title ^ 0x10] {
+                        // Same equality class, same scope, same guard: `sent`
+                        // and `taken` are carried, never scored, so all four
+                        // combinations must land in the same place.
+                        let mut by_attribute: Option<Standing> = None;
+                        for sent in [SentHow::Whole, SentHow::Part] {
+                            for taken in [Taken::Taken, Taken::NeverTaken] {
+                                let sample = Sample { card, cpu, title, title_again: again, card_side: true, pending: cause, mapped };
+                                let got = standing(sample);
+                                cases += 1;
+                                match got {
+                                    Standing::NoCardSide => no_side += 1,
+                                    Standing::Pending(_) => pending += 1,
+                                    Standing::Unmapped => unmapped += 1,
+                                    Standing::Same => same += 1,
+                                    Standing::TitleMoved => moved_title += 1,
+                                    Standing::In(Cell::CardOnly) => card_only += 1,
+                                    Standing::In(Cell::CpuOnly) => cpu_only += 1,
+                                    Standing::In(Cell::Neither) => neither += 1,
+                                }
+                                match by_attribute {
+                                    Some(first) => assert_eq!(first, got, "{sent:?}/{taken:?} decided a cell"),
+                                    None => by_attribute = Some(got),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The no-card-side case, once per guard state: validity, not scope.
+        for again in [7, 0x17u32] {
+            let sample = Sample { card: 7, cpu: 7, title: 7, title_again: again, card_side: false, pending: Some(PendingCause::Dirty), mapped: false };
+            assert_eq!(standing(sample), Standing::NoCardSide, "no CPU side, so no comparison at all");
+            cases += 1;
+            no_side += 1;
+        }
+        assert_eq!(cases, 162, "5 classes × 16 attribute cases × 2 guards, plus the no-side case");
+        assert_eq!((pending, unmapped), (80, 40));
+        assert_eq!((same, card_only, cpu_only, neither, moved_title), (16, 8, 8, 4, 4));
+        assert_eq!(same + card_only + cpu_only + neither + moved_title, 40, "the in-scope population");
+        assert_eq!(no_side, 2);
+        assert_eq!(no_side + pending + unmapped + 40, 162);
+        // Order: a word with no card side and a pending run is NO-CARD-SIDE
+        // (validity first); a pending word whose piece did not map is PENDING.
+        assert_eq!(
+            standing(Sample { card: 7, cpu: 7, title: 7, title_again: 7, card_side: true, pending: Some(PendingCause::Sent), mapped: false }),
+            Standing::Pending(PendingCause::Sent)
+        );
+    }
+
+    /// §4.1c: `compared + pending + part_pending + no_card_side == carded`,
+    /// exactly, with a split piece counted once and a piece excluded whole for
+    /// `MAXSPLIT` in `part_pending` and in no other term. A piece whose
+    /// dispatch was skipped is *not* `compared` — it is the fifth term, and it
+    /// breaks the four-term witness by design (S3). The excluded bytes are
+    /// split by cause at the byte, not at the run (C2).
+    #[test]
+    fn the_look_line_accounts_for_every_byte() {
+        let whole = LookPiece { len: PIECE, card_side: true, skipped: false, dirty: Vec::new(), sent: Vec::new() };
+        let split = LookPiece { len: PIECE, card_side: true, skipped: false, dirty: vec![(4096, 8192)], sent: Vec::new() };
+        let many = LookPiece {
+            len: PIECE,
+            card_side: true,
+            skipped: false,
+            dirty: vec![(0, 4096), (8192, 12288), (16384, 20480), (24576, 28672), (32768, 36864)],
+            sent: Vec::new(),
+        };
+        let no_card = LookPiece { len: PIECE / 2, card_side: false, skipped: false, dirty: Vec::new(), sent: Vec::new() };
+        // Half of the union is dirty, half only sent: the cause is exact.
+        let half = LookPiece {
+            len: PIECE,
+            card_side: true,
+            skipped: false,
+            dirty: vec![(8192, 12288)],
+            sent: vec![(8192, 16384)],
+        };
+        // The exclusion is exact within the piece: one run leaves two.
+        assert_eq!(
+            in_scope_runs((0, PIECE), &[(4096, 8192)]),
+            Some(vec![(0, 4096), (8192, PIECE)]),
+            "a run is a smaller piece, and the shader takes it as one"
+        );
+        assert_eq!(in_scope_runs((0, PIECE), &many.dirty), None, "more pending runs than MAXSPLIT: excluded whole");
+        // Four excluded *interior* runs leave five in scope — the case the
+        // dispatch ceiling (MAXSPLIT + 1) is sized for, and the boundary of
+        // V3. A run at the piece's own start leaves four: the ceiling counts
+        // in-scope runs, and a pending run touching an end collapses one.
+        let interior = [(4096, 8192), (16384, 20480), (24576, 28672), (32768, 36864)];
+        assert_eq!(
+            in_scope_runs((0, PIECE), &interior).map(|r| r.len()),
+            Some(5),
+            "four pending runs are allowed; five are not"
+        );
+        let a = account(vec![whole, split, many, no_card, half]);
+        assert_eq!(a.carded, 4 * PIECE as u64 + (PIECE / 2) as u64);
+        assert_eq!(a.compared, (PIECE + (PIECE - 4096) + (PIECE - 8192)) as u64);
+        assert_eq!(a.pending_dirty, 8192, "4096 in the split piece, 4096 of the half-dirty piece");
+        assert_eq!(a.pending_sent, 4096, "the half-dirty piece's other half");
+        assert_eq!(a.part_pending, PIECE as u64);
+        assert_eq!(a.no_card_side, (PIECE / 2) as u64);
+        assert_eq!(a.dispatch_skipped, 0);
+        assert!(a.closes(), "compared + pending + part_pending + no card side = carded");
+        assert!(a.balances());
+        // The three 64 KiB card-side pieces that were dispatched whole or in
+        // part are counted once each, not once per run.
+        assert_eq!(a.compared + a.pending(), 3 * PIECE as u64, "the split pieces' bytes are counted once");
+        assert_eq!(a.dispatches, 5, "one run a dispatch: 1 + 2 + 2");
+        assert_eq!(a.in_pieces, 3, "the pieces that were dispatched");
+        assert_eq!(a.dispatch_reference(), 6);
+        assert_eq!(a.dispatch_ceiling(), 15);
+        assert_eq!(a.hist, [1, 2, 0, 0, 0, 1], "pieces by pending runs, card-side pieces only");
+        // A skipped dispatch is a fifth term: every byte accounted for, and the
+        // four-term witness says `no` rather than claiming bytes nobody looked at.
+        let skipped = LookPiece { len: PIECE, card_side: true, skipped: true, dirty: Vec::new(), sent: Vec::new() };
+        let s = account(vec![
+            LookPiece { len: PIECE, card_side: true, skipped: false, dirty: Vec::new(), sent: Vec::new() },
+            skipped,
+        ]);
+        assert_eq!(s.compared, PIECE as u64, "only the piece that was dispatched");
+        assert_eq!(s.dispatch_skipped, PIECE as u64);
+        assert_eq!(s.skipped_pieces, 1);
+        assert!(s.balances(), "five terms still sum to carded");
+        assert!(!s.closes(), "a skipped dispatch is not a closed population");
+        assert_eq!((s.in_pieces, s.dispatches), (1, 1));
+    }
+
+    /// §4.3/§4.6: a word's page index is the copy's own (`card_piece_of`,
+    /// `start/PIECE + i`), never `at / PIECE`, and every piece of a `dirty`
+    /// list is marked **before** the at-send cap can drop the note. A mark the
+    /// cap evicts is counted in `lost`, never silently forgotten.
+    #[test]
+    fn sent_ever_sees_ranges_the_cap_dropped() {
+        // A copy that does not begin on a 64 KiB boundary: its first piece is
+        // clipped, and the boundary is at copy offset 32768, not at 65536.
+        let span = (0x8000u64, 0x8000 + (8 << 20));
+        assert_eq!(piece_index(span, 0), 0);
+        assert_eq!(piece_index(span, 32767), 0, "still the clipped first piece");
+        assert_eq!(piece_index(span, 32768), 1, "the copy's grid: `at / PIECE` would say 0");
+        assert_eq!(piece_index(span, (8 << 20) - 1), 128, "the clipped last piece");
+        let mut known = Knowns::new(1 << 20);
+        known.mark(7, span, &[(0, 8 << 20)]);
+        let k = known.map.get(&7).expect("marked");
+        assert_eq!(k.any.count(), 129, "every piece of the dirty list, cap or no cap");
+        assert_eq!(k.whole.count(), 128, "the clipped first piece was sent, not sent whole");
+        assert_eq!(known.sent(7, 0), SentHow::Part);
+        assert_eq!(known.sent(7, 1), SentHow::Whole);
+        assert_eq!(known.sent(7, 129), SentHow::Never, "past the copy");
+        // The cap: 128 MiB of notes, of which the at-send look sees 64 MiB
+        // (MOST/2). `mark_sent` runs on the whole list first, so 2048 pieces
+        // are marked where the look looked at 1024.
+        let big = (0x1_0000u64, 0x1_0000 + (128 << 20));
+        let mut known = Knowns::new(1 << 20);
+        known.mark(8, big, &[(0, 128 << 20)]);
+        assert_eq!(known.map.get(&8).expect("marked").any.count(), 2048, "marked: the cap dropped 1024 of them");
+        // A map cap too small for two copies: the second clears the first, and
+        // the pieces that lose their mark are named.
+        let mut known = Knowns::new(200);
+        known.mark(7, span, &[(0, 8 << 20)]);
+        assert_eq!(known.lost, 0);
+        assert!(!known.map.contains_key(&8));
+        known.mark(8, span, &[(0, 8 << 20)]);
+        assert_eq!(known.lost, 129, "the first copy's 129 pieces lost their mark");
+        assert!(!known.map.contains_key(&7), "the map was cleared");
+        assert_eq!(known.map.get(&8).expect("the second copy").any.count(), 129);
+    }
+
+    /// §4.4: `pages[i] == 0` means no refresh took the page, not that the card
+    /// never received it — `fill_copy` puts the bytes there — so a divergence
+    /// on it is a live violation and is **scored**, with `never-taken` as an
+    /// attribute. A word on such a page is in the population, not out of scope.
+    #[test]
+    fn a_page_never_taken_is_scored_not_skipped() {
+        assert_eq!(takenness(0), Taken::NeverTaken);
+        assert_eq!(takenness(41), Taken::Taken);
+        assert_eq!(Taken::NeverTaken.name(), "never-taken");
+        assert_eq!(SentHow::Never.name(), "never-sent");
+        assert_eq!(Cell::CardOnly.name(), "CARD-ONLY");
+        // The card holds another value, title memory agrees with the CPU side,
+        // no send covered the piece: decision 5, CARD-ONLY, never-sent.
+        let word = Sample { card: 0xdead_beef, cpu: 0, title: 0, title_again: 0, card_side: true, pending: None, mapped: true };
+        assert_eq!(standing(word), Standing::In(Cell::CardOnly), "scored, not skipped");
+        // It is not an exclusion: nothing about the page's take count puts it
+        // in a validity bucket.
+        assert_ne!(standing(word), Standing::NoCardSide);
+        assert_ne!(standing(word), Standing::Unmapped);
+    }
+
+    /// §4.5: the ten fates are ordered and total — every word of `W1` takes
+    /// exactly the first test it satisfies, and the ledger's sum is its own
+    /// `W1`, printed with its `closes` witness and the design's clauses.
+    #[test]
+    fn the_ledger_gives_every_word_one_fate() {
+        let b = was(7, 3, 9, Cell::CardOnly, 41);
+        let base = now_at(Standing::In(Cell::CardOnly), 41);
+        let cases = [
+            (Now { carded: false, ..base }, Fate::GoneAbsent),
+            (Now { mapped: false, ..base }, Fate::Unmapped),
+            (Now { take: 0, ..base }, Fate::LeftNever),
+            (Now { part_pending: true, ..base }, Fate::LeftPartPending),
+            (Now { pending: Some(PendingCause::Sent), ..base }, Fate::LeftPending),
+            (Now { sent: true, standing: Standing::Same, ..base }, Fate::Repaired),
+            (Now { standing: Standing::TitleMoved, ..base }, Fate::TitleMoved),
+            (base, Fate::Persisted),
+            (Now { standing: Standing::In(Cell::CpuOnly), ..base }, Fate::Moved),
+            (Now { standing: Standing::Same, ..base }, Fate::Vanished),
+        ];
+        for (now, want) in cases {
+            assert_eq!(fate(&b, &now), want, "{want:?}");
+        }
+        // The order *is* the disjointness proof: each of these satisfies two
+        // tests and must take the earlier one.
+        assert_eq!(fate(&b, &Now { carded: false, pending: Some(PendingCause::Dirty), ..base }), Fate::GoneAbsent);
+        assert_eq!(fate(&b, &Now { take: 0, pending: Some(PendingCause::Dirty), ..base }), Fate::LeftNever);
+        assert_eq!(fate(&b, &Now { part_pending: true, pending: Some(PendingCause::Dirty), ..base }), Fate::LeftPartPending);
+        assert_eq!(fate(&b, &Now { sent: true, ..base }), Fate::Persisted, "a send alone repairs nothing");
+        assert_eq!(fate(&b, &Now { sent: false, standing: Standing::Same, ..base }), Fate::Vanished, "no send, no difference");
+        // One word a fate, ten words: the ledger closes on its own count.
+        let map = map_of(100, (0..10).map(|i| was(7, i, 0, Cell::CardOnly, 41)));
+        let facts = LookFacts { in_cell: 2, sent_mb: 7, sent_ranges: 3, pending_words: 11, ..Default::default() };
+        let l = ledger(Join::Anchor, &map, stamp(100, 10), |w| cases[w.piece as usize].0, facts);
+        assert_eq!(l.w1, 10);
+        assert_eq!(l.scored(), 10);
+        assert!(l.closes());
+        assert!(l.population_ok);
+        assert_eq!(l.fates[Fate::Persisted as usize], 1);
+        assert_eq!(l.fates[Fate::Moved as usize], 1);
+        assert_eq!(l.fail_count(), 2, "persisted + moved, the late copies aside");
+        assert!(l.identity_ok());
+        let line = l.line();
+        assert!(line.contains("since frame 100 (anchor join)"), "{line}");
+        assert!(line.contains("closes yes"), "{line}");
+        assert!(line.contains("identity_ok"), "{line}");
+        assert!(line.contains("fail-count 2"), "{line}");
+        assert!(line.contains("repaired by 7 MB sent in 3 ranges"), "{line}");
+        assert!(line.contains("(11 now pending)"), "{line}");
+        assert!(line.contains("population ok"), "{line}");
+        assert!(line.contains("(0 without a card side)"), "{line}");
+        // The map is runs, not words (S9), and this is the only place the
+        // coalescer runs: every other fixture adds one word per piece, so a
+        // mutation that dropped one of the five attributes from the comparison
+        // would change no other assertion. Three contiguous words of one piece
+        // that agree on all five are one run; each word after them changes
+        // exactly one of the five, so each clause of the comparison has its own
+        // kill, and a word past the run's end is not joined to it.
+        fn word(word: u32, cell: Cell, sent: SentHow, take: u64, late: bool) -> Before {
+            Before { id: 9, piece: 0, word, cell, sent, take, late }
+        }
+        let mut coalesced = map_of(200, (0..3).map(|w| word(w, Cell::CardOnly, SentHow::Never, 41, false)));
+        assert_eq!((coalesced.len(), coalesced.runs()), (3, 1), "three words of one piece, one run");
+        for (next, runs, what) in [
+            (word(3, Cell::CpuOnly, SentHow::Never, 41, false), 2, "the cell"),
+            (word(4, Cell::CpuOnly, SentHow::Whole, 41, false), 3, "the send attribute"),
+            (word(5, Cell::CpuOnly, SentHow::Whole, 42, false), 4, "the take note"),
+            (word(6, Cell::CpuOnly, SentHow::Whole, 42, true), 5, "the late bit"),
+            (word(8, Cell::CpuOnly, SentHow::Whole, 42, true), 6, "the word gap"),
+        ] {
+            coalesced.add(next);
+            assert_eq!(coalesced.runs(), runs, "{what} starts a run");
+        }
+        assert_eq!(coalesced.len(), 8, "every word counted, however it was stored");
+        assert_eq!(
+            coalesced.iter().take(3).map(|b| b.word).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "a run expands back to the words it covers"
+        );
+    }
+
+    /// The T036 lesson, at the ledger: a total drained on another cadence is
+    /// not a basis. The ledger's `W1` is the map's own length and its `since
+    /// frame` the map's own frame; a stamp that disagrees (a five-second drain
+    /// read as a tick) prints `closes no` and the verdict is INCONCLUSIVE. Both
+    /// halves of the stamp are checked, alone and together (C3).
+    #[test]
+    fn the_ledger_refuses_a_drained_basis() {
+        let map = map_of(
+            100,
+            vec![was(7, 0, 0, Cell::CardOnly, 1), was(7, 1, 0, Cell::CardOnly, 1), was(7, 2, 0, Cell::CardOnly, 1)],
+        );
+        let same = |_: &Before| now_at(Standing::Same, 1);
+        let own = ledger(Join::Anchor, &map, stamp(100, 3), same, LookFacts::default());
+        assert_eq!((own.since_frame, own.w1), (100, 3));
+        assert_eq!(own.basis, Basis::Own);
+        assert!(own.closes());
+        assert!(own.line().contains("since frame 100 (anchor join)"), "{}", own.line());
+        // A frame that is not the map's (a five-second drain read as a tick),
+        // and the words the stamp says, alone and together.
+        for (frame, words) in [(99, 3), (100, 5), (99, 5)] {
+            let drained = ledger(Join::Anchor, &map, stamp(frame, words), same, LookFacts::default());
+            assert_eq!(drained.basis, Basis::Drained, "stamp {frame}/{words}");
+            assert!(!drained.closes(), "a drained basis is not a basis");
+            assert!(drained.line().contains("closes no"), "{}", drained.line());
+            assert_eq!(drained.since_frame, 100, "the basis is the map's frame, not the caller's");
+            assert_eq!(drained.w1, 3, "and its own length");
+            assert_eq!(drained.scored(), 3, "the words count for nothing when the basis is drained");
+        }
+    }
+
+    /// §4.5's identity: `anchor_only` is a **residual**, counted beside the
+    /// fate table rather than out of it, and `vanished` is the fate. They must
+    /// be equal on the anchor join, and a ledger where they are not is
+    /// INCONCLUSIVE — never a PASS.
+    #[test]
+    fn anchor_only_is_vanished() {
+        let map = map_of(100, (0..10).map(|i| was(7, i, 0, Cell::CardOnly, 41)));
+        let base = now_at(Standing::In(Cell::CardOnly), 41);
+        let gone = Now { standing: Standing::Same, ..base };
+        let nows = [gone, gone, gone, gone, gone, gone, base, base, base, base];
+        let facts = LookFacts { in_cell: 4, ..Default::default() };
+        let l = ledger(Join::Anchor, &map, stamp(100, 10), |b| nows[b.piece as usize], facts);
+        assert_eq!(l.fates[Fate::Vanished as usize], 6);
+        assert_eq!(l.fates[Fate::Persisted as usize], 4);
+        assert_eq!(l.anchor_only, 6, "the residual: in a cell then, in none now, no explained exit");
+        assert!(l.identity_ok(), "anchor-only == vanished");
+        assert!(l.line().contains("identity_ok"), "{}", l.line());
+        // The two computations drifting by one is an instrument fault, and the
+        // ledger says so rather than letting the verdict read a PASS.
+        let mut bad = l.clone();
+        bad.fates[Fate::Vanished as usize] -= 1;
+        bad.fates[Fate::GoneAbsent as usize] += 1;
+        assert_eq!(bad.scored(), 10, "the arithmetic still closes");
+        assert!(bad.closes());
+        assert!(!bad.identity_ok(), "anchor-only 6, vanished 5");
+        assert!(bad.line().contains("MISMATCH"), "{}", bad.line());
+    }
+
+    /// §10: one ordered decision list, FAIL first. All 32 cases of the five
+    /// booleans (persisted, moved, appeared, anchor-only, a late cell) take
+    /// exactly one verdict, `appeared` cannot veto a FAIL, and a failed gate is
+    /// no claim whatever the rest says.
+    #[test]
+    fn the_verdict_is_fail_first() {
+        fn terms(persisted: u64, moved: u64, appeared: u64, anchor_only: u64, late_cell: u64) -> Terms {
+            Terms {
+                gates_ok: true,
+                persisted,
+                moved,
+                appeared,
+                anchor_only,
+                late_cell,
+                persisted_late: 0,
+                moved_late: 0,
+                late_split_ok: true,
+                basis: Basis::Own,
+                closes: true,
+                identity_ok: true,
+                population_ok: true,
+                no_side: 0,
+                sent_ever_lost: 0,
+            }
+        }
+        let mut seen = [0u8; 32];
+        for bits in 0..32u32 {
+            let b = |i: u32| u64::from(bits >> i & 1);
+            let t = terms(b(0), b(1), b(2), b(3), b(4));
+            let want = if t.persisted + t.moved > 0 {
+                Verdict::Fail
+            } else if t.appeared > 0 || t.anchor_only > 0 || t.late_cell > 0 {
+                Verdict::Inconclusive
+            } else {
+                Verdict::Pass
+            };
+            assert_eq!(verdict(&t), want, "case {bits:05b}");
+            seen[bits as usize] = 1;
+        }
+        assert_eq!(seen.iter().sum::<u8>(), 32, "every case has a verdict");
+        // The case that made the old trichotomy unreachable: run102's growth,
+        // 12 751 750 words entering a cell between the looks, with a FAIL in
+        // hand. FAIL comes first and the count is a floor.
+        let big = terms(1_400_300, 13_700, 12_751_750, 1, 1);
+        assert_eq!(verdict(&big), Verdict::Fail, "appeared cannot veto a FAIL");
+        // A late-only cell is INCONCLUSIVE: never PASS, never a FAIL.
+        assert_eq!(verdict(&terms(0, 0, 0, 0, 1)), Verdict::Inconclusive);
+        // Gates before everything, a FAIL included: a closing failure is no
+        // claim about the layer.
+        let gated = Terms { gates_ok: false, ..terms(1, 0, 0, 0, 0) };
+        assert_eq!(verdict(&gated), Verdict::Inconclusive);
+        assert_eq!(verdict(&Terms { gates_ok: false, ..Default::default() }), Verdict::Inconclusive);
+        assert_eq!(verdict(&terms(0, 0, 0, 0, 0)), Verdict::Pass);
+    }
+
+    /// S1: the verdict reads the instrument's own witnesses — and the witnesses
+    /// are the ledger's and the `Knowns`', never a zero the caller wrote down.
+    /// A drained basis, an identity that does not hold, a lost mark, a copy
+    /// without a card side, a population that does not cover its cells and an
+    /// **anchor ledger carrying late words** are each INCONCLUSIVE **through
+    /// `verdict`**, not through a caller's `gates_ok`.
+    #[test]
+    fn the_verdict_refuses_what_the_ledger_knows() {
+        let map = map_of(100, (0..4).map(|i| was(7, i, 0, Cell::CardOnly, 1)));
+        // Every word repaired by a send between the looks: nothing in a cell
+        // now, nothing unexplained, no fail — a PASS.
+        let repaired = |_: &Before| Now { sent: true, ..now_at(Standing::Same, 1) };
+        let facts = LookFacts::default();
+        let intact = Knowns::default();
+        let l = ledger(Join::Anchor, &map, stamp(100, 4), repaired, facts);
+        assert_eq!(l.fates[Fate::Repaired as usize], 4);
+        assert!(l.closes() && l.identity_ok() && l.population_ok);
+        assert_eq!(verdict(&Terms::of(&l, true, &intact)), Verdict::Pass);
+        // A basis that is not the map's.
+        let drained = ledger(Join::Anchor, &map, stamp(99, 4), repaired, facts);
+        assert_eq!(verdict(&Terms::of(&drained, true, &intact)), Verdict::Inconclusive, "drained basis");
+        // An identity that does not hold.
+        let mut bad = l.clone();
+        bad.anchor_only = 1;
+        assert_eq!(verdict(&Terms::of(&bad, true, &intact)), Verdict::Inconclusive, "anchor-only != vanished");
+        // A mark the cap took. The lost marks zero every `sent` bit, so the
+        // words a send repaired read `vanished` and the residual moves with
+        // them — the ledger's own numbers cannot tell that from a landing.
+        let mut lost = Knowns::new(1);
+        let span = (0u64, 2 * PIECE as u64);
+        lost.mark(7, span, &[(0, 2 * PIECE)]);
+        lost.mark(8, span, &[(0, 2 * PIECE)]);
+        assert_eq!(lost.lost, 2, "the second mark cleared the first: two pieces lost their mark");
+        let vanished = |_: &Before| now_at(Standing::Same, 1);
+        let blind = ledger(Join::Anchor, &map, stamp(100, 4), vanished, facts);
+        assert_eq!(
+            (blind.fates[Fate::Repaired as usize], blind.fates[Fate::Vanished as usize]),
+            (0, 4),
+            "repaired by a send, filed vanished: the two are the same shape without the bit"
+        );
+        assert!(blind.identity_ok(), "identity still holds — 4 vanished, 4 anchor-only");
+        // And the count is what refuses: the PASS-clean ledger above is a PASS
+        // only while nothing was lost.
+        assert_eq!(verdict(&Terms::of(&l, true, &lost)), Verdict::Inconclusive, "sent_ever_lost");
+        assert_eq!(verdict(&Terms::of(&blind, true, &lost)), Verdict::Inconclusive);
+        // An anchor ledger with a nonzero late split. A late copy has no anchor
+        // words, so the split is the instrument's fault (V4) — and the FAIL set
+        // is empty because the late exclusion took it, so a `Terms` that
+        // subtracted the split and forgot it would read PASS.
+        let keep = |_: &Before| now_at(Standing::In(Cell::CardOnly), 1);
+        let late = map_of(100, (0..4).map(|i| Before { late: true, ..was(7, i, 0, Cell::CardOnly, 1) }));
+        let in_cell = LookFacts { in_cell: 4, in_cell_late: 4, ..Default::default() };
+        let el = ledger(Join::Anchor, &late, stamp(100, 4), keep, in_cell);
+        assert_eq!((el.persisted_late, el.moved_late), (4, 0));
+        assert_eq!(el.fail_count(), 0, "the late exclusion empties the FAIL set");
+        assert_eq!(verdict(&Terms::of(&el, true, &intact)), Verdict::Inconclusive, "late words on the anchor join");
+        // The same split on the previous join is where §4.5 says it does its
+        // work: V4 asks for the zero only on the anchor, so the split is not a
+        // fault there (the verdict still refuses that look for its late *cell*).
+        let ep = ledger(Join::Previous, &late, stamp(100, 4), keep, in_cell);
+        assert_eq!(ep.fail_count(), 0);
+        assert!(Terms::of(&ep, true, &intact).late_split_ok, "attributable, not a fault");
+        assert!(!Terms::of(&el, true, &intact).late_split_ok, "the anchor join: a fault");
+        // The split is the *map's* fact, not the look's count, so it refuses on
+        // its own: with the late cell taken out of the terms, the split is what
+        // is left, and it is enough (V4).
+        let mut split_only = Terms::of(&el, true, &intact);
+        split_only.late_cell = 0;
+        assert_eq!(verdict(&split_only), Verdict::Inconclusive, "the split alone");
+        assert_eq!((split_only.persisted_late, split_only.moved_late), (4, 0), "carried, not subtracted and forgotten");
+        // A word that left the population with its copy's card side.
+        let mut side = l.clone();
+        side.no_side = 1;
+        assert_eq!(verdict(&Terms::of(&side, true, &intact)), Verdict::Inconclusive, "no card side now");
+        // And the gates still come first: a FAIL is no claim if a gate failed.
+        let mut fail = l.clone();
+        fail.fates[Fate::Persisted as usize] = 1;
+        fail.fates[Fate::Repaired as usize] = 3;
+        assert_eq!(verdict(&Terms::of(&fail, true, &intact)), Verdict::Fail);
+        assert_eq!(verdict(&Terms::of(&fail, false, &intact)), Verdict::Inconclusive);
+    }
+
+    /// S4: the two epochs are two windows. A send **before** the anchor is not
+    /// evidence for the anchor→confirm join, so a word a later landing repaired
+    /// is `vanished`, not `repaired`; a send after the anchor makes it
+    /// `repaired`. A cumulative bit would file the landing's repair as the
+    /// send's and turn INCONCLUSIVE into PASS.
+    #[test]
+    fn the_anchor_epoch_is_not_the_look_epoch() {
+        let span = (0x8000u64, 0x8000 + (8 << 20));
+        let mut known = Knowns::default();
+        known.mark(7, span, &[(0, 8 << 20)]);
+        assert_eq!(known.sent(7, 1), SentHow::Whole);
+        // The anchor look completes: its epoch starts there.
+        known.clear_anchor();
+        assert_eq!(known.anchor(7, 1), SentHow::Never, "a send before the anchor is not between the looks");
+        let before = was(7, 1, 0, Cell::CardOnly, 41);
+        let repaired_by_landing = now_at(Standing::Same, 41);
+        assert_eq!(fate(&before, &repaired_by_landing), Fate::Vanished, "no send between the looks: a landing");
+        // A send after the anchor covering the piece is evidence, and the same
+        // word is then `repaired`.
+        known.mark(7, span, &[(0, 8 << 20)]);
+        assert_eq!(known.anchor(7, 1), SentHow::Whole);
+        let now = Now { sent: known.anchor(7, 1) != SentHow::Never, ..repaired_by_landing };
+        assert_eq!(fate(&before, &now), Fate::Repaired);
+        // The look epoch is cleared at every look; the anchor epoch is not.
+        known.clear_look();
+        assert_eq!(known.sent(7, 1), SentHow::Never);
+        assert_eq!(known.anchor(7, 1), SentHow::Whole);
+        // Pruned to the live population, a dead copy leaves nothing behind.
+        known.prune(|id| id != 7);
+        assert!(known.map.is_empty());
+    }
+
+    /// S8: `appeared` is `in_cell − kept`, and it is a number about nothing
+    /// unless the look counted at least the words the join kept. An
+    /// under-count saturates to `appeared 0`, prints `population MISMATCH` and
+    /// the verdict refuses it; the late split is bounded by the whole.
+    ///
+    /// The fixture is built so that the population witness is the **only** term
+    /// that can refuse (S-C): with both words `Persisted` a mutated gate would
+    /// read FAIL and the assertion would hold for the wrong reason. The
+    /// under-count is therefore shown on the previous→current ledger, where a
+    /// late word can be in `kept` and out of the FAIL set — on the anchor join
+    /// a late word is an instrument fault before it is anything else (test 13).
+    #[test]
+    fn appeared_cannot_be_bought_by_an_under_count() {
+        let map = map_of(100, (0..2).map(|i| was(7, i, 0, Cell::CardOnly, 1)));
+        let keep = |_: &Before| now_at(Standing::In(Cell::CardOnly), 1);
+        let intact = Knowns::default();
+        // Three words in a cell now, two of them W1's: one appeared.
+        let up = ledger(Join::Anchor, &map, stamp(100, 2), keep, LookFacts { in_cell: 3, ..Default::default() });
+        assert!(up.population_ok);
+        assert_eq!(up.appeared, 1);
+        assert!(up.line().contains("population ok"), "{}", up.line());
+        // Two late words, both still in their cell; the look counted one word
+        // in a cell and none of them late. `kept` is 2 and all of it late, so
+        // the FAIL set is empty, `appeared` saturates to 0 and every other term
+        // is clean — a PASS, unless the population witness refuses it.
+        let late = map_of(100, (0..2).map(|i| Before { late: true, ..was(7, i, 0, Cell::CardOnly, 1) }));
+        let under = ledger(Join::Previous, &late, stamp(100, 2), keep, LookFacts { in_cell: 1, ..Default::default() });
+        assert_eq!(
+            (under.fail_count(), under.appeared, under.anchor_only, under.in_cell_late),
+            (0, 0, 0, 0),
+            "every other term is PASS-clean: the population witness is the only one left"
+        );
+        assert!(under.closes() && under.identity_ok());
+        assert!(!under.population_ok, "two words kept, one counted");
+        assert!(under.line().contains("population MISMATCH"), "{}", under.line());
+        assert_eq!(verdict(&Terms::of(&under, true, &intact)), Verdict::Inconclusive, "an under-count buys nothing");
+        // The late split cannot exceed the whole: the same fault the other way
+        // round. (The late-cell term refuses this look as well — the printed
+        // bound is the witness, not the only one.)
+        let repaired = |_: &Before| Now { sent: true, ..now_at(Standing::Same, 1) };
+        let over = ledger(Join::Anchor, &map, stamp(100, 2), repaired, LookFacts { in_cell: 0, in_cell_late: 1, ..Default::default() });
+        assert!(!over.population_ok);
+        assert_eq!(over.appeared, 0);
+        assert_eq!(verdict(&Terms::of(&over, true, &intact)), Verdict::Inconclusive);
     }
 }
