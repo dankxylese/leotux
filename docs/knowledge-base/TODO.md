@@ -822,10 +822,10 @@ ledgers = 23 cells = 23 spans = 23 verdicts, no `refuses:`, every cells line
 anchor was claimed at frame 990 — the look where the population jumps 1 → 102
 copies — and that look's cells are empty (the divergence appears at frame 1020,
 12.69M words). So every `(anchor join)` ledger reads `w1 = 0` and `verdict()`
-refuses it: `Inconclusive` at all eight post-anchor looks. The previous join is
+refuses it: `Inconclusive` on all seven anchor-join ledgers. The previous join is
 the only `Fail` (frames 1050-1211), and its matrix is `CARD-ONLY 0/0/N` in every
 look — sent-whole 0, sent-part 0, **never-sent** N — totals 12,635,712 →
-21,933,179 words, with appeared 1.06M → 2.80M → 4.77M → 0.45M → 0.76M → 0.58M a
+21,933,179 words over six Fails (1050-1211; 1020 is Inconclusive too), with appeared 1.06M → 2.80M → 4.77M → 0.45M → 0.76M → 0.58M a
 look. Read as a diagnostic (not the arm's verdict): the card holds values the
 CPU side never had, no send covers the pieces in any interval, and the mass
 grows look to look — dynamic, never-sent, a writer on copies we never sent for
