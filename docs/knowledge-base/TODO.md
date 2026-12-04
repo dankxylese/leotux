@@ -849,28 +849,54 @@ Done when: a keep/revert decision proves net GPU savings and no missed store.
 If title GPU time alone remains above 33.3 ms after layer reduction, record
 that boundary in `strategy.md` rather than claiming a CPU-side solution.
 
-## [ ] T043 — The title's null read past the usual stopping point
+## [ ] T043 — The guard's unbookmarked read-only block (the in-world write crash)
 
-Family: a null or wild access the layer's skip table does not cover. Three
-sites on 2026-12-04: `+0x47dc1` (read `0x1c`, `rcx = 0`), the `0x25e9a07` stack
-(run110's tail), and `+0x4d9f1a8` (**write** to `0x88d633a0`, reported
-read-write). All in-world, all at or past the usual stopping point; every arm
-that runs past it dies by its zero-fault gate.
+Family: a page read-only by our hand with **no bit, entry or record** — the one
+state the handler declines with no way back (`watch.rs:8444-8455`, `6065-6072`).
 
-Where: `victory-image-b99f876b74d4a77f.dll+0x47dc1`, instruction `cmp dword
-[rcx+0x1c], 0` with `rcx = 0` — `read 0x1c: nothing mapped there` — reached ~18 s
-after run107b's last judged look (frames >1618), with two null-chain loads
-skipped and one null-table probe answered not found before it. Stack
-`#1 +0x2cad7 … #10 +0x2215eca`, `kernel32+0x11709`, `ntdll+0x1116f`.
+Where: run110, 20:03:35.784, a 32-byte descriptor-record store
+(`vmovups %ymm0,(%r9,%rsi,1)`) at `0x88d633a0` into the carded 174 MB buffer
+`0x88af0000` (page `0x88d63000`, block `0x88d6`, +0x3a0). The handler's terminal
+record (`trace:15425`) reads `gate=tail … writable=false … desynced=false
+marks={known=true protected=false …} regions=false/true`: read-only, owned, and
+nothing of the guards' saying so. Block `0x88d6` is **multi-region** (the mapped
+region starts three pages in), and the cause is a give-back's single answer
+trusted while one region stayed read-only (`regions_of`'s `all && any`,
+`owned_region :6631-6638`), after which `desynced` was cleared on its strength
+(`:6096-6097`, `:7033-7035`, `:9197`). Off-lock protection is the likely
+trigger; coalescing is ruled out (crash 13 s into the OFF phase) and
+remap/despawn are ruled out by the mapping log.
 
-Evidence: `run-dirs/leotux-t017/run107b-ledger.log:303-330` (first-chance then
-unhandled), trace to 18:24:54, tracker record `run107b-t017-ledger`
-(`rejected-crash`, exit status 5, one unhandled fault).
+Fix (lane `leotux-t043-guard-giveback`): (1) the give-back must prove the page
+before it clears the record (default on, fail-closed); (2) a switch-gated tail
+door for Δ-without-record (default off) that opens the owned read-only block
+through the existing all-view open; (3) a per-region print in the terminal
+record. Confirming run `run111-t043-guard` with the fault book at 96-118 s, and
+the control `run112-t043-control` with off-lock and coalescing both off.
 
-Done when: the object the title expects at `rcx` is identified and the caller
-that passes null named, and either a null-skip row with a test covers the site or
-the layer supplies the object; a run held 60 s past the usual stopping point
-ends without an unhandled fault.
+Evidence: `run110-protect-coalesce.log:209-240`, `trace:15425`, the two triage
+reports of 2026-12-04.
+
+Done when: the record survives a partially refused give-back (test), the door
+resumes the store in a fixture, the confirming run holds or the record names the
+region, and a control run isolates the trigger.
+
+## [ ] T044 — The title's null container read (the run107b crash)
+
+Family: a **null object read**, not a guard page. `+0x47dc1`, inside a 0xa1-byte
+function `find(container /*rcx*/, key /*edx*/, out /*r8*/)`:
+`cmpl $0,0x1c(rcx)` then an open-addressed u32 table at `[rcx+0x18]`/`[rcx+0x20]`
+with `0xffffffff` empties; `rcx = 0`, so the container is null. It is a memory
+`cmp`, so no existing skip row covers it (not a load/call/store, not
+`PROBE_FUNCTION`); the cover would be a new whole-function **probe** row that
+answers "not found" (`al=0`), with a test — a behaviour choice, not a mechanical
+skip.
+
+Evidence: `run107b-ledger.log:303-330`, the 2026-12-04 triage's instruction
+decoding, tracker record `run107b-t017-ledger`.
+
+Done when: the caller that passes null is named and either the probe row with its
+test covers it or the layer supplies the container.
 
 ## [x] T019 — Fail closed on remapped and page-written journal overflow
 
