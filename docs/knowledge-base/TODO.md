@@ -887,16 +887,20 @@ Update 2026-12-04: the fix is merged (`2e7cc13e`) and **run111 crashed early**
 (66 s, before the world) at `victory-image+0x18849c`, writing `0x89c6ffe8` in the
 same 174 MB copy, with the same Δ state (`gate=tail … opened=1 writable=false …
 regions=false/true regions_at=0x89c60000+0x10000/0x2/0x88af0000 … desynced=false`).
-The four proven sites held; the state arose at one of the three still unpatched
-(`apply_runs`' tail, `open_fault`'s one-view give-back, the fallback's one-view
-give-back), and `opened=1` with `writable=false` says an open can answer without
-proving the page — every resume path needs the post-open check, not only the door.
-Next: the three sites plus the per-path check (lane in flight), then
-`run113-t043-door` with the door ON and the fault book at 40-64 s.
+The lane's audit then put the clear precisely: `open_fault`'s **`all` branch**
+(`:7019`), which the conjunct T043 added at `:7054` never reaches — the fix was on
+the wrong branch of the same function. **The fifth-site fix is merged at
+`7aeb15ad`**: `on_write` records a block the open did not prove
+(`opened != 0 && !writable(at)`), the all-view repair's caller and retry ask the
+page, the fallback proves the block, and the off-lock rescue asks the page; 664/2/43
+with four new pins, three of them killed by executed mutations and two `&&` checks
+declared unpinned (the repair's retry, gated by `moved`; the rescue's page check).
+The door stays off. Next: `run114-t043-sites` (door off, book at 40-72 s) proves the
+fix; `run113-t043-door` (door on) is the net if it still trips.
 
 Done when: the record survives a partially refused give-back (test), every resume
-path proves the page after opening it, the door's run holds (or its records name
-every Δ and the site's counter), and a control run isolates the trigger.
+path proves the page after opening it, the confirming run holds (or every Δ is
+recorded and taken), and a control run isolates the trigger.
 
 ## [ ] T044 — The title's null container read (the run107b crash)
 
