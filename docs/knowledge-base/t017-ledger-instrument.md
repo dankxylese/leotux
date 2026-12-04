@@ -638,11 +638,11 @@ are in `run-dirs/review-gates/t017-ledger/mutations2.log`**, each with `EXIT=101
 
 | test | one-line mutation | killed at |
 |---|---|---|
-| 3, the piece grid | `upcheck.rs:1038`: `(start + at) / PIECE - start / PIECE` → `at / PIECE` | `upcheck.rs:2673` — `piece_index(span, 32768)` is 0, not 1 |
-| 5, the fates | `upcheck.rs:1333`: `cell == before.cell` → `cell != before.cell` | `upcheck.rs:2743` — the `Persisted` case reads `Moved` in the order loop |
-| 6, the basis | `upcheck.rs:1649`: `basis: if … { Basis::Own } else { Basis::Drained }` → `basis: Basis::Own` | `upcheck.rs:2824` — `drained.basis` is `Own` |
-| 7, the identity | `upcheck.rs:1555`: drop `&& self.anchor_only == self.fates[Fate::Vanished as usize]` | `upcheck.rs:2857` — the drifted ledger reports `identity_ok` |
-| 8, FAIL first | `upcheck.rs:1768`: `if t.persisted + t.moved > 0` → `… && t.appeared == 0` | `upcheck.rs:2897` — the 88 %-appeared case reads INCONCLUSIVE |
+| 3, the piece grid | `upcheck.rs:1038`: `(start + at) / PIECE - start / PIECE` → `at / PIECE` | `upcheck.rs:2674` — `piece_index(span, 32768)` is 0, not 1 |
+| 5, the fates | `upcheck.rs:1333`: `cell == before.cell` → `cell != before.cell` | `upcheck.rs:2744` — the `Persisted` case reads `Moved` in the order loop |
+| 6, the basis | `upcheck.rs:1649`: `basis: if … { Basis::Own } else { Basis::Drained }` → `basis: Basis::Own` | `upcheck.rs:2825` — `drained.basis` is `Own` |
+| 7, the identity | `upcheck.rs:1555`: drop `&& self.anchor_only == self.fates[Fate::Vanished as usize]` | `upcheck.rs:2858` — the drifted ledger reports `identity_ok` |
+| 8, FAIL first | `upcheck.rs:1768`: `if t.persisted + t.moved > 0` → `… && t.appeared == 0` | `upcheck.rs:2898` — the 88 %-appeared case reads INCONCLUSIVE |
 | 11, the offset | `faultbook.rs:195`: `Some((min - frame, …))` → `Some((min, …))` | `faultbook.rs:346` — 14.774 is one frame high |
 
 The `min - frame` mutation is the estimator's own correction; a median instead of
@@ -654,9 +654,9 @@ expected to be killed at in this head:
 
 | pin | one-line mutation | expected kill |
 |---|---|---|
-| S-B, `LookMap`'s coalescer | `upcheck.rs:1394`: delete `&& run.cell == before.cell` (or any one of the five) | `upcheck.rs:2793` — the word whose only change is that attribute reads one run, not two |
-| S-A, the anchor late split | `upcheck.rs:1740`: `… \|\| persisted_late + moved_late == 0` → `true` | `upcheck.rs:2978` — the anchor ledger's split reads `ok` |
-| S-A, the lost count | `upcheck.rs:1746`: `sent_ever_lost: knowns.lost` → `sent_ever_lost: 0` | `upcheck.rs:2959` — the PASS-clean ledger PASSes with marks lost |
+| S-B, `LookMap`'s coalescer | `upcheck.rs:1394`: delete `&& run.cell == before.cell` (or any one of the five) | `upcheck.rs:2794` — the word whose only change is that attribute reads one run, not two |
+| S-A, the anchor late split | `upcheck.rs:1740`: `… \|\| persisted_late + moved_late == 0` → `true` | `upcheck.rs:2979` — the anchor ledger's split reads `ok` |
+| S-A, the lost count | `upcheck.rs:1746`: `sent_ever_lost: knowns.lost` → `sent_ever_lost: 0` | `upcheck.rs:2960` — the PASS-clean ledger PASSes with marks lost |
 
 Each of the three is the *instrument* refusing a shape its caller used to be able
 to declare clean, so a control that survives is worth more attention than one
@@ -734,16 +734,16 @@ touches a piece's end").
 The filters' *names* are unchanged; three new ones were added (S1, S4, S8 →
 §12), so there are **fifteen** ordinary tests in the lane, not twelve.
 
-`host::upcheck::tests`: `the_two_axes_cover_every_word_once` `:2522`,
-`the_look_line_accounts_for_every_byte` `:2593`,
-`sent_ever_sees_ranges_the_cap_dropped` `:2667`,
-`a_page_never_taken_is_scored_not_skipped` `:2707`,
-`the_ledger_gives_every_word_one_fate` `:2727`,
-`the_ledger_refuses_a_drained_basis` `:2809`,
-`anchor_only_is_vanished` `:2838`, `the_verdict_is_fail_first` `:2866`,
-`the_verdict_refuses_what_the_ledger_knows` `:2923`,
-`the_anchor_epoch_is_not_the_look_epoch` `:3004`,
-`appeared_cannot_be_bought_by_an_under_count` `:3042`.
+`host::upcheck::tests`: `the_two_axes_cover_every_word_once` `:2523`,
+`the_look_line_accounts_for_every_byte` `:2594`,
+`sent_ever_sees_ranges_the_cap_dropped` `:2668`,
+`a_page_never_taken_is_scored_not_skipped` `:2708`,
+`the_ledger_gives_every_word_one_fate` `:2728`,
+`the_ledger_refuses_a_drained_basis` `:2810`,
+`anchor_only_is_vanished` `:2839`, `the_verdict_is_fail_first` `:2867`,
+`the_verdict_refuses_what_the_ledger_knows` `:2924`,
+`the_anchor_epoch_is_not_the_look_epoch` `:3005`,
+`appeared_cannot_be_bought_by_an_under_count` `:3043`.
 `shadow::relay_tests::pending_is_dirty_union_sent` `shadow.rs:1545`
 (`:1543` plus the two-line attribute `card_take` took above it).
 `faultbook::book_tests`: `the_first_record_of_a_book_is_not_its_first_frame`
@@ -895,7 +895,7 @@ until this round, three of those facts were still the caller's to understate.
 |---|---|---|
 | **C-a** | the note and the log still said the module carries one `#[allow(dead_code)]`, which C5 removed | §11.1 and §11.2 say per-item `cfg_attr`, and say the module-level allow must not come back |
 | **C-b** | `window_outside_bytes` and `card_take` were dead and unannotated | each carries `#[cfg_attr(not(test), allow(dead_code))]` and its doc names the caller it waits for (`shadow.rs:601`, `:7219`) |
-| **C-c** | §11.4's killed-at column was three heads stale | re-measured at this head: fates `:2743`, FAIL-first `:2897`, offset `faultbook.rs:346` (the whole table is re-derived, source lines included), and the eleven measured controls are named as living in `run-dirs/review-gates/t017-ledger/mutations2.log` |
+| **C-c** | §11.4's killed-at column was three heads stale | re-measured at this head: fates `:2744`, FAIL-first `:2898`, offset `faultbook.rs:346` (the whole table is re-derived, source lines included), and the eleven measured controls are named as living in `run-dirs/review-gates/t017-ledger/mutations2.log` |
 | **C-d** | §11.7's line numbers were stale | re-derived from this head; the faultbook three were stale by six as well, so the whole block is now the tree's |
 | **C-e** | nothing said how fifteen tests became "measured" when each green log ran thirteen | §11.7 states the composition with `b9aced7f` (`upcheck.rs` and `shadow.rs` byte-identical between the heads) and names the two by-name gaps, then says the composition is only a record — the seven-row gate is what must run |
 | **C-g** | a skipped piece with more than `MAXSPLIT` pending runs lands in `part_pending` and is counted in neither `dispatch_skipped` nor `skipped_pieces`, and nothing said so | `Account.dispatch_skipped`'s doc, `account()`'s doc and §2.2 say it: the split gate is evaluated first, the bytes are in exactly one term, and `hist[5]` is where that piece shows |
