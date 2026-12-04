@@ -156,6 +156,50 @@ fixed. Lesson for the next set: a new guard set is either a `Blocks` bit (by val
 `BTreeSet` of exceptions (by reference), and mixing the two shapes in one round is what cost
 this gate.
 
+## Gate failure at 81506f5f: three failing tests, two causes, one code defect
+
+The head compiled and 7 `batch_`-matching tests passed. The `batch_` substring filter also
+selected five tests of other lanes' — four passed and one is `#[ignore]`d, so the seven are
+**three of mine plus these four**:
+`host::pending::notes_batch_into_the_highest_value`, `indirect::tests::batch_tables`,
+`indirect::tests::warp_batch_charges_every_execution`,
+`indirect::tests::warp_batch_clamps_as_the_clamp_of_one_does` (the ignored one is
+`indirect::tests::batch_costs`). All six of mine are `watch::tests::batch_…`; three failed,
+and the orchestrator was right that they are one disagreement, not three bugs — but it is two
+decisions, not one:
+
+1. **`batch_watches_exactly…` at `:15538` and `batch_above_the_cap…` at `:15695` — the test
+   was wrong, and not about over-coverage.** `batch_watched` returned *absolute* block
+   numbers (`first..first + BATCH_BLOCKS`) while the fixture writes and asserts *offsets*
+   (`written = [0, 16]`). `contains(&0)` asked whether block number zero — an address
+   belonging to nothing — was watched. The two arms' absolute sets compared equal only
+   because the first arm's view is unmapped before the second is mapped and the allocator
+   handed back the same base; that is luck, not an assertion.
+   **Decision: the helper answers by offset** (`guarded(first + k, …)` over `0..BATCH_BLOCKS`),
+   which is what every range in these tests is written in, and a new `batch_covered(view)`
+   does the same for the covered set. No expected value was moved: `off == [(0,1),(16,17)]`,
+   `on == [(0,17)]`, and the watch-set equality are as they were.
+   And the design's own rule is now pinned rather than implied: with the span passing over
+   blocks that were *already* the guards' (the view was taken whole before either write), no
+   block of the gap may be `covered` — (a) asserts `batch_covered(view) == []`. The
+   over-coverage case, where a span does cover a block nobody has, is (b)'s.
+2. **`batch_fault_on_a_covered…` at `:15626` — the code was wrong.** The covered branch of
+   `apply_runs`' note recorded the block and dropped its `desynced` record but did not set
+   `PROTECTED` back. The block had been opened by the write inside the call's window (the
+   open clears the bit), and the call then landed over it — so after the note it was
+   read-only with **no bit of ours**, the state the handler declines, and `covered_fault`'s
+   give-back would have had to take the slow recorded path to find it. Fix: `PROTECTED.set`
+   when the span keeps a covered block (`watch.rs:5967`) — "read-only by our hand" is what
+   `make_writable` and the handler know a block by, and the bit is now set by the same step
+   that records the block. The test was right and is unchanged.
+
+So: no off-by-one in the gap arithmetic (`from - *end <= gap` joins a 15-block gap into
+`0..17` exactly, as `(0,17)` in both passing arms shows), no clamping one block too far, and
+no test moved to make a value fit. The set-equality assertion stays, because in this fixture
+the batch's over-coverage is *zero* — the gap is a copy's already — and the design's
+permission to over-cover is pinned where it actually bites, in (b) and in (a)'s new
+`covered == []`.
+
 ## Mutations, one per behavioural test (after GREEN; each must kill exactly its test)
 
 Line numbers are this head's `crates/victory-gpu/src/watch.rs` (tests at 15447-15740).
@@ -165,14 +209,15 @@ Apply one at a time, run `batch_`, revert.
 | --- | --- | --- | --- |
 | 1 | 5587 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
 | 2 | 5587 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
-| 3 | 8071 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
-| 4 | 5964 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(block)` false: the span made a non-range block a copy's) |
+| 3 | 8075 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
+| 4 | 5967 | in the note, drop `PROTECTED.set(block)` from the covered branch | `batch_fault_on_a_covered_block_is_foreign` (`PROTECTED.any(block)` false: the bit a give-back and the handler know a block by) |
+| 4b | 5968 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(block)` false: the span made a non-range block a copy's) |
 | 5 | 5542 | in `batch_allowed`, `spent + calls > cap` → `false` (the allowance ignored) | `batch_above_the_cap_falls_back_to_the_ranges` (cap-1 arm makes two calls) |
 | 6 | 5496 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (5 calls become 1) |
 | 7 | 5684 | `apply_runs`' `if runs.is_empty() && covers.is_empty() { return; }` → no early return, and a one-block span protected for it | `batch_of_nothing_protects_nothing` |
 | 8 | 5819 | in the span's validation, `!g.protecting.contains_key(&block)` → `true` (a span may claim another asking's block) | none of the six: it is the one-claim-per-block invariant, which a single-threaded fixture cannot see. A review item, not a mutation. |
 
-(Tests: `watch.rs:15508-15760`. Lines move whenever the file grows by one; they are this
+(Tests: `watch.rs:15520-15790`. Lines move whenever the file grows by one; they are this
 head's.)
 
 Mutations 3 and 4 are the two halves of (b): the give-back must be the block's, and the span

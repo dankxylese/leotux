@@ -5958,9 +5958,13 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                         // batch and nobody's — [`Guards::covered`], given back on
                         // its first write with nothing noted ([`covered_fault`]).
                         // Noted clean by nothing: only a cover over every view of
-                        // its page may ([`seen_elsewhere`]). A `desynced` record
-                        // the open left is superseded: the block has a bit and an
-                        // entry of ours again.)
+                        // its page may ([`seen_elsewhere`]). The bit is set again
+                        // because the call landed over it: an open that raced the
+                        // call took it out, and "read-only by our hand" is what
+                        // [`make_writable`] and the handler know a block by — its
+                        // `desynced` record is superseded by the bit and this
+                        // entry.)
+                        PROTECTED.set(block);
                         g.covered.insert(block);
                         g.desynced.remove(&block);
                     } else {
@@ -15478,12 +15482,20 @@ mod tests {
     }
 
     /// The blocks of the view the guards hold as watched — read-only by our
-    /// hand and noted clean: what a copy's range covers.
+    /// hand and noted clean, what a copy's range covers — **by offset in the
+    /// view**, which is how the ranges are written here.
     fn batch_watched(view: usize) -> BTreeSet<usize> {
         let first = view / BLOCK;
-        (first..first + BATCH_BLOCKS)
-            .filter(|&block| guarded(block, |g| g.protected.contains(block) && g.clean.contains(block)))
+        (0..BATCH_BLOCKS)
+            .filter(|&k| guarded(first + k, |g| g.protected.contains(first + k) && g.clean.contains(first + k)))
             .collect()
+    }
+
+    /// The view's blocks a batch recorded as `covered`, by offset: read-only by
+    /// a span and no range's.
+    fn batch_covered(view: usize) -> Vec<usize> {
+        let first = view / BLOCK;
+        (0..BATCH_BLOCKS).filter(|&k| guarded(first + k, |g| g.covered.contains(first + k))).collect()
     }
 
     /// `calls`, in the view's blocks rather than the address space's.
@@ -15499,11 +15511,15 @@ mod tests {
     /// and 16, sixteen apart. Today's coalescing cannot join them — a span may
     /// hold at most `MERGE_SPAN_MAX` (eight) blocks — so the plan is two calls
     /// of one block each. With the batch they are one span of 17 blocks: one
-    /// call, the fifteen blocks between them over-covered and no range's.
+    /// call, the fifteen blocks between them passed over.
     ///
     /// The watch set — the blocks a copy's range covers, read-only by our hand
     /// and clean — is the same set either way: the batch adds no page to it and
-    /// loses none, and every page of every range lies inside a span.
+    /// loses none, and every page of every range lies inside a span. The blocks
+    /// the span passes over were the view's own already (it was taken whole
+    /// before either write), so none of them is a `covered` block: over-coverage
+    /// is not what this fixture shows, and asserting it here would be asserting
+    /// that the batch protects what a copy already has.
     #[test]
     fn batch_watches_exactly_the_pages_its_ranges_cover() {
         let _seams = seams::armed();
@@ -15523,6 +15539,16 @@ mod tests {
                 "the blocks written, page for page (batch {on})"
             );
             arms.push((batch_offsets(view, &seams::take_calls()), batch_watched(view)));
+            // (The blocks between the two ranges were the guards' already — the
+            // view was taken whole before either write — so the span added no
+            // over-coverage: nothing of the gap is a `covered` block. The case
+            // where a span does cover a block nobody has is
+            // `batch_fault_on_a_covered_block_is_foreign`'s.)
+            assert_eq!(
+                batch_covered(view),
+                Vec::<usize>::new(),
+                "the batch recorded a covered block it should only have passed over (batch {on})"
+            );
         }
         let (off, watched_off) = &arms[0];
         let (on, watched_on) = &arms[1];
@@ -15617,10 +15643,7 @@ mod tests {
         assert_eq!(batch_offsets(view, &calls), vec![(0, 17)], "the span, the block between the ranges inside it");
         // Inside the span and no range's: marked apart, clean by nothing, and
         // the write that opened it in flight is the call's proof, not a copy's.
-        let covered: Vec<usize> = (calls[0].0..calls[0].1)
-            .filter(|&block| guarded(block, |g| g.covered.contains(block)))
-            .map(|block| block - first)
-            .collect();
+        let covered = batch_covered(view);
         assert_eq!(covered, vec![block - first], "the block between the ranges is the batch's, and only it");
         assert_eq!(protection_of(block * BLOCK), PAGE_READONLY, "the spanning call made it read-only");
         assert!(PROTECTED.any(block, block + 1), "the bit of ours stands over it until its fault");
