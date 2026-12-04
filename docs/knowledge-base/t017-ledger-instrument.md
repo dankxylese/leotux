@@ -721,7 +721,7 @@ right.** `MAXSPLIT` bounds *pending* runs, and the in-scope count is
 `pending + 1` only when no pending run touches either end of the piece: the
 fixture's four runs began at offset 0, so the first excluded run was adjacent to
 the piece's start and the split was four runs, not five. The fix is the fixture
-(`upcheck.rs:2207-2210` now uses four *interior* runs:
+(`upcheck.rs:2211-2215` now uses four *interior* runs:
 `(4096, 8192), (16384, 20480), (24576, 28672), (32768, 36864)`), and the
 assertion stays `Some(5)` — it was not weakened. Four runs at the ends of the
 piece leave fewer, and `MAXSPLIT + 1` remains an upper bound on the dispatch
