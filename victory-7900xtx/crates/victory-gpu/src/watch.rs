@@ -6091,12 +6091,17 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
             // prints as changing protections; the shard's lock is held, as
             // for every other give-back of its blocks. One block at a time:
             // the give-back's answer is what says whether the record of an
-            // open that raced the call goes.)
+            // open that raced the call goes — and it is not enough on its own,
+            // which is T043: a block is not always one region, and the walk
+            // gives back the regions it owns while another stays read-only.
+            // The record goes only for a block the walk agrees is writable
+            // now, as [`unguard_blocks`] asks of the blocks it gives back.)
             for &block in &back {
-                if make_writable(&[block]) {
+                if make_writable(&[block]) && regions_writable(block) {
                     g.desynced.remove(&block);
                 } else {
-                    // (One Windows refused: the block is read-only still and
+                    // (One Windows refused, or a region of it the give-back did
+                    // not touch is read-only still: the block is read-only and
                     // no longer one of ours to call guarded, so the handler's
                     // record is the only thing that says why — made here
                     // whatever opened it, or the write after it is declined
@@ -6706,6 +6711,17 @@ fn regions_of(block: usize, give: bool) -> Regions {
             return Regions { all: false, any: true };
         }
         if info.State == MEM_COMMIT {
+            // (Tests only: a region the give-back's walk reads as not ours to
+            // touch — the census losing a view's region between the guard and
+            // the give-back, which is run110's block left as it was found
+            // (T043, [`seams::region_skipped`]). Only the give-back is armed:
+            // the walk that asks whether a block came back sees the region as it
+            // is, and that is the proof the call sites take.)
+            #[cfg(test)]
+            if give && seams::region_skipped(at) {
+                at = region_end;
+                continue;
+            }
             if owned_region(at, region_end, info.AllocationBase as usize, owner) {
                 any = true;
                 if give {
@@ -7005,13 +7021,18 @@ fn open_fault(
             }
             // (Which of them got it: the group's answer is one bool, and of a
             // run Windows refused some can come back and some not — the count
-            // and the record are per block, not for the group.)
+            // and the record are per block, not for the group. `reached` is the
+            // per-block half of that answer, which the record needs: a block
+            // the give-back did not reach keeps its record whatever the walk
+            // says of the regions it can see (T043).)
             let mut back_count = 0usize;
             let mut fault_came_back = false;
+            let mut reached: Vec<usize> = Vec::new();
             let all = {
                 let mut note = |block: usize| {
                     back_count += usize::from(range.contains(&block));
                     fault_came_back |= fault == Some(block);
+                    reached.push(block);
                 };
                 make_writable_with(&group, &mut note, false)
             };
@@ -7023,10 +7044,14 @@ fn open_fault(
                 // read-only. Read-only with no entry, no bit and the open on
                 // record is what the handler's fallback takes it by
                 // ([`desynced_block`], [`open_every_view`]) — and nothing that
-                // did come back is taken again: the copy paths go on with it.)
+                // did come back is taken again: the copy paths go on with it.
+                // Two facts go into one record: that the give-back reached the
+                // block, and that the walk agrees it is writable now. Either
+                // alone is one answer trusted for a block that is not always
+                // one region (T043).)
                 refused_any = true;
                 for &block in &group {
-                    if regions_writable(block) {
+                    if reached.contains(&block) && regions_writable(block) {
                         // (A record an in-flight protection call made before
                         // this open is spent where the block actually came
                         // back; it is not a refusal record any more.)
@@ -8427,8 +8452,12 @@ pub(crate) fn install() {
             if !g.protected.contains(block) {
                 // (The give-back first: a store let through onto a page that
                 // did not get its write access back faults here again. Its
-                // success clears the bit, as before.)
-                if make_writable(&[block]) {
+                // success clears the bit, as before — and, T043, only a block
+                // the walk agrees is writable is resumed: a region the
+                // give-back did not touch that is read-only still is no page to
+                // resume onto, and this window is the one the run's fatal store
+                // came out of.)
+                if make_writable(&[block]) && regions_writable(block) {
                     // (T042: `offlock = GiveBack::Back` would be dead — the
                     // store goes on and no record follows, which is why a
                     // record that ever printed `back` is the capture being
@@ -8440,8 +8469,10 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
-                // (Refused: the bit went with the attempt whatever Windows
-                // answered ([`writable_one`]) and there was no entry, so
+                // (Refused — or a region of the block the give-back did not
+                // touch is read-only still: the bit went with the attempt
+                // whatever Windows answered ([`writable_one`]) and there was no
+                // entry, so
                 // without the record the block is read-only by our hand and
                 // nothing of the guards' says so — the store below declined,
                 // and every store after it declined the same way, with no
@@ -8536,7 +8567,33 @@ pub(crate) fn install() {
             None if came_back(at, true, Some(&mut came)) => EXCEPTION_CONTINUE_EXECUTION,
             // (After `came_back`'s answer: what the record reads is the state at the return, and a
             // `came_back` that opened the block is no decline at all.)
-            None => terminal_decline(at, block, Gate::Tail, passes, opened_last, refused_last, came, offlock, fallback),
+            None => {
+                // (T043: the Δ without a record — a page read-only by our
+                // hand, a region of it the walk calls ours, and nothing of the
+                // guards' saying so. run110's fatal store came at exactly this
+                // and was declined with no way back: `VICTORY_GUARD_DELTA_DOOR`
+                // opens it through the all-view open, which refuses if any view
+                // does not come back, and counts it — off unless a run says the
+                // door is what the block needed.)
+                if delta_door() && delta_without_record(at, block) && door_may_open(block) {
+                    // (The open gives back the regions of the block the walk
+                    // owns; the page the store came at is what says whether that
+                    // was enough. A region the walk does not own can be
+                    // read-only still while the open answers "every view came
+                    // back", and this is the one resume in the handler whose
+                    // page is asked only before the open, never after it.)
+                    if open_every_view(block) && writable(at) {
+                        let _ = DOOR_RESUMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    // (Opened, or not, and the page is read-only still: nothing
+                    // of the block the store is in is the guards' to open. The
+                    // record is what says so, and the store declines.)
+                    let mut g = guards_at(at);
+                    g.desynced.insert(block);
+                }
+                terminal_decline(at, block, Gate::Tail, passes, opened_last, refused_last, came, offlock, fallback)
+            }
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -8651,6 +8708,112 @@ pub(crate) struct Marks {
     pub(crate) aliased: bool,
 }
 
+/// One region of the block the fault was in, as the record names it (T043):
+/// its start, its bytes inside the block, the protection Windows reports for it
+/// and the allocation that owns it.
+///
+/// A block is not always one region — run110's mapped region began three pages
+/// into its block — and which region stayed read-only is what a give-back that
+/// did not come back leaves the next reader to find. Up to three are kept.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct RegionFact {
+    pub(crate) base: usize,
+    pub(crate) size: usize,
+    pub(crate) protect: u32,
+    pub(crate) allocation: usize,
+}
+
+/// The block's regions as the record took them (T043), for the line's
+/// `regions_at=`: at most three, `more` when the block has a fourth, and
+/// `unread` where the walk could not look at all.
+///
+/// Taken where the record is taken — the state the decision saw — never read
+/// off the live protection when the line is printed: a record built by hand (a
+/// test's) is `unread`, which is the truth of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegionsAt {
+    regions: [RegionFact; 3],
+    made: u8,
+    more: bool,
+    unread: bool,
+}
+
+impl Default for RegionsAt {
+    fn default() -> Self {
+        RegionsAt { regions: [RegionFact::default(); 3], made: 0, more: false, unread: true }
+    }
+}
+
+impl RegionsAt {
+    /// The walk over `block`, one `VirtualQuery` a region: each region's start,
+    /// its bytes clamped to the block, its protection and its allocation. At
+    /// most three; a fourth makes the list `more`. A query that fails, or a
+    /// region that did not advance the walk, is `unread`.
+    fn of(block: usize) -> RegionsAt {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
+        let mut regions = RegionsAt { made: 0, more: false, unread: false, ..RegionsAt::default() };
+        let mut at = start;
+        while at < end {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            let n = unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of_val(&info)) };
+            if n == 0 {
+                regions.unread = true;
+                break;
+            }
+            let base = info.BaseAddress as usize;
+            let region_end = base.saturating_add(info.RegionSize).min(end);
+            if region_end <= at {
+                // (A region that did not advance the walk: nothing to say of it,
+                // and saying it for ever is worse.)
+                regions.unread = true;
+                break;
+            }
+            let slot = usize::from(regions.made);
+            if slot == regions.regions.len() {
+                regions.more = true;
+                break;
+            }
+            regions.regions[slot] = RegionFact {
+                base,
+                size: region_end - at,
+                protect: info.Protect,
+                allocation: info.AllocationBase as usize,
+            };
+            regions.made += 1;
+            at = region_end;
+        }
+        regions
+    }
+
+    /// The record's words for them: `base+size/protect/allocation` a region,
+    /// `,more` past three, `unread` where nothing could be read.
+    fn words(&self) -> String {
+        let mut words = String::new();
+        for region in self.regions.iter().take(usize::from(self.made)) {
+            if !words.is_empty() {
+                words.push(',');
+            }
+            words.push_str(&format!(
+                "{:#x}+{:#x}/{:#x}/{:#x}",
+                region.base, region.size, region.protect, region.allocation
+            ));
+        }
+        if self.more {
+            words.push_str(",more");
+        }
+        if self.unread {
+            if !words.is_empty() {
+                words.push(',');
+            }
+            words.push_str("unread");
+        }
+        words
+    }
+}
+
 /// One write the guards declined: the address and block of the fault, the gate
 /// it was declined at, and the state the decision saw.
 ///
@@ -8690,6 +8853,9 @@ pub(crate) struct Terminal {
     pub(crate) offlock: GiveBack,
     /// The `desynced` fallback's give-back (T042), read as `offlock` is.
     pub(crate) fallback: GiveBack,
+    /// The block's regions as this record took them (T043), for the line's
+    /// `regions_at=` — which region stayed read-only, and whose it is.
+    pub(crate) regions_at: RegionsAt,
 }
 
 impl Terminal {
@@ -8697,12 +8863,20 @@ impl Terminal {
     /// decision saw, so one line answers which return it was and what was true there.
     /// `page` and `off` are the 4 KiB [`KERNEL_PAGE`] the write landed in and the offset
     /// within it; `block` is the 64 KiB block the guards book (run99: page + 0xfe8, block + 0xffe8).
+    ///
+    /// `regions_at` is T043's per-region print ([`RegionsAt`]): `base+size/
+    /// protect/allocation` for each region of the block, at most three, so the
+    /// line says which region stayed read-only and whose it is — a block is not
+    /// always one region, and run110's block was not. `door` is how many stores
+    /// [`delta_door`] resumed since the process began ([`DOOR_RESUMED`]): a
+    /// decline after a door that fired is not the same run as one before it.
     fn line(&self) -> String {
         let marks = &self.marks;
         format!(
             "gate={} at={:#x} page={:#x} block={:#x} off={:#x} loops={} opened={} refused={} writable={} bit={} \
-             in-flight={} regions={}/{} elsewhere={} changes={} thread={} marks={{known={} protected={} clean={} \
-             absent={} held={} desynced={} covered={} foreign={} left-alone={} aliased={}}} {} offlock={} fallback={}",
+             in-flight={} regions={}/{} regions_at={} door={} elsewhere={} changes={} thread={} marks={{known={} \
+             protected={} clean={} absent={} held={} desynced={} covered={} foreign={} left-alone={} aliased={}}} {} \
+             offlock={} fallback={}",
             self.gate.id(),
             self.at,
             // (`PAGE` here is the 64 KiB block, and the block has a field of its own: the page is the 4 KiB one.)
@@ -8717,6 +8891,8 @@ impl Terminal {
             self.in_flight,
             self.regions_all,
             self.regions_any,
+            self.regions_at.words(),
+            DOOR_RESUMED.load(std::sync::atomic::Ordering::Relaxed),
             self.elsewhere,
             self.changes,
             self.thread,
@@ -8910,7 +9086,8 @@ pub(crate) enum GiveBack {
     None,
     /// Tried and the write access came back: the store went on.
     Back,
-    /// Tried and Windows refused: the bit is gone and `desynced` was recorded.
+    /// Tried and Windows refused — or the walk did not agree the block came
+    /// back (T043): the bit is gone and `desynced` was recorded.
     Refused,
 }
 
@@ -9001,6 +9178,10 @@ fn terminal_at(
         came,
         offlock,
         fallback,
+        // (T043: the block's regions as this decision found them — one to three
+        // queries, once a decline, and never read off the live protection when
+        // the line is printed.)
+        regions_at: RegionsAt::of(block),
     };
     keep_terminal(&terminal);
     terminal
@@ -9084,6 +9265,113 @@ fn forget_terminal() {
 /// to [`protect_off_lock`]; the window outlives the switches that widen it.
 fn protect_fallback() -> bool {
     crate::toggled!("VICTORY_PROTECT_FALLBACK")
+}
+
+/// Whether the Δ-without-record tail door is on — the block run110's write died
+/// on: read-only by our hand, owned by the region walk, and with no bit, entry,
+/// covered fault, claim or other view of it saying so
+/// ([`delta_without_record`]).
+///
+/// On, such a block is opened through [`open_every_view`] and the store resumed,
+/// where the handler declines it today; the door fails closed for everything
+/// else (a block not ours, one the guards are to leave alone, one whose page is
+/// not read-only, one read-only for a reason that is not ours). **Off**
+/// (`VICTORY_GUARD_DELTA_DOOR=1` turns it on): the state is one the guards
+/// cannot prove, and a store onto it is the handler's to refuse until a run says
+/// the door is what the block needed (T043's part 2).
+fn delta_door() -> bool {
+    #[cfg(test)]
+    if let Some(on) = seams::delta_door_in_test() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (Only `1` is on: unset, `0`, or any other word is off.)
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_DELTA_DOOR").is_some_and(|v| v == "1"))
+}
+
+/// Whether the write at `at` (block `block`) is the state T043's door is for:
+/// the page read-only by our hand, a region of the block the walk calls ours,
+/// and nothing of the guards' — no bit, entry, covered fault, claim, clean note,
+/// record of an open, other view — saying anything of it.
+///
+/// Fails closed for everything else, and each clause is a refusal: a page not
+/// `PAGE_READONLY` exactly (code, `PAGE_NOACCESS`, a `PAGE_GUARD`, a protection
+/// of the title's own), memory at home for its host heap
+/// ([`crate::inplace::home_stays_writable`]), a block another asking holds, has
+/// told clean, covered or absent, a block the guards are to leave alone or one
+/// the census made foreign, a page shown at more than one address, and a block a
+/// protection call is over. Nothing is opened here: the handler's door opens it
+/// and refuses if any view does not come back.
+fn delta_without_record(at: usize, block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
+    };
+    // (The page the store came at, asked of itself: read-only exactly, and not
+    // for a reason of its own. `writable(at)` above already said no; this says
+    // the no is ours to lift — a view made read-only by the guards, not code,
+    // not a hole, not the title's own protection.)
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: plain data filled in by the query.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of_val(&info)) };
+    if n == 0
+        || info.State != MEM_COMMIT
+        || info.Protect != PAGE_READONLY
+        || info.Type == MEM_IMAGE
+        || crate::inplace::home_stays_writable(at, 1)
+    {
+        return false;
+    }
+    // (Nothing of the guards' in flight over it: the bit is set before the call
+    // and outlives it to the note, and a claim is another asking's.)
+    if PROTECTED.any(block, block + 1) || IN_FLIGHT.any(block, block + 1) {
+        return false;
+    }
+    let marks = marks_of(block);
+    if !marks.known
+        || marks.protected
+        || marks.clean
+        || marks.absent
+        || marks.held
+        || marks.covered
+        || marks.foreign
+        || marks.left_alone
+        || marks.aliased
+    {
+        return false;
+    }
+    // (One view of the page: a page shown twice is [`open_every_view`]'s on the
+    // fallback's record, and the door does not take a copy's page by itself.)
+    if !elsewhere(block * BLOCK, BLOCK).is_empty() {
+        return false;
+    }
+    // (A region of the block the walk calls ours: the memory is the title's, not
+    // a page read-only for another's reasons.)
+    regions_of(block, false).any
+}
+
+/// Whether the Δ door may open `block` now: always, but for a fixture's cap on
+/// its resumptions ([`seams::arm_door_once`]) — a door that resumes a store onto
+/// a page it did not prove faults again and is resumed again, and a suite that
+/// waits is no measurement.
+fn door_may_open(block: usize) -> bool {
+    #[cfg(test)]
+    if let Some(may) = seams::door_may_resume(block) {
+        return may;
+    }
+    let _ = block;
+    true
+}
+
+/// How many stores the Δ-without-record door resumed since the process began
+/// ([`delta_door`]; T043's part 2). The record's line prints it beside the gate
+/// (`door=`), so a run says how far the door was leaned on; a fixture reads it
+/// with [`door_resumed_in_test`].
+static DOOR_RESUMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// [`DOOR_RESUMED`], for a fixture (`VICTORY_GUARD_DELTA_DOOR`).
+#[cfg(test)]
+fn door_resumed_in_test() -> u32 {
+    DOOR_RESUMED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether `g` holds a block opened by a title's write while a protection call
@@ -9193,10 +9481,11 @@ fn open_every_view(block: usize) -> bool {
             continue;
         }
         g.protected.remove(each);
-        if make_writable_recorded(&[each]) {
+        if make_writable_recorded(&[each]) && regions_writable(each) {
             g.desynced.remove(&each);
         } else {
-            // (Read-only still, and no longer ours to call guarded: recorded,
+            // (Read-only still — or a region of it that the give-back did not
+            // touch is (T043) — and no longer ours to call guarded: recorded,
             // so that its own next fault is this handler's to take, and
             // nothing of the page is left clean above for a copy to trust.)
             g.desynced.insert(each);
@@ -9605,6 +9894,26 @@ mod seams {
         /// that comes back in part, which no bool of [`make_writable`]'s says
         /// ([`arm_partial_give_back`]).
         static PARTIAL: Cell<usize> = const { Cell::new(0) };
+        /// The page whose region the give-back's walk is to read as not ours to
+        /// touch (0: none): the census losing a view's region between the guard
+        /// and the give-back, as run110's block was left — its mapped region
+        /// three pages in, not given back, and the block read-only with no bit
+        /// of ours afterwards (T043, [`super::regions_of`]). One-shot, and only
+        /// the give-back's walk is armed: the walk that asks whether a block
+        /// came back sees the region as it is, which is the proof the call
+        /// sites take ([`arm_region_skipped`]).
+        static SKIPPED: Cell<usize> = const { Cell::new(0) };
+        /// [`super::delta_door`] for one test (`None`: as the switch has it): the
+        /// switch is read once for the process, and the door's two sides are one
+        /// fixture's ([`arm_delta_door`]).
+        static DOOR: Cell<Option<bool>> = const { Cell::new(None) };
+        /// The block a fixture caps the door's resumptions for, and how many are
+        /// left (0, 0: no cap): `(block, left)` ([`arm_door_once`]). A door that
+        /// resumes a store onto a page it did not prove faults again and is
+        /// resumed again — for ever. The cap makes that one resume and no more,
+        /// so the test sees the resume and fails on it, instead of the suite
+        /// waiting on a store that never lands.
+        static DOOR_ONCE: Cell<(usize, u8)> = const { Cell::new((0, 0)) };
         /// Region queries made through `allocation_at`, for the no-query
         /// ordinary give-back regression.
         static QUERIES: Cell<usize> = const { Cell::new(0) };
@@ -9875,6 +10184,58 @@ mod seams {
         false
     }
 
+    /// The region starting at `page` that the give-back's walk is to read as not
+    /// ours to touch — armed for one give-back of a block whose census has lost
+    /// that view's region, as run110's had (T043). It is asked only where the
+    /// walk gives write access back ([`super::regions_of`]'s `give`), one-shot:
+    /// the walk that asks whether the block came back is not armed, and sees the
+    /// region for what it is.
+    pub(super) fn arm_region_skipped(page: usize) {
+        SKIPPED.set(page);
+    }
+
+    /// [`arm_region_skipped`]: whether the region starting at `at` is the one
+    /// armed, one-shot.
+    pub(super) fn region_skipped(at: usize) -> bool {
+        if at != 0 && SKIPPED.get() == at {
+            SKIPPED.set(0);
+            return true;
+        }
+        false
+    }
+
+    /// [`super::delta_door`] for one test: the switch is read once for the
+    /// process, and the door's two sides are one fixture's.
+    pub(super) fn arm_delta_door(on: bool) {
+        DOOR.set(Some(on));
+    }
+
+    /// [`arm_delta_door`]: `None` unless a test armed it.
+    pub(super) fn delta_door_in_test() -> Option<bool> {
+        DOOR.get()
+    }
+
+    /// One resumption of the door for `block`, and none after it: the fixture
+    /// that shows a door resuming a page it did not prove would otherwise fault
+    /// and be resumed for ever (`super::door_may_open`).
+    pub(super) fn arm_door_once(block: usize) {
+        DOOR_ONCE.set((block, 1));
+    }
+
+    /// [`arm_door_once`]: `None` where nothing is armed; `Some(true)` for the
+    /// one resumption it allows, and `Some(false)` for every one after it.
+    pub(super) fn door_may_resume(block: usize) -> Option<bool> {
+        let (armed, left) = DOOR_ONCE.get();
+        if armed == 0 || armed != block {
+            return None;
+        }
+        if left == 0 {
+            return Some(false);
+        }
+        DOOR_ONCE.set((armed, left - 1));
+        Some(true)
+    }
+
     /// `block` as the journal's block, for one test (`0` to disarm).
     pub(super) fn arm_watched(block: usize) {
         WATCHED.set(block);
@@ -9892,6 +10253,9 @@ mod seams {
         WRITE_AT.set(0);
         GIVE_BACK.set((0, 0));
         PARTIAL.set(0);
+        SKIPPED.set(0);
+        DOOR.set(None);
+        DOOR_ONCE.set((0, 0));
         WATCHED.set(0);
         IN_WINDOW.with(|armed| *armed.borrow_mut() = None);
         AFTER_CALL.with(|armed| *armed.borrow_mut() = None);
@@ -10093,6 +10457,31 @@ mod tests {
     impl Drop for PrivatePage {
         fn drop(&mut self) {
             forget_guard_state(self.0 / BLOCK, (self.0 + PAGE).div_ceil(BLOCK));
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// A 64 KiB block of the test's own — private memory, no view and no
+    /// allocation of the title's — freed and forgotten when this goes, as
+    /// [`PrivatePage`] is. The whole block is the test's, so what the region
+    /// walk answers of it is settled by this allocation alone.
+    struct PrivateBlock(usize);
+
+    impl PrivateBlock {
+        fn take() -> PrivateBlock {
+            // SAFETY: a block of our own, freed when this goes.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+            assert_ne!(at, 0);
+            assert_eq!(at % BLOCK, 0, "a block of its own, on the guards' grid");
+            forget_test_range(at, BLOCK);
+            PrivateBlock(at)
+        }
+    }
+
+    impl Drop for PrivateBlock {
+        fn drop(&mut self) {
+            forget_guard_state(self.0 / BLOCK, (self.0 + BLOCK).div_ceil(BLOCK));
             // SAFETY: our allocation.
             unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
         }
@@ -14827,6 +15216,8 @@ mod tests {
             came: Tail::default(),
             offlock: GiveBack::None,
             fallback: GiveBack::None,
+            // (T043's print: a record built by hand never looked at the block.)
+            regions_at: RegionsAt::default(),
         };
         let line = record.line();
         for field in [
@@ -15054,6 +15445,8 @@ mod tests {
             },
             offlock: GiveBack::None,
             fallback: GiveBack::None,
+            // (T043's print: a record built by hand never looked at the block.)
+            regions_at: RegionsAt::default(),
         };
         let line = record.line();
         for word in [
@@ -16267,6 +16660,571 @@ mod tests {
         assert!(!guarded(block, |g| g.covered.contains(block)), "the batch's record is spent");
         assert!(!guarded(block, |g| g.desynced.contains(&block)), "and no refusal was recorded");
         drop(probe);
+    }
+
+    // -----------------------------------------------------------------------
+    // T043 — the give-back that walked past a region, and the Δ-without-record
+    // door.
+    //
+    // run110's decline (`leotux-t017/run110-protect-coalesce-trace.log:15425`)
+    // reads `gate=tail … writable=false … desynced=false marks={known=true
+    // protected=false clean=false …} regions=false/true`: block 0x88d6, whose
+    // mapped region began three pages in — read-only, owned, and nothing of the
+    // guards' saying so. A give-back's one answer said "back" while a region of
+    // the block stayed read-only, and the record of the open that raced a
+    // protection call was cleared on it (`watch.rs:6096`, `:7033`, `:9197`).
+    //
+    // The fixtures below are that block: one view, two (or three) regions, and
+    // the region the give-back does not touch armed as not ours at the give-back
+    // ([`seams::arm_region_skipped`]) — the census losing a view's region
+    // between the guard and the give-back. Nothing but the seam is put together
+    // by hand: the guard, the split, the record and the protection are the
+    // guards' own calls, and the bit and entry a landed call takes with it are
+    // cleared here as that landing leaves them.
+    // -----------------------------------------------------------------------
+
+    /// The block run110 was left with, driven through the guards' calls: a view
+    /// block guarded and clean, read-only over two regions, with the record of
+    /// an open that raced a protection call (`Guards::desynced`) and neither the
+    /// bit nor the entry that call took with it.
+    ///
+    /// The split is the call's landing as the run left it — the region at the
+    /// block's start read-only still, the rest of the block given back by the
+    /// open — and the give-back under test is over the start's region, armed as
+    /// not ours ([`seams::arm_region_skipped`]) so that its own answer is "back"
+    /// while the region stays read-only.
+    ///
+    /// Returns the view (cleanup, however the test ends), the view's base, the
+    /// block, and the page of the region the give-back does not reach — the page
+    /// run110's store faulted on (+0x3a0).
+    fn run110_shape() -> (Views, usize, usize, usize) {
+        let (section, view) = one_view_one_shard(BLOCK);
+        let views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        // A copy takes the block: read-only by our hand, guarded and clean.
+        assert_eq!(guard(view, view + BLOCK), Some(vec![view / PAGE]), "the block's page, written");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "nothing written since");
+        assert_eq!(protection_of(view), PAGE_READONLY, "read-only by our hand");
+        assert!(guarded(block, |g| g.protected.contains(block) && g.clean.contains(block)));
+        // The landing: the open gave the block's tail back, the region at the
+        // block's start read-only still. One call over the tail's half is what
+        // leaves the block two regions — the shape run110's block had, its
+        // mapped region three pages in.
+        let mut old = 0;
+        // SAFETY: a view of ours; only the tail's protection changes.
+        assert_ne!(
+            unsafe { VirtualProtect((view + 8 * KERNEL_PAGE) as *const _, 8 * KERNEL_PAGE, PAGE_READWRITE, &mut old) },
+            0,
+            "the block split in two regions"
+        );
+        assert_eq!(protection_of(view), PAGE_READONLY, "the region the write comes at, read-only");
+        assert_eq!(protection_of(view + 8 * KERNEL_PAGE), PAGE_READWRITE, "the rest, given back");
+        // (The bit, the entry and the cleanliness the landed call left: gone
+        // with the open that made them, as `window_left_read_only` leaves them.
+        // The record the open makes while the call is over the block
+        // (`open`'s `fault == Some(block) && IN_FLIGHT`) is made here rather
+        // than by a second thread's store: the give-back's answer is what this
+        // fixture is of, not the fault that wrote the record.)
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+            g.clean.remove(block);
+            g.opened.remove(&block);
+            g.desynced.insert(block);
+        }
+        PROTECTED.clear(block);
+        PUBLISHED.clear(block);
+        // (The premises: read-only, owned, a record, and nothing else of ours.)
+        assert!(!PROTECTED.all(block, block + 1), "the premise: no bit of ours");
+        assert!(guarded(block, |g| !g.protected.contains(block) && g.desynced.contains(&block)));
+        let regions = regions_of(block, false);
+        assert!(
+            regions.any && !regions.all,
+            "the premise: an owned region of the block is read-only — run110's `regions=false/true`"
+        );
+        (views, view, block, view)
+    }
+
+    /// T043 (1), the give-back must prove the page before it gives up the record.
+    ///
+    /// A give-back that answers "back" for a block while one of its regions
+    /// stayed read-only — the walk did not touch it — must not clear the record
+    /// of the open that raced the call: what the give-back did not prove is a
+    /// block read-only with nothing saying so, and the next store onto it is
+    /// declined with no way back (run110). Kept, the record is the block's
+    /// provenance, and the next write is the existing fallback's — the block
+    /// read-only by our hand at every region again, as a landed call leaves it,
+    /// and the fallback opening it on the record: `PAGE_READWRITE`.
+    #[test]
+    fn a_give_back_that_gave_back_one_region_and_not_the_other_keeps_the_record() {
+        let _seams = seams::armed();
+        let (views, view, block, region) = run110_shape();
+        seams::arm_region_skipped(region);
+        let gave_back = open_every_view(block);
+        // (The state, read out of the lock before anything asserts on it: a
+        // failing assertion must not poison a shard's lock for the suite.)
+        let (recorded, protected, clean) =
+            guarded(block, |g| (g.desynced.contains(&block), g.protected.contains(block), g.clean.contains(block)));
+        assert_eq!(
+            protection_of(region + 0x3a0),
+            PAGE_READONLY,
+            "the premise: the region the give-back did not touch is read-only still"
+        );
+        assert!(
+            recorded,
+            "the give-back answered `back` for the block ({block:#x}) and the record of the open that raced the call \
+             was cleared on that one answer, while the region at {region:#x} it did not touch is read-only still: the \
+             next store there is declined with no bit, entry or record (T043, run110)"
+        );
+        assert!(
+            !gave_back,
+            "the all-view open said every view came back while a region of the block ({region:#x}) is read-only still"
+        );
+        assert!(!protected && !clean, "the record is the whole of what of ours the block has");
+        // The next write, with the block read-only by our hand at every region
+        // again — the call's landing, which is where run110's fatal store came
+        // from: the existing fallback opens the block on the record the give-back
+        // kept, and the store goes on.
+        assert!(set_read_only(block, block + 1), "read-only again, over both regions");
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+            g.clean.remove(block);
+        }
+        PROTECTED.clear(block);
+        PUBLISHED.clear(block);
+        if !protect_fallback() {
+            eprintln!("VICTORY_PROTECT_FALLBACK=0: the fallback this test's second half is of is off");
+            drop(views);
+            return;
+        }
+        forget_terminal();
+        let at = region + 0x3a0;
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view; the guards' fallback opens the block on the record.
+        unsafe { (at as *mut u32).write(0x0430_0001) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(
+            declined, 0,
+            "the write at {at:#x} was declined: the block a give-back did not prove is read-only with the record the \
+             give-back kept, and the fallback did not take it (T043)"
+        );
+        assert_eq!(protection_of(at), PAGE_READWRITE, "the store's page is writable, by the guards' own fallback");
+        assert_eq!(terminals_in_test(), 0, "a store the guards took is no decline");
+        assert!(
+            !guarded(block, |g| g.desynced.contains(&block)),
+            "the record the fallback opened the block on is given up"
+        );
+        drop(views);
+    }
+
+    /// T043 (2), the fixture is run110's: with the proof removed it reproduces
+    /// the record the run died on — `gate=tail … desynced=false … regions=false/true`,
+    /// a page read-only, owned, and nothing of the guards' saying so. The test is
+    /// the exclusion of that line, and its failure prints the line it excluded.
+    #[test]
+    fn the_block_a_give_back_did_not_prove_is_not_declined_as_run110s_was() {
+        let _seams = seams::armed();
+        let (views, view, _block, region) = run110_shape();
+        seams::arm_region_skipped(region);
+        let _ = open_every_view(_block);
+        forget_terminal();
+        let at = region + 0x3a0;
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x0430_0002) };
+        let record = terminal_in_test();
+        let declined = probe.declined();
+        drop(probe);
+        assert!(
+            record.is_none() || record.is_some_and(|terminal| terminal.marks.desynced),
+            "the store at {at:#x} was declined (declined={declined}) with nothing of the guards' saying why: the \
+             fixture reproduced run110's record — {}",
+            record.map_or_else(|| "no record at all".to_owned(), |terminal| terminal.line())
+        );
+        drop(views);
+    }
+
+    /// A block read-only by our hand with no bit, entry, covered fault, claim,
+    /// clean note or record — a Δ without a record — over three regions, the page
+    /// the write lands in the first. `read_write_pages` are the pages left
+    /// writable, so the block is the shape run110's was: a region read-only, a
+    /// region of the title's own beside it, and the write coming at the first.
+    ///
+    /// Returns the view (cleanup, however the test ends), the view's base, and
+    /// the address the write is made at.
+    fn delta_without_record(read_write_pages: &[usize]) -> (Views, usize, usize) {
+        let (section, view) = one_view_one_shard(BLOCK);
+        let views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        assert_eq!(guard(view, view + BLOCK), Some(vec![view / PAGE]), "the block's page, written");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "nothing written since");
+        let mut old = 0;
+        for &page in read_write_pages {
+            // SAFETY: a view of ours; only these pages' protection changes.
+            assert_ne!(
+                unsafe { VirtualProtect((view + page * KERNEL_PAGE) as *const _, KERNEL_PAGE, PAGE_READWRITE, &mut old) },
+                0,
+                "the block split at page {page}"
+            );
+        }
+        // (What a landed call and the open that raced it leave: the block
+        // read-only with nothing of the guards' over it at all.)
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+            g.clean.remove(block);
+            g.opened.remove(&block);
+            g.desynced.remove(&block);
+        }
+        PROTECTED.clear(block);
+        PUBLISHED.clear(block);
+        // (The premises the door's predicate is written against, asserted before
+        // the store: a failing fixture must fail here and not at the door.)
+        let at = view + 0x3a0;
+        assert!(!writable(at), "the premise: the page the write comes at is read-only");
+        assert!(!PROTECTED.all(block, block + 1), "the premise: no bit of ours");
+        assert!(guarded(block, |g| {
+            !g.protected.contains(block)
+                && !g.clean.contains(block)
+                && !g.covered.contains(block)
+                && !g.desynced.contains(&block)
+                && !g.foreign.contains(&block)
+                && !g.left_alone(block)
+        }));
+        assert!(!IN_FLIGHT.any(block, block + 1), "the premise: no protection call is over the block");
+        assert!(elsewhere(block * BLOCK, BLOCK).is_empty(), "the premise: one view of these bytes");
+        assert!(regions_of(block, false).any, "the premise: the region walk owns a region of the block");
+        (views, view, at)
+    }
+
+    /// The `regions_at=` words the record must carry for `block`, built from the
+    /// query itself: `base+size/protect/allocation`, one a region, at most
+    /// three — a block with a fourth ends the list with `,more`. A test builds
+    /// it here rather than reading it from the record, so the format is pinned
+    /// independently of the print.
+    fn regions_at_want(block: usize) -> String {
+        use std::mem::size_of_val;
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
+        let mut at = start;
+        let mut parts: Vec<String> = Vec::new();
+        let mut more = false;
+        while at < end {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            assert_ne!(unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) }, 0, "a region of the block");
+            let base = info.BaseAddress as usize;
+            let region_end = base.saturating_add(info.RegionSize).min(end);
+            assert!(region_end > at, "a region that advances the walk");
+            if parts.len() == 3 {
+                more = true;
+                break;
+            }
+            parts.push(format!("{base:#x}+{:#x}/{:#x}/{:#x}", region_end - at, info.Protect, info.AllocationBase as usize));
+            at = region_end;
+        }
+        format!("regions_at={}{}", parts.join(","), if more { ",more" } else { "" })
+    }
+
+    /// T043 (3), the door off — the switch's default, and the fail-closed answer.
+    /// A Δ without a record is declined at the tail exactly as it is today, and
+    /// the record now says which region of the block stayed read-only and whose
+    /// it is: the question run110's record could not answer.
+    #[test]
+    fn the_door_off_declines_the_delta_at_the_tail_and_names_the_blocks_regions() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let before = door_resumed_in_test();
+        let (views, view, at) = delta_without_record(&[1]);
+        // (Armed after the fixture: `one_view_one_shard` disarms the seams.)
+        seams::arm_delta_door(false);
+        let block = view / BLOCK;
+        // (Asked before the store: the probe below opens the page the write
+        // faults on, and the record names the block as the decline found it.)
+        let want = regions_at_want(block);
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x0430_0003) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(
+            declined, 1,
+            "the write at {at:#x} was resumed with the door off: nothing of the guards' proves the block"
+        );
+        let record = terminal_in_test().expect("a declined write leaves its record");
+        let line = record.line();
+        assert_eq!(record.gate, Gate::Tail, "the Δ without a record is the tail's decline, as today");
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        assert!(!record.marks.desynced, "the premise: no record of an open says why the page is read-only");
+        assert!(
+            record.regions_any && !record.regions_all,
+            "an owned region of the block is read-only still: the give-back that did not come"
+        );
+        assert_eq!(door_resumed_in_test(), before, "the door was not leaned on: it is off");
+        assert!(
+            line.contains(&want),
+            "the record must name each region of the block as `{want}` — base+size/protect/allocation, so a run says \
+             which one stayed read-only and whose it is (T043): {line}"
+        );
+        drop(views);
+    }
+
+    /// T043 (4), the door on: the same Δ is opened through the existing all-view
+    /// open and the store resumes — counted once, and the block it opened is not
+    /// another's and not one the guards are to leave alone.
+    #[test]
+    fn the_door_on_resumes_the_delta_and_counts_it_once() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let before = door_resumed_in_test();
+        let (views, view, at) = delta_without_record(&[1]);
+        // (Armed after the fixture: `one_view_one_shard` disarms the seams.)
+        seams::arm_delta_door(true);
+        let block = view / BLOCK;
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the door's all-view open.
+        unsafe { (at as *mut u32).write(0x0430_0004) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(declined, 0, "the door did not open the Δ: the store at {at:#x} was declined with the door on");
+        assert_eq!(protection_of(at), PAGE_READWRITE, "the page the store landed on is writable");
+        assert_eq!(door_resumed_in_test(), before + 1, "the door's resumption is counted once");
+        assert!(terminal_in_test().is_none(), "a store the door resumed is no decline and carries no record");
+        let (foreign, left_alone, protected) =
+            guarded(block, |g| (g.foreign.contains(&block), g.left_alone(block), g.protected.contains(block)));
+        assert!(!foreign && !left_alone, "the door opened a block of another's, or one the guards are to leave alone");
+        assert!(!protected, "a block the door opened is out of the guards' set until the next asking");
+        drop(views);
+    }
+
+    /// T043 (4), the door's negative: a page read-only that is nothing of the
+    /// walk's — a block of private memory, no view and no allocation of the
+    /// title's — still declines, once, with the door on.
+    #[test]
+    fn the_door_refuses_a_page_that_is_not_ours() {
+        let _seams = seams::armed();
+        seams::arm_delta_door(true);
+        forget_terminal();
+        let before = door_resumed_in_test();
+        let block_page = PrivateBlock::take();
+        let at = block_page.0;
+        let mut old = 0;
+        // SAFETY: our page; only its protection changes.
+        assert_ne!(unsafe { VirtualProtect(at as *const _, BLOCK, PAGE_READONLY, &mut old) }, 0);
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: read-only");
+        assert!(
+            !regions_of(at / BLOCK, false).any,
+            "the premise: the walk owns nothing of the block"
+        );
+        let probe = DecliningProbe::arm(at, at + PAGE);
+        // SAFETY: our page, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x0430_0005) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(
+            declined, 1,
+            "the door resumed a store onto a page nothing of the guards' owns: a page read-only for a reason of its own"
+        );
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        assert_eq!(door_resumed_in_test(), before, "the door was not leaned on: the block is not its to open");
+        // (And it did not even try the block: `open_every_view` on a block
+        // nothing of the walk's owns records a `desynced` on the way out — a
+        // record of the guards' for memory that is nobody's — so the ownership
+        // clause is what keeps the door off it, not the open's refusal.)
+        let block = at / BLOCK;
+        let record = terminal_in_test().expect("a declined write leaves its record");
+        assert!(
+            !record.marks.desynced,
+            "the door reached a block nothing of the guards' owns: its record says `desynced`, and the next asking \
+             would take that memory for the guards'"
+        );
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "and the shard carries the record");
+    }
+
+    /// T043 (5), the record's per-region print: `base+size/protect/allocation`
+    /// for each region of the block, and a block with a fourth region ends the
+    /// list with `,more` — the line stays bounded, and it answers which region
+    /// stayed read-only and who owns it.
+    #[test]
+    fn a_terminal_record_names_the_blocks_regions_one_to_three() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let (views, view, at) = delta_without_record(&[1]);
+        // (Armed after the fixture: `one_view_one_shard` disarms the seams.)
+        seams::arm_delta_door(false);
+        let block = view / BLOCK;
+        let want = regions_at_want(block);
+        assert_eq!(
+            want.matches(',').count() + 1,
+            3,
+            "the fixture's block is three regions — the bound this half pins: {want}"
+        );
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x0430_0006) };
+        let record = terminal_in_test();
+        drop(probe);
+        let record = record.expect("the Δ-without-record write leaves the record of its decline");
+        let line = record.line();
+        assert!(
+            line.contains(&want),
+            "the record must name the block's regions as `{want}` — base+size/protect/allocation, one a region (T043): {line}"
+        );
+        drop(views);
+        // (A fourth region is not read out: the list ends with `,more`.)
+        forget_terminal();
+        let (views, view, at) = delta_without_record(&[1, 3]);
+        // (Armed after the fixture: `one_view_one_shard` disarms the seams.)
+        seams::arm_delta_door(false);
+        let block = view / BLOCK;
+        let want = regions_at_want(block);
+        assert!(want.ends_with(",more"), "four regions must end the list with `,more`: {want}");
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x0430_0007) };
+        let record = terminal_in_test();
+        drop(probe);
+        let record = record.expect("the Δ-without-record write leaves the record of its decline");
+        let line = record.line();
+        assert!(
+            line.contains(&want),
+            "the record must bound the block's regions at three and say `,more` for a fourth, as `{want}` (T043): {line}"
+        );
+        drop(views);
+    }
+
+    /// T043 (7): the door's predicate is asked of the block, the page is what
+    /// decides. A block with a region the walk owns beside a read-only region
+    /// that is not ours — ownership at the block, the page nothing of ours — is
+    /// admitted by `delta_without_record`, and `open_every_view` gives back the
+    /// regions it owns and says every view came back. So the door must ask the
+    /// page again after the open: resuming on the open's answer alone faults the
+    /// same page for ever, and it would be the one resume in the handler that
+    /// does not check the page. run110's block, one region further out.
+    ///
+    /// The block is private memory: pages 0..8 the census's (a view's, as far as
+    /// the walk can tell — the walk's ownership is the census's, and the census
+    /// can be wrong, which is run110's shape), pages 8..16 read-only and no
+    /// view's, the write coming at the second.
+    ///
+    /// The door's resumptions are capped at one for the block
+    /// ([`seams::arm_door_once`]): without the cap this fixture faults and is
+    /// resumed for ever, and a suite that waits is no measurement.
+    #[test]
+    fn the_door_does_not_resume_a_page_that_is_not_the_walks() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let before = door_resumed_in_test();
+        let block_page = PrivateBlock::take();
+        let view = block_page.0;
+        let block = view / BLOCK;
+        let at = view + 8 * KERNEL_PAGE + 0x3a0;
+        let mut old = 0;
+        // SAFETY: our block; only the second half's protection changes.
+        assert_ne!(
+            unsafe { VirtualProtect((view + 8 * KERNEL_PAGE) as *const _, 8 * KERNEL_PAGE, PAGE_READONLY, &mut old) },
+            0,
+            "the block split: the page the write comes at read-only"
+        );
+        crate::inplace::title_memory_view(view, 8 * KERNEL_PAGE, 0x7465_7374, 0);
+        // (The premises: the page is read-only and nothing of the guards' says
+        // anything of the block; a region of it is the walk's.)
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: read-only");
+        assert!(!writable(at), "the premise: not writable");
+        assert!(regions_of(block, false).any, "the premise: a region of the block is the walk's");
+        assert!(guarded(block, |g| {
+            !g.protected.contains(block) && !g.clean.contains(block) && !g.desynced.contains(&block)
+        }));
+        // (The door on, and its resumptions capped: a door that resumed would
+        // fault again and be resumed again, and the test must fail, not wait.)
+        seams::arm_delta_door(true);
+        seams::arm_door_once(block);
+        let probe = DecliningProbe::arm(at, at + KERNEL_PAGE);
+        // SAFETY: our page, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x0430_0008) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(
+            declined, 1,
+            "the write at {at:#x} was not declined: the door resumed a store onto a page nothing of the guards' owns"
+        );
+        assert_eq!(
+            door_resumed_in_test(),
+            before,
+            "the door resumed a store onto a page its open did not make writable: the one resume in the handler \
+             that does not ask the page, and a fault for ever in a run with VICTORY_GUARD_DELTA_DOOR=1"
+        );
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        let record = terminal_in_test().expect("a declined write leaves its record");
+        assert_eq!(record.gate, Gate::Tail, "the page nothing of ours is the tail's decline");
+        assert!(
+            record.marks.desynced,
+            "the block the door could not open is not recorded: the next store there is declined with nothing saying why"
+        );
+    }
+
+    /// T043 (8): the off-lock rescue must prove the page too. A block read-only
+    /// by our hand with the bit still set and the entry a landed call took away
+    /// — the window's state — whose give-back comes back for the region it owns
+    /// and not for the one the write comes at: `make_writable` answers true, the
+    /// page stays read-only, and the store must not be resumed. The record it
+    /// leaves is the block's only provenance, and `offlock=refused` is the word
+    /// this return says it by.
+    #[test]
+    fn the_off_lock_rescue_keeps_the_record_when_the_give_back_does_not_prove_the_page() {
+        let _seams = seams::armed();
+        if !protect_off_lock() {
+            eprintln!("VICTORY_PROTECT_OFFLOCK=0: the branch this test is of is off");
+            return;
+        }
+        let (section, view) = one_view_one_shard(BLOCK);
+        let views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        // A copy takes the block: read-only by our hand, guarded and clean.
+        assert_eq!(guard(view, view + BLOCK), Some(vec![view / PAGE]), "the block's page, written");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "nothing written since");
+        // The landing: the region at the block's start read-only still, the tail
+        // given back — and the entry gone, the bit still set, as the window
+        // leaves them.
+        let mut old = 0;
+        // SAFETY: a view of ours; only the tail's protection changes.
+        assert_ne!(
+            unsafe { VirtualProtect((view + 8 * KERNEL_PAGE) as *const _, 8 * KERNEL_PAGE, PAGE_READWRITE, &mut old) },
+            0,
+            "the block split in two regions"
+        );
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+        }
+        assert!(PROTECTED.any(block, block + 1), "the premise: the bit is set");
+        assert!(guarded(block, |g| !g.protected.contains(block)), "the premise: no entry");
+        assert_eq!(protection_of(view), PAGE_READONLY, "the premise: the page is read-only");
+        // (The give-back's walk reads the start's region as not ours, so it gives
+        // back nothing of it and answers `back` while the page stays read-only.)
+        seams::arm_region_skipped(view);
+        forget_terminal();
+        let at = view + 0x3a0;
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x0430_0009) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(declined, 1, "the write at {at:#x} was not declined: the rescue resumed onto a page it did not prove");
+        let record = terminal_in_test().expect("a declined write leaves its record");
+        assert_eq!(
+            record.offlock,
+            GiveBack::Refused,
+            "the off-lock rescue resumed a store onto a page its give-back did not prove, and the record does not say so"
+        );
+        assert!(
+            record.marks.desynced,
+            "the block the rescue could not prove is not recorded: the next store there is declined with nothing saying why"
+        );
+        assert!(guarded(block, |g| g.desynced.contains(&block)), "and the shard carries the record");
     }
 }
 
