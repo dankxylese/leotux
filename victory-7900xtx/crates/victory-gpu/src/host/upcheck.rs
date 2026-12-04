@@ -5544,4 +5544,62 @@ mod tests {
         let line = spans_line(&l, tally.spans());
         assert!(line.contains("0x10000fffc+8B 2w 2pc CARD-ONLY/never-sent copy 0x100001234"), "{line}");
     }
+
+    /// The **start** of the anchor epoch: a send made before the anchor is not
+    /// evidence for the anchor join (§4.5), however long the run goes on. The
+    /// look epoch has no say here — a send that old is `never-sent` for both
+    /// joins at the first look past the anchor — so what the assertion pins is
+    /// the one call that makes the epoch start there, `Knowns::clear_anchor` in
+    /// [`Look::end`]. Delete it and the anchor line prints the pre-anchor send
+    /// (`fails CARD-ONLY 4/0/0`) where `0/0/4` is required, while both totals
+    /// still close: only the token says so.
+    #[test]
+    fn anchor_join_send_axis_starts_at_the_anchor() {
+        // A send before the first look, of the whole piece: in the look epoch at
+        // frame 100, and — if the anchor's epoch were never started — in the
+        // anchor's from frame 200.
+        let mut ledgers = Ledgers::new();
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 16)])], |_| true);
+        let mut first = ledgers.begin(100, 1);
+        first.origin(7, 0x1_0000_0000);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        // The burst: the anchor map is this look's, and its end is where the
+        // anchor epoch starts (§4.5).
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        assert!(burst.anchor(), "the first look past the jump is the anchor");
+        burst.origin(7, 0x1_0000_0000);
+        burst.piece(looked(7, 0, 16), &[card_only(); 4]);
+        burst.end(true);
+        // The first look past the anchor answers both joins over the same four
+        // words, and neither may read the send that pre-dates it.
+        let mut accept = ledgers.begin(300, 1 + ANCHOR_JUMP);
+        accept.origin(7, 0x1_0000_0000);
+        accept.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r = accept.end(true);
+        assert_eq!(r.cells.len(), 2, "both joins answer: {:?}", r.cells);
+        assert!(
+            r.cells[0].starts_with(
+                "up-copy cells at rest, since frame 200 (previous join; cell at this look, send since frame 200): "
+            ),
+            "{}",
+            r.cells[0]
+        );
+        assert!(
+            r.cells[1].starts_with(
+                "up-copy cells at rest, since frame 200 (anchor join; cell at this look, send since frame 200): "
+            ),
+            "{}",
+            r.cells[1]
+        );
+        assert!(r.cells[0].contains("fails CARD-ONLY 0/0/4"), "no send in the previous join's interval: {}", r.cells[0]);
+        // The assertion the missing `clear_anchor` dies on: a whole send before
+        // the anchor is not evidence for it, so the anchor line reads
+        // `never-sent` like the previous one — not the `4/0/0` it would inherit.
+        assert!(r.cells[1].contains("fails CARD-ONLY 0/0/4"), "a send before the anchor is not the anchor's: {}", r.cells[1]);
+        assert!(!r.cells[1].contains("fails CARD-ONLY 4/0/0"), "not the send that pre-dates the anchor: {}", r.cells[1]);
+        for line in &r.cells {
+            assert!(line.contains("closes yes"), "both matrices close on the same words: {line}");
+        }
+    }
 }
