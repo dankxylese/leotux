@@ -756,7 +756,7 @@ pub(crate) mod instrument {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum PendingCause {
         Dirty,
-        SentHow,
+        Sent,
     }
 
     impl PendingCause {

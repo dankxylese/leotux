@@ -590,7 +590,13 @@ ambiguous glob.**
   (§11.6), not just `upcheck`'s own definitions, and `SentHow` is the only name
   the instrument yields.
 
-`PendingCause::Sent` is a variant of its own enum and is untouched.
+**`PendingCause::Sent` is a variant of its own enum and is untouched — but the
+first attempt at this rename moved its *declaration*.** The variant is a bare
+identifier inside `enum PendingCause { Dirty, Sent }`, so a token rename over the
+file rewrote it to `SentHow` while every use (`PendingCause::Sent`) was protected:
+the enum declared a variant nobody named. Restored at `:759`; the sweep below is
+why it cannot happen again. **A type rename must not be a token rename**: a
+variant is only ever reached as `Enum::Variant`, and the enum body is not that.
 
 ### 11.2 What is deliberately not wired yet
 
@@ -657,7 +663,7 @@ the trichotomy, the offset, the fate order).
 The `min - frame` mutation is the estimator's own correction; a median instead of
 a minimum (`let min = m[m.len() / 2];`) is killed by the same assertion.
 
-### 11.5 The namespace sweep (and why `Sent` was missed)
+### 11.5 The namespace and variant sweeps (and why `Sent` was missed)
 
 The first sweep compared the instrument's names with `upcheck`'s own top-level
 definitions, and with `host`'s top-level definitions — which is why `Taken` and
@@ -682,6 +688,29 @@ Names checked: `Cell`, `SentHow`, `Taken`, `PendingCause`, `Standing`, `Sample`,
 in `host`'s and `upcheck`'s namespaces after the three renames. The rule this
 leaves: **check the parent's namespace, not just the module's own** — a re-export
 into a module that globs its parent is a collision waiting for the next name.
+
+And the second sweep, over **variant names**, after the first rename left
+`PendingCause` declaring `SentHow` while four uses said `Sent`: every
+`Enum::Variant` in `upcheck.rs` and `faultbook.rs` was checked against its enum's
+declaration, and every declared variant checked for a use.
+
+| enum | declared = used |
+|---|---|
+| `Cell` | CardOnly, CpuOnly, Neither |
+| `SentHow` | Whole, Part, Never |
+| `Taken` | Taken, NeverTaken |
+| `PendingCause` | Dirty, **Sent** |
+| `Standing` | NoCardSide, Pending, Unmapped, Same, TitleMoved, In |
+| `Join` | Previous, Anchor |
+| `Fate` | the ten, in order |
+| `Basis` | Own, Drained |
+| `Verdict` | Fail, Inconclusive, Pass |
+| `Onset` (`faultbook`) | Covered, ArmingFrame, Uncovered |
+
+No use names an undeclared variant and no declaration is unreachable. The rule
+this leaves beside the type one: **a type rename is not a token rename** — the
+variants inside the enum body are bare identifiers, and only `Type::Variant` is a
+use.
 
 ### 11.6 Test lines at this head
 
