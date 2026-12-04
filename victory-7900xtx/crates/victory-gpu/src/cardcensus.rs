@@ -1028,8 +1028,8 @@ fn class_list(counts: &[u64; CLASSES]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MASK_PIECES, Stage, WHY, Why, declaration, drained, key, mask, pending, pieces_of, planned,
-        take, why,
+        MASK_PIECES, Stage, WHY, Why, declaration, drained, in_copy, key, mask, pending, pieces_of,
+        planned, take, why,
     };
     use std::sync::{Mutex, MutexGuard};
     use victory_shader::emit::store::StoreClass as Class;
@@ -3028,6 +3028,45 @@ mod tests {
                 ));
             }
         }
+        // The guard: the call stands in an `if` whose condition is an `in_copy`
+        // of the loop's own extent against the copy's span. That arithmetic —
+        // `from >= start && to <= start + len && to >= from` — is pinned on
+        // numbers (`a_declaration_is_in_the_copy_only_when_its_whole_extent_is`);
+        // here only the shape is read, so a guard whose operators are wrong
+        // cannot hide behind a condition that merely names the right fields.
+        let pairs = braces(&code(text));
+        let (open, _) = innermost(&pairs, site.at)
+            .ok_or_else(|| format!("host.rs:{at}: the mask call stands in no block"))?;
+        let header = &text[site.loop_body.0..open];
+        let at_if = *occurrences(header, "if ").last().ok_or_else(|| {
+            format!(
+                "host.rs:{at}: the mask is called unconditionally: an extent outside the copy would refuse the copy's whole pair"
+            )
+        })?;
+        let condition = &header[at_if..];
+        let (start, end) = &site.extent;
+        if !condition.contains("in_copy(") || condition.contains("!in_copy(") {
+            return Err(format!(
+                "host.rs:{at}: the guard's condition is {:?}: the call must stand in `if in_copy({start}, {end}, …)`, whose arithmetic is pinned numerically — an inline comparison here is a contract no fixture can read, and `!in_copy` is the refusal read backwards",
+                condition.trim()
+            ));
+        }
+        for needed in [start.as_str(), end.as_str()] {
+            if !mentions(condition, needed) {
+                return Err(format!(
+                    "host.rs:{at}: the guard's condition is {:?}: it must bound the declaration's own extent (`{start}`, `{end}`), not something else",
+                    condition.trim()
+                ));
+            }
+        }
+        if !(condition.contains("shadow.span()")
+            || (condition.contains("copy_start") && condition.contains("copy_len")))
+        {
+            return Err(format!(
+                "host.rs:{at}: the guard's condition is {:?}: it must bound the extent by the copy's own span (`shadow.span()`, or its `copy_start` and `copy_len`), so an extent past the copy is skipped rather than refused",
+                condition.trim()
+            ));
+        }
         Ok(site)
     }
 
@@ -3189,36 +3228,14 @@ mod tests {
             copy.contains("(mask refused: a declaration lies outside the copy)"),
             "{copy}"
         );
-        // The guard: the call stands inside a condition that bounds the
-        // declaration's own extent by the copy's. Without it an extent past the
-        // copy reaches `mask`, which refuses the copy whole (`?`) for a
-        // declaration that names none of its pieces.
+        // The guard — that the call stands under an `in_copy` of the loop's own
+        // extent against the copy's span, and is not made unconditionally — is
+        // `check_pre_join_mask`'s, asserted there for this and every other
+        // fixture of it; its arithmetic is pinned on numbers in
+        // `a_declaration_is_in_the_copy_only_when_its_whole_extent_is`.
         const HOST: &str = include_str!("host.rs");
-        let site = check_pre_join_mask(HOST)
+        check_pre_join_mask(HOST)
             .unwrap_or_else(|why| panic!("an extent outside the copy is not guarded: {why}"));
-        let pairs = braces(&code(HOST));
-        let (open, _) = innermost(&pairs, site.at).expect("the mask call stands in a block");
-        let header = &HOST[site.loop_body.0..open];
-        let at_if = *occurrences(header, "if ").last().unwrap_or_else(|| {
-            panic!(
-                "host.rs:{}: the mask is called unconditionally: an extent outside the copy would refuse the copy's whole pair",
-                line_of(HOST, site.at)
-            )
-        });
-        let condition = &header[at_if..];
-        let (start, end) = &site.extent;
-        assert!(
-            mentions(condition, start) && mentions(condition, end),
-            "host.rs:{}: the guard's condition is {:?}: it must bound the declaration's own extent (`{start}`, `{end}`), not something else",
-            line_of(HOST, site.at),
-            condition.trim()
-        );
-        assert!(
-            condition.contains("copy_start") && condition.contains("copy_len"),
-            "host.rs:{}: the guard's condition is {:?}: it must bound the extent by the copy's end (`copy_start + copy_len`), so an extent past the copy is skipped rather than refused",
-            line_of(HOST, site.at),
-            condition.trim()
-        );
     }
 
     #[test]
@@ -3315,5 +3332,57 @@ mod tests {
             line_of(HOST, site.at),
             site.args[3]
         );
+    }
+
+    #[test]
+    fn a_declaration_is_in_the_copy_only_when_its_whole_extent_is() {
+        // The guard the host's mask call stands under, pinned on numbers rather
+        // than on the text of a condition: `*end <= …` → `*end < …` (or
+        // `*start >= …` → `*start > …`) survived every test, and either drops
+        // the whole-copy declaration — the shape the denominator rests on, so a
+        // whole-copy classless declaration skipped beside an inside dword one
+        // would print 100 % where the honest pair is 0 %. The arithmetic has one
+        // home, `in_copy`, for that reason.
+        //
+        // A copy off the grid but ending on a piece boundary (0x38000..0x50000),
+        // and a second whose end lands mid-piece (..0x4ffff).
+        const SPAN: (u64, u64) = (0x3_8000, 0x1_8000);
+        let (start, end) = (SPAN.0, SPAN.0 + SPAN.1);
+        for (from, to, inside) in [
+            // The whole copy, and the copy's first and last bytes.
+            (start, end, true),
+            (start, start + 0x1000, true),
+            (start + 0x1000, end, true),
+            (start + 0x1000, start + 0x7000, true),
+            // Zero-length extents name no piece, and are inside it.
+            (start, start, true),
+            (end, end, true),
+            (start + 0x1000, start + 0x1000, true),
+            // One byte before its start; a whole copy's worth from before it.
+            (start - 1, start + 1, false),
+            (start - 0x1000, end, false),
+            // One byte past its end; an extent that overshoots it.
+            (start, end + 1, false),
+            (start + 0x1000, end + 1, false),
+            // Reversed; and empty, but past the end.
+            (start + 0x2000, start + 0x1000, false),
+            (end + 1, end + 1, false),
+        ] {
+            assert_eq!(
+                in_copy(from, to, SPAN),
+                inside,
+                "{from:#x}..{to:#x} in {:#x}+{:#x}",
+                SPAN.0,
+                SPAN.1
+            );
+        }
+        // A copy whose own end is not on the mask's grid: a declaration ending
+        // there is inside and one byte further is not, so the guard cannot be
+        // fooled by rounding the extent up to a piece.
+        const ODD: (u64, u64) = (0x3_8000, 0x1_7fff);
+        let odd_end = ODD.0 + ODD.1;
+        assert_eq!(odd_end % 0x1_0000, 0xffff, "the copy's end is mid-piece");
+        assert!(in_copy(ODD.0, odd_end, ODD));
+        assert!(!in_copy(ODD.0, odd_end + 1, ODD));
     }
 }
