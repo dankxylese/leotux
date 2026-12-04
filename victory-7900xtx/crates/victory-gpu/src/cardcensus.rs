@@ -550,6 +550,27 @@ pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: S
     declared.stages |= pipeline_stage.bit();
 }
 
+/// Whether a declaration's extent `[from, to)` lies wholly in the copy `span`
+/// `(start, len)` — the guard the host's pre-join [`mask`] call stands under.
+///
+/// Wholly inside is `from >= start && to <= start + len && to >= from`: a
+/// declaration that ends exactly at the copy's end is inside (a whole-copy
+/// view, and the shape most of a copy's denominator rests on), `to == from` is
+/// inside and names no piece, and a reversed or partly-outside extent is not.
+/// The subtraction the caller makes next — `from - start` — is safe because
+/// `from >= start` is decided here.
+///
+/// The guard is this function rather than the inline chain it replaced so the
+/// arithmetic has one home and a numeric test
+/// (`a_declaration_is_in_the_copy_only_when_its_whole_extent_is`, in this
+/// module's tests): a condition written in `host.rs` can only be read as text,
+/// and `<=` → `<` there survived every test — dropping the whole-copy
+/// declaration, and with it most of a copy's denominator.
+pub(crate) fn in_copy(from: u64, to: u64, span: (u64, u64)) -> bool {
+    let (start, len) = span;
+    from >= start && to <= start + len && to >= from
+}
+
 /// One declaration's extent against the copy: the pieces `[from, to)` of the
 /// copy's own grid it touches, `from` and `to` byte offsets from the copy's
 /// start, and the class and stage that decide what those pieces may ever be.

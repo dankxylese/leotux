@@ -5383,11 +5383,10 @@ impl Host {
                 // the copy's start — never the compare's clamped span, which
                 // would move pieces between the pair's two halves — and only
                 // when they lie in the copy: a refusal would void the copy's
-                // pair for a declaration that names none of its pieces.
-                if *start >= copy_start as usize
-                    && *end <= (copy_start + copy_len) as usize
-                    && *end >= *start
-                {
+                // pair for a declaration that names none of its pieces. The
+                // test for that is `in_copy`'s, so its arithmetic is pinned on
+                // numbers rather than read as the text of a condition here.
+                if crate::cardcensus::in_copy(*start as u64, *end as u64, shadow.span()) {
                     crate::cardcensus::mask(
                         shadow.span(),
                         (*start - copy_start as usize) as u64,
