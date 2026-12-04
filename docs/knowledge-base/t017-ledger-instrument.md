@@ -471,10 +471,13 @@ here as it stood so the fix can be checked against the finding:
 2. **The design's H1/H2 status text was one arm behind.** §10's table said H2 was
    "open"; run108 (`83a98c9b`, RELAY=0: divergence persisted 1.3 M → 27.1 M words
    over nine qualified looks) contradicts H2 for the mass. **Fixed** in the
-   design: the H2 row reads *contradicted for the mass by run108*, and the
-   cell-to-hypothesis row for `CARD-ONLY/sent-whole` on **declared** pieces reads
-   H1-alone rather than "H1 ∪ H2". The pre-registration is unchanged — no test
-   depends on the letter, only on the cell and the `declared` attribute.
+   design: the H2 row reads *contradicted for the mass by run108*, the
+   cell-to-hypothesis row for `CARD-ONLY/sent-whole` on **declared** pieces no
+   longer says "consistent with H2" (it reads *no H label for the mass* —
+   H3-through-an-undeclared-view-of-a-declared-buffer, or a merge/landing
+   defect), and the paragraph under the table says the same. The
+   pre-registration is unchanged — no test depends on the letter, only on the
+   cell and the `declared` attribute.
 3. **§5.2's grid claim was true in index, false in extent.** The design says the
    take note, the card compare and the upcheck piece "all use `start/PIECE + i`"
    so all three agree on which clipped piece a word is in. At master, `look()`
