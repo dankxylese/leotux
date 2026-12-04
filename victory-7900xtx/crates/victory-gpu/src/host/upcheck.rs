@@ -3068,7 +3068,7 @@ mod tests {
         // round. (The late-cell term refuses this look as well — the printed
         // bound is the witness, not the only one.)
         let repaired = |_: &Before| Now { sent: true, ..now_at(Standing::Same, 1) };
-        let over = ledger(Join::Anchor, &map, stamp(100, 2), repaired, LookFacts { in_cell: 0, in_cell_late: 1 });
+        let over = ledger(Join::Anchor, &map, stamp(100, 2), repaired, LookFacts { in_cell: 0, in_cell_late: 1, ..Default::default() });
         assert!(!over.population_ok);
         assert_eq!(over.appeared, 0);
         assert_eq!(verdict(&Terms::of(&over, true, &intact)), Verdict::Inconclusive);

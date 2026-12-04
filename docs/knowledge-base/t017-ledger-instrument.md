@@ -906,3 +906,13 @@ Nothing in this round changes the design or the contract's names; it changes wha
 facts impossible to understate. The gate at this head has **not** been run: the
 lane runs no cargo, and §11.4's three new controls are expectations, labelled as
 such until the orchestrator measures them.
+
+**The gate's first pass did find one thing, and it is the rule this section
+leaves:** at `c164c1bf` the crate did not compile — `E0063: missing fields
+pending_words, sent_mb and sent_ranges in initializer of LookFacts`, test 15's
+third fixture written as `LookFacts { in_cell: 0, in_cell_late: 1 }` with no
+`..Default::default()`. The instrument's structs are wider than any one test
+means (`LookFacts` 5 fields, `Terms` 15, `Ledger` 16), so **a fixture that fills
+some of them ends in `..Default::default()`** and never enumerates the fields it
+does not care about. The fix and the scripted sweep of all eleven literals of
+the four types this round touched (none other short) are in the log, §8.
