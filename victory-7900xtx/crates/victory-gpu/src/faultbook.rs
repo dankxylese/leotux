@@ -203,10 +203,14 @@ pub(crate) enum Onset {
     /// The one frame between two adjacent books: the tiling's arming frame,
     /// which is uncovered, and coverage is INCONCLUSIVE — not a silent pass.
     ArmingFrame,
-    /// A wider gap between two adjacent books: a book that was never written.
-    /// Also INCONCLUSIVE, and a different fault from the arming frame — the
-    /// printed diagnosis must not call a lost book the tiling's boundary (C1).
-    Hole,
+    /// In the frame span between two adjacent recorded books, more than the
+    /// arming frame's one. Also INCONCLUSIVE, and **not by itself a lost
+    /// book**: two slots more than a book apart in time leave exactly this
+    /// shape (arming is serialized on the slot clock, not on the previous
+    /// book), and so does a book file that was never written. Which
+    /// calibration book is missing is [`calibration_missing`]'s question, and
+    /// it answers it from the slot map, not from the gap (C1).
+    Gap,
     /// Outside every recorded range.
     Uncovered,
 }
@@ -231,8 +235,10 @@ pub(crate) fn onset_frame(onset: u64, books: &[Decoded]) -> Onset {
         let (_, _, last) = w[0];
         let (_, first, _) = w[1];
         if onset > last && onset < first {
-            // One missing frame is the arming frame; more is a lost book.
-            return if first == last + 2 { Onset::ArmingFrame } else { Onset::Hole };
+            // One missing frame is the tiling's arming frame; more is a gap
+            // between two books that are present, and the slot map — not the
+            // distance — is what would name a book that is not.
+            return if first == last + 2 { Onset::ArmingFrame } else { Onset::Gap };
         }
     }
     Onset::Uncovered
@@ -372,14 +378,21 @@ mod book_tests {
         let tail = vec![frames_book(249, 6836, 6859)];
         assert_eq!(onset_frame(6859, &tail), Onset::Covered { book: 0 });
         assert_eq!(onset_frame(6860, &tail), Onset::Uncovered);
-        // V7's other half: fewer than the eight calibration books names the
-        // slot that is missing, and never falls back to whatever books exist.
-        // A gap of one frame is the arming frame; a wider gap is a book that
-        // was never written, and the diagnosis must name the right fault (C1).
-        let gap = vec![frames_book(237, 1001, 1040), frames_book(239, 1050, 1089)];
-        assert_eq!(onset_frame(1041, &gap), Onset::ArmingFrame);
-        assert_eq!(onset_frame(1045, &gap), Onset::Hole);
-        assert_eq!(onset_frame(900, &gap), Onset::Uncovered);
+        // A gap of exactly one frame is the tiling's arming frame: the next
+        // book arms on the frame after the last one closed, and records from
+        // the frame after that (§7).
+        let one = vec![frames_book(237, 1001, 1040), frames_book(238, 1042, 1081)];
+        assert_eq!(onset_frame(1041, &one), Onset::ArmingFrame);
+        assert_eq!(onset_frame(1042, &one), Onset::Covered { book: 1 });
+        // A wider gap between two books that are both present is a `Gap`, and
+        // **not** a lost book: the calibration slots are 10 s apart and a book
+        // is 1.3 s of frames, so books 0 and 1 leave ~260 frames uncovered
+        // with nothing missing. A lost book is `calibration_missing`'s answer,
+        // from the slot map, not from the distance (C1).
+        let apart = vec![frames_book(60, 1625, 1664), frames_book(70, 1910, 1949)];
+        assert_eq!(onset_frame(1700, &apart), Onset::Gap);
+        assert_eq!(onset_frame(1949, &apart), Onset::Covered { book: 1 });
+        assert_eq!(onset_frame(900, &one), Onset::Uncovered);
         // V7's other half: fewer than the eight calibration books names the
         // slot that is missing, and never falls back to whatever books exist.
         let slots: Vec<u64> = vec![60, 70, 73, 75, 80, 90, 120, 150, 237, 238];

@@ -648,7 +648,7 @@ declaration, and every declared variant checked for a use.
 | `Fate` | the ten, in order |
 | `Basis` | Own, Drained |
 | `Verdict` | Fail, Inconclusive, Pass |
-| `Onset` (`faultbook`) | Covered, ArmingFrame, Uncovered |
+| `Onset` (`faultbook`) | Covered, ArmingFrame, Gap, Uncovered |
 
 No use names an undeclared variant and no declaration is unreachable. The rule
 this leaves beside the type one: **a type rename is not a token rename** — the
@@ -696,8 +696,16 @@ The filters' *names* are unchanged; three new ones were added (S1, S4, S8 →
 | filter | matched | run | ignored | shape |
 |---|---|---|---|---|
 | `host::upcheck::tests::the_` | 9 | 7 | 2 | `7 passed, 0 failed, 2 ignored` |
-| `shadow::relay_tests::pending_is` | 1 | 1 | 0 | `1 passed` |
+| `host::upcheck::tests::sent_ever_sees_ranges_the_cap_dropped` | 1 | 1 | 0 | `1 passed` |
+| `host::upcheck::tests::a_page_never_taken_is_scored_not_skipped` | 1 | 1 | 0 | `1 passed` |
+| `host::upcheck::tests::anchor_only_is_vanished` | 1 | 1 | 0 | `1 passed` |
+| `host::upcheck::tests::appeared_cannot_be_bought_by_an_under_count` | 1 | 1 | 0 | `1 passed` |
+| `shadow::relay_tests::pending_is_dirty_union_sent` | 1 | 1 | 0 | `1 passed` |
 | `faultbook::book_tests::the_` | 3 | 3 | 0 | `3 passed` |
+
+Seven runs, fifteen ordinary tests. The fourth by-name test matters: it does not
+begin with `the_`, so a gate that runs `the_` plus three by name leaves S8
+untested and reads green by absence.
 
 The two `#[ignore]` matches under `the_` are **not** the lane's:
 `the_tail_piece_of_an_odd_copy_is_fetched_whole` and
@@ -724,7 +732,7 @@ the branch until a verifier sees it clean.
 | **S6** | `derive_offset` accepted more than eight books and took `min` over all of them | exactly `CALIBRATION_BOOKS` (8) and one trace time each, else `None` | test 11 (nine rejected) |
 | **S8** | `appeared` saturated: an under-counted `in_cell` printed `appeared 0` and bought PASS; the late split was unbounded | `LookFacts.in_cell`/`in_cell_late`, `Ledger.population_ok` (`in_cell ≥ kept`, `in_cell_late ≥ kept_late`, `in_cell_late ≤ in_cell`), printed `population ok|MISMATCH`, refused by `verdict` | test 15 `appeared_cannot_be_bought_by_an_under_count` |
 | **S9** | `Vec<Before>` was 40 B a word: ~1.7 GB at M3's last look, against a game already near 12 GB RSS | `LookMap` stores `Run`s (24 B, one cell's words): the anchor's 365 pieces are a few hundred runs, the last look's 2 604 pieces a few hundred KiB; `add()` coalesces, `iter()` expands | test 5 builds the map word by word and joins it |
-| **C1** | `onset_frame` called any gap between books `ArmingFrame`, including a lost book | `Onset::Hole` for a gap wider than one frame; only a single frame is the arming frame | test 12 |
+| **C1** | `onset_frame` called every gap between books `ArmingFrame` | `Onset::Gap` for a gap wider than one frame, with the diagnosis corrected: a multi-frame gap is **not** a lost book (calibration slots are 10 s apart against a 1.3 s book), and a missing book is `calibration_missing`'s answer from the **slot map**. `ArmingFrame` is exactly one frame — the tiling's own hole | test 12 |
 | **C2** | the dirty/sent split of a joined run counted a half-dirty run wholly dirty | the split is the intersection with the joined dirty list, at the byte | test 2 (the half-dirty piece: 4 096 dirty + 4 096 sent) |
 | **C3** | test 6 mismatched frame and words together | frame-different/words-equal, frame-equal/words-different and both, each `Drained` | test 6 |
 | **C4** | test 2 asserted `pending_sent` 0 everywhere | a sent-only piece — and, since C2, the half-dirty one | test 2 |
@@ -733,6 +741,28 @@ the branch until a verifier sees it clean.
 | **C9** | docs: log header "tests only", §3.4's cut, the commit list, a killed-at line | all four corrected in the log | — |
 | **C10** | design §4.1a said the pass is "byte-identical" | amended: the bytes compared are the same, the piece cut is the copy's own (§5.2), so a piece-count diff against run102 reads the grid | design §4.1a |
 | **C5b** | `line()` did not print the `repaired by … MB … ranges` clause | printed from `LookFacts` | test 5 |
+
+### C1, decided: a gap is the tiling's, a lost book is the slot map's
+
+GREEN at `b9aced7f` failed `the_onset_frame_lies_in_a_book_window`
+(`left: Hole, right: ArmingFrame`), and both sides were wrong:
+
+- **The fixture.** Its books were `1001-1040` and `1050-1089` — nine frames
+  apart. That was a typo for `1042`, i.e. the one-frame gap the assertion was
+  about; as written it never was a one-frame gap.
+- **The rule's words.** `Hole` said "a book that was never written", and frame
+  distance cannot say that: the calibration slots are 10 s apart against a 1.3 s
+  book, so two books that are both present leave ~260 uncovered frames with
+  nothing missing. Arming is serialized on the *slot clock*, not on the previous
+  book.
+
+So the variant is `Gap` — "in the frame span between two adjacent recorded
+books, more than the arming frame's one" — and a missing book is
+`calibration_missing`'s answer, from the slot map. The classification is
+unchanged (`first == last + 2` → `ArmingFrame`, else `Gap`); what changed is
+what it claims. The fixtures now show both: a one-frame pair reads
+`ArmingFrame`, and the **calibration** pair (slots 60 and 70, nothing missing,
+~260 frames apart) reads `Gap`.
 
 ### What the wiring order now is
 
