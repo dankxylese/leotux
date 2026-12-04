@@ -89,30 +89,38 @@
 //! [`planned`] has no argument for. `U` counts both, which is the conservative
 //! direction; the line does not pretend to separate them.
 //!
-//! `dword-only A / B declared` is the gate's own unit for the journal: of the
-//! copy's own 64 KiB pieces, `B` were declared at all by this tick's
-//! declarations and `A` of those by nothing but a dword store through a stage
-//! that could be named. `B` is the pieces at least one declaration named — the
-//! set a journal could cover — never the copy's piece count: a copy of 80 000
-//! pieces with one piece declared prints `1 / 1`, not `1 / 80000`. It is
-//! [`mask`], the per-copy piece mask of
-//! `run-dirs/fleet/journal-granularity.md` §8, and it is the one number that
-//! analysis says would decide whether any journal work follows: §5.3's model
-//! puts the safe (per-piece) share far below the declaration-level 0.232 the
-//! same run printed, and only a measured pair can say where it really sits. A
-//! piece is not declared, then dword-only, then other for good — a later
-//! non-dword, union, or unnameable declaration (a `Stage::Unknown` one
-//! included, which is what [`why`] does to coverage) clears a piece, and
-//! nothing clears it back. The pre-join class counts cannot stand in for this:
-//! they count declarations, not the pieces those declarations touch, and a
-//! piece declared five times is one piece.
+//! `dword-only A / B declared` is §8 (b): the conservative, piece-level share
+//! of the journal question, over the pieces **named** — the token the line
+//! prints is `declared`, but the field is the distinct pieces at least one
+//! declaration named, counted once: the set a journal could cover. It is not
+//! §5's gate `D`, and this module does not call it the gate's unit: `D`'s
+//! denominator is the head's per-frame sum of joined-range pieces, while `B` is
+//! a pre-join, per-copy set of distinct pieces, so the same copy can print
+//! 34 686 `pieces declared` at the head and carry `B ≤ 2 784` in its pair. The
+//! pair's share is therefore systematically the larger of the two — and it is
+//! the one §8 says decides whether any journal work follows: §5.3's model puts
+//! the safe (per-piece) share far below the declaration-level 0.232 the same
+//! run printed, and only a measured pair can say where it really sits. `B` is
+//! never the copy's piece count either: a copy of 80 000 pieces with one piece
+//! declared prints `1 / 1`, not `1 / 80000`. [`mask`] holds the per-copy grid
+//! that makes the pair: a piece is not declared, then dword-only, then other
+//! for good — a later non-dword, union, or unnameable declaration (a
+//! `Stage::Unknown` one included, which is what [`why`] does to coverage)
+//! clears a piece, and nothing clears it back. The pre-join class counts cannot
+//! stand in for this: they count declarations, not the pieces those
+//! declarations touch, and a piece declared five times is one piece.
 //!
 //! Neither number is divided by the interval's frames, unlike every count
 //! beside it: they are a set of the copy's pieces, and a copy does not grow
-//! with the frame rate. `B` is at most the copy's own piece count — its bytes
-//! cut at multiples of 64 KiB of title memory and clipped to the copy, the
-//! same grid `host::upcheck::piece_index` and `shadow::pieces_of` use, which is
-//! `len / 64 KiB` only for an aligned copy. The mask costs two bits a piece,
+//! with the frame rate. `B` is at most the copy's own grid — its bytes cut at
+//! multiples of 64 KiB of title memory and clipped to the copy (`pieces_of` of
+//! the key the line prints), the same cut `host::upcheck::piece_index` and
+//! `shadow::pieces_of` use, which is `len / 64 KiB` only for an aligned copy.
+//! Read `B` against that grid, never against the `N pieces` field beside it:
+//! that field is the tick's per-frame sum of joined-range pieces
+//! (`Copy::pieces`), which can exceed the grid, so a copy with a few pieces
+//! named can show a high share over very little of itself — `100 / 100` on a
+//! copy of 80 000 pieces. The mask costs two bits a piece,
 //! four to a byte — 696 B for the widest copy run109 printed (2 784 pieces),
 //! 2 KiB at [`MASK_PIECES`], the cap — allocated once per copy by the first
 //! declaration that touches it. A copy wider than the cap allocates nothing,
@@ -146,6 +154,11 @@
 //! a computed index), which needs a flag [`planned`] has no argument for — it
 //! reads as whatever its class says, and §2.3's term has no count. The stage a
 //! table view declares with is `draw.rs`'s, carried to the joined range.
+//! Not wired either: nothing on the host side calls [`mask`] with a
+//! declaration's `from`/`to` yet, so until the host passes them beside
+//! [`declaration`] every copy line and the head print `0 / 0`. That is
+//! **unwired**, not a measured zero — the pair means nothing until the first
+//! run prints one over a copy with declarations on it.
 //!
 //! What the plumbing does to `D` itself, in the fail-closed direction and
 //! visible on the first run: an extent declared once by a classed view and once
@@ -307,9 +320,10 @@ struct Copy {
     /// The stages that declared pieces of this copy, a [`Stage::bit`] each.
     stages: u8,
     /// The per-piece mask: how many of the copy's own 64 KiB pieces are
-    /// dword-only, and how many were declared at all — the gate's unit for the
-    /// safe share (`run-dirs/fleet/journal-granularity.md` §8). Not divided by
-    /// the interval's frames: it is a set of the copy's pieces, not a rate.
+    /// dword-only, and how many were named at all — §8 (b)'s safe piece-level
+    /// share (`run-dirs/fleet/journal-granularity.md`), the pre-join named set,
+    /// not the gate's `D`. Not divided by the interval's frames: it is a set of
+    /// the copy's pieces, not a rate.
     mask: Mask,
 }
 
@@ -551,9 +565,9 @@ pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: S
 /// than the gate it feeds — and [`OTHER`] once any other declaration (a
 /// non-dword class, a union, or an unnameable stage) touches it, for good. The
 /// two counters move with the states, so the pair is read without a popcount.
-/// The pair it feeds is `dword-only / declared` over the declared set:
-/// `declared` counts the pieces at least one declaration named, never the
-/// copy's piece count, which only bounds it from above.
+/// The pair it feeds is `dword-only / declared` over the declared set — §8 (b),
+/// not the gate's `D`: `declared` counts the pieces at least one declaration
+/// named, never the copy's piece count, which only bounds it from above.
 ///
 /// The bits are allocated by the first declaration that touches the copy, two
 /// a piece and four to a byte, and never above [`MASK_PIECES`]. Nothing is
@@ -578,12 +592,20 @@ pub(crate) fn mask(span: (u64, u64), from: u64, to: u64, class: StoreClass, stag
         return;
     }
     if pieces > MASK_PIECES as u64 {
+        // Nothing to zero, unlike `Beyond` below: the cap is decided before a
+        // single piece is counted, and a span's piece count cannot change
+        // between calls, so a copy refused here already holds `declared == 0`,
+        // `dword_only == 0` and no bits. The invariant is why this arm can
+        // return bare and still leave the pair unreadable rather than partial.
         mask.refused = Some(Refused::Cap);
         return;
     }
     if from > len || to > len || to < from {
         // Not the copy's grid: whatever these offsets index, it is not the
-        // pieces the compare cuts, so nothing may be counted over it.
+        // pieces the compare cuts, so nothing may be counted over it — and
+        // unlike the cap, this can arrive after declarations were counted, so
+        // the counts are cleared: a partial count printed beside a `?` would
+        // read as a share of a grid nothing measured.
         mask.refused = Some(Refused::Beyond);
         mask.bits = Vec::new();
         mask.dword_only = 0;
@@ -772,6 +794,12 @@ fn render(all: &HashMap<(u64, u64), Span>, frames: f64) -> Vec<String> {
         }
     }
     let mask_text = if mask_refused > 0 {
+        // The `? / N` total below mixes the two kinds under one word: a
+        // measured copy adds its distinct named pieces, a refused one adds its
+        // grid bound (`pieces_of(*span)`), because a refused copy named nothing
+        // that could be counted. So `N` here is a bound and not a count — which
+        // is why the numerator is `?` and the text names the refusal rather
+        // than printing a share over it.
         format!(
             "dword-only ? / {mask_declared} declared (mask refused on {} {})",
             mask_refused,
@@ -2544,11 +2572,11 @@ mod tests {
 
     // ---- the per-copy piece mask ------------------------------------------
     //
-    // The gate's unit for the safe share (`journal-granularity.md` §8): per
-    // copy, the pieces every declaration touching them called dword, against
-    // the pieces any declaration touched at all. A piece moves undeclared ->
-    // dword-only -> other and never back, and a copy wider than the cap
-    // refuses the mask and prints `?` with its reason.
+    // §8 (b)'s safe piece-level share (`journal-granularity.md`), the pre-join
+    // named set and not the gate's `D`: per copy, the pieces every declaration
+    // touching them called dword, against the pieces any declaration named at
+    // all. A piece moves undeclared -> dword-only -> other and never back, and a
+    // copy wider than the cap refuses the mask and prints `?` with its reason.
 
     /// The `dword-only A / B declared` pair in `text`, with `A` as printed
     /// (`?` when the mask was refused), or `None` when the line carries none.

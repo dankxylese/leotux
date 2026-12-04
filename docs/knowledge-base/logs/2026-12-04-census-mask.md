@@ -6,15 +6,19 @@ Branch `leotux-census-mask`, worktree `worktrees/census-mask`, from `a607ce8d`
 no `host.rs`, no `draw.rs`, no translator, no `TODO.md`, no `strategy.md`, no
 `closed-paths.md`.
 
-Lane state: **`tests-ready`**, again, at the head that adds the three tests the
-green round named as unpinned (the `Stage::Unknown` veto on the mask, the clipped
-grid, and a union's DWORD bit). Expected at this head is **27 passed, 0 failed,
-0 ignored**: the production round's 24 — measured green by the orchestrator at
-`5d9a252e`, log `run-dirs/review-gates/census-mask/green-5d9a252e.log` — and the
-three below. The first attempt at them gated **26 of 27** at `d5403ea3`: test
-(h)'s expected denominator was wrong, not the code, and the correction is
-recorded under "The gate at `d5403ea3`". The first RED was measured at
-`ce368f42` (orchestrator: **18
+Lane state: **`merge-ready`**. The verdict on `650c6392` is **PASS WITH NOTES,
+merge recommended**: the state machine, the grid arithmetic (replicated over
+200k random spans by the gate), the one-way transitions, the memory bound, the
+refusals and the additive diff all verified; four doc-only findings (the pair
+misnamed as the gate's unit, a caveat comparing `B` with the wrong field, the
+unwired `0 / 0` not stated, and two bound-vs-count notes) fixed in the commit
+after it with no behaviour change. Expected at this head is **27 passed,
+0 failed, 0 ignored**: the production round's 24 — measured green by the
+orchestrator at `5d9a252e`, log `run-dirs/review-gates/census-mask/green-5d9a252e.log`
+— and the three below. The first attempt at them gated **26 of 27** at
+`d5403ea3`: test (h)'s expected denominator was wrong, not the code, and the
+correction is recorded under "The gate at `d5403ea3`". The first RED was measured
+at `ce368f42` (orchestrator: **18
 passed, 6 failed**, the six new tests panicking at `cardcensus.rs:537`
 `todo!("the per-copy piece mask: the production round")`; log
 `run-dirs/review-gates/census-mask/red-ce368f42.log`). The state machine, the
@@ -27,8 +31,13 @@ compiles and runs every gate.
 `run-dirs/fleet/journal-granularity.md` proved the gate's `D` (0.0002) is the
 product of two terms, and that the binding one is the translator's naming rate,
 not the join's granularity. Its §8 asks for one confirming instrument: a
-per-copy piece mask, `dword-only / declared`, which is the safe (per-piece)
-share in the gate's own unit. §8's verdict table is the whole reason this lane
+per-copy piece mask, `dword-only / declared` — **§8 (b)**, the safe piece-level
+share. It is not the gate's `D` and is not in `D`'s unit: `D` divides by the
+head's per-frame sum of joined-range pieces, while `B` counts the distinct
+pieces at least one declaration named, pre-join and per copy, so the same copy
+can print 34 686 `pieces declared` at the head and carry `B ≤ 2 784`. The pair's
+share is therefore systematically the larger of the two — the conservative one
+for the journal question. §8's verdict table is the whole reason this lane
 exists — **only `dword-only / declared ≥ 0.60` justifies any journal work**, and
 the analysis's model puts the safe share far below the declaration-level 0.232
 because classless declarations sit on the same bytes as the dword ones (§5.2,
@@ -51,10 +60,18 @@ ceiling and the stages, and on the head after the marks group:
 ```
 
 - `B` = the pieces **at least one declaration named**, counted once each — the
-  set a journal could cover, which is the pair's denominator. **Not** the copy's
-  piece count: a copy of 80 000 pieces with one piece declared prints `1 / 1`,
-  not `1 / 80000`. The copy's piece count (`pieces_of(span)`; `len / 64 KiB` only
-  for an aligned copy) is only the bound from above.
+  set a journal could cover, and the pair's denominator (the printed token stays
+  `declared`; the field is the *named* set). **Not** the copy's piece count: a
+  copy of 80 000 pieces with one piece named prints `1 / 1`, not `1 / 80000`.
+  The copy's grid (`pieces_of(start + len)`, from the key the line prints;
+  `len / 64 KiB` only for an aligned copy) is only the bound from above — and
+  the line's `N pieces` field is neither: it is `Copy::pieces`, the tick's
+  per-frame joined-range sum, which can exceed the grid.
+- **This is §8 (b), not the gate's `D`.** `B` is a pre-join, per-copy count of
+  distinct pieces; `D`'s denominator is the head's per-frame sum of joined-range
+  pieces. The same copy can print 34 686 `pieces declared` and carry
+  `B ≤ 2 784`, so the pair's share is systematically the larger of the two, and
+  it is never to be quoted as `D`'s unit.
 - `A` = of those, the pieces every declaration touching them called exactly
   `StoreClass::DWORD` **through a stage that is not `Stage::Unknown`** — the
   same veto `why()` puts on coverage, so the mask cannot be less conservative
@@ -315,14 +332,17 @@ never the copy's piece count, which only bounds it).
 
 **Against §8's share.** `run-dirs/fleet/journal-granularity.md` is not in this
 worktree (`run-dirs/` lives with the orchestrator), so its §8 wording could not
-be re-read here: if it read `B` as the copy's piece count, the number this mask
-produces is the share of the **declared** pieces (`A / declared`), the larger of
-the two (`declared ≤ pieces_of` at every copy) and the one the journal's own
-denominator uses. The gate's `D` is read from the head's declared pieces, so
-`A / B` is the same denominator in kind — but read it beside the copy's
-`N pieces` on the same line: a copy with a handful of pieces declared can show a
-high `A / B` over a copy nearly nothing was declared over, and `B` alone never
-says how much of the copy that is.
+be re-read here. What the pair measures is settled by the code: it is §8 (b),
+the distinct pieces at least one declaration named as the denominator (`A /
+named`), not the gate's `D`, whose denominator is the head's per-frame sum of
+joined-range pieces. On the same copy the head can print 34 686 `pieces
+declared` while `B ≤ 2 784`, so the pair's share is the systematically larger
+of the two — the conservative one for the journal question, and the one that
+must not be read as `D`. Read `B` against the copy's own grid — `pieces_of` of
+the printed key — and not against the line's `N pieces` field, which is
+`Copy::pieces`, the tick's per-frame joined-range sum: it can exceed the grid
+and is not the grid. A copy with a handful of pieces named can show a high
+`A / B` over very little of itself.
 
 ## The commits
 
@@ -338,10 +358,22 @@ says how much of the copy that is.
   hash, which an amend had changed.
 - `d5403ea3` — that correction. The gate ran here: **26 of 27**, test (h)'s
   expected denominator wrong.
-- the commit after `d5403ea3` — test (h) reads `1 / 1` then `2 / 2` over MID,
-  and the denominator's definition goes into the module doc and `mask()`'s
-  contract note; the gate section above, the line numbers, and the §8 note.
-  No production change.
+- `650c6392` — test (h) reads `1 / 1` then `2 / 2` over MID, and the
+  denominator's definition goes into the module doc and `mask()`'s contract
+  note; the gate section above, the line numbers, and the §8 note. No
+  production change. Verdict: **PASS WITH NOTES, merge recommended**.
+- the commit after `650c6392` — the verdict's four doc-only findings: the pair
+  is §8 (b) and not the gate's `D` (module doc, the `Copy::mask` field doc, the
+  test-block preamble, `mask()`'s note and the log's three places), the small-`B`
+  caveat compares `B` with the key's grid and names `Copy::pieces` for what it
+  is, the unwired `0 / 0` line joins "What is not here yet", and the two
+  bound-vs-count comments (`Refused::Cap`'s invariant, the head's `? / N`).
+  Comments and prose only: `git diff` over the file in this commit touches no
+  code line. `merge-ready`.
+
+`docs/knowledge-base/TODO.md:718` still calls the pair "the gate's own unit".
+That file is the register, not this lane's to edit: the owner's line should read
+§8 (b) / the named piece-level share, and this note is the flag.
 
 ## Open questions carried
 
@@ -353,14 +385,29 @@ says how much of the copy that is.
   That is the conservative direction and the one the journal would need; if the
   gate ever wants dword-share-with-unknown-stage separately, it is a second
   mask, not a change to this one (the veto itself is now pinned by test (g)).
-- **The pair's denominator is the declared set, so a small `B` is not a safe
-  copy.** A copy of 80 000 pieces with 100 declared and all 100 dword-only reads
-  `100 / 100`; the copy's `N pieces` earlier on the same line is what says the
-  share covers a thousandth of it. The gate should read the pair as a share of
-  what was declared — which is the journal's own denominator, and `D`'s — never
-  as "this share of the copy". `B` is bounded by `pieces_of(span)`, which for an
-  unaligned copy is not `len / 64 KiB`; the module doc and `mask()` say so in
-  one line each.
+- **The pair's denominator is the named set, so a small `B` is not a safe
+  copy.** A copy of 80 000 pieces with 100 named and all 100 dword-only reads
+  `100 / 100`. Compare `B` with the copy's grid — `pieces_of(start + len)` from
+  the key the line prints, `len / 64 KiB` only when aligned — and **not** with
+  the line's `N pieces` field, which is `Copy::pieces`: the tick's per-frame sum
+  of joined-range pieces, which can exceed the grid and is not the grid. `B` is
+  bounded by that grid; the module doc and `mask()` say so in one line each.
+- **The pair is §8 (b), not the gate's `D`.** `B` is the distinct pieces at
+  least one declaration named, pre-join and per copy; `D`'s denominator is the
+  head's per-frame sum of joined-range pieces. Same copy, 34 686 `pieces
+  declared` at the head and `B ≤ 2 784` in the pair: the pair's share is
+  systematically the larger of the two. Never quote it as `D`'s unit.
+- **Unwired until the host passes the extent.** Nothing calls `mask` with a
+  declaration's `from`/`to` yet, so every copy line and the head print `0 / 0`;
+  that is unwired and not a measured zero, and the module doc says so where it
+  lists what is not here.
+- **The refusals' denominators are bounds.** `Cap` leaves `declared`/
+  `dword_only` at zero by an invariant (decided before any piece is counted, and
+  a span's piece count cannot change between calls) — commented at the arm;
+  `Beyond` can arrive after counting and clears them. The head's `? / N` adds a
+  refused copy's grid bound to measured copies' distinct counts under the word
+  `declared`, which is why it prints `?` and names the refusal — commented at
+  the print.
 - **The declaration's extent must be exact** for the pair to be exact: a
   caller that clamps or rounds it moves pieces between `A` and `B`, and the
   mask cannot tell. The wiring commit's test should pin `to - from` against the
