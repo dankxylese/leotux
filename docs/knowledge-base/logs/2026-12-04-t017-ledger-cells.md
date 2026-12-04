@@ -24,6 +24,13 @@ claimed a call-site pin test 6 does not give — and a cosmetic gap in the
 span-grid fixtures. §7 is that round: two tests, one corrected sentence, **no
 production change**.
 
+A third independent verdict, at `2811e348`, returned **PASS WITH NOTES** with one
+substantive finding — the anchor epoch's **start** had no witness: a send made
+*before* the anchor could leak into the anchor join with every ordinary test
+green, because `Knowns::clear_anchor`'s one call in `Look::end` was unpinned —
+and two cosmetic notes in this log. §8 is that round: one test, §8, the two
+corrected sentences; **no production change**.
+
 The gap this closes is run107 §4's row 3 (`run-dirs/fleet/run107-conditions-rationale.md`):
 `host/upcheck.rs` computes §4.4's nine cells (`Before.cell` × `Before.sent`) for
 every word of the older look's map and buckets each word into one of §4.5's ten
@@ -63,8 +70,13 @@ Commits, pushed to `origin`:
   the two fixtures assert behaviour the production round already has, so they are
   expected GREEN at that head, and their RED is the mutation table's (§3, rows
   16-20).
-- the docs commit after it — this entry, §7, and the corrected call-site sentence
-  (§4, §6 B).
+- `47399a45` — docs: §7, and the corrected call-site sentence (§4, §6 B).
+- `016c0a78` — tests: the anchor epoch's **start** (the third verdict's
+  finding). Not a build RED either: the fixture asserts behaviour `Look::end`
+  already has, so it is expected GREEN at that head, and its RED is mutation row
+  21. `tests-ready` again.
+- the docs commit after it — this entry, §8, the two corrected sentences (§3),
+  and the counts it moves (42 `#[test]`s, 31 ordinary).
 
 ---
 
@@ -267,11 +279,12 @@ CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-gpu --lib <filter> \
 | 7 | `host::upcheck::tests::fails_send_axis_is_the_joins_interval` | `:5408` | (g) the epoch: a word sent part-way in the interval that just closed reads `sent-part` (not the older look's `never-sent`), and the reverse reads `never-sent` (not `sent-whole`); both totals still `= fail-count 4` and close. **Previous→current only**: here `sent_join` *is* `sent_how` (`:3110`), so it pins "not the older look's", not the anchor epoch — test 8 does |
 | 8 | `host::upcheck::tests::anchor_join_send_axis_is_the_anchor_epoch` | `:5452` | (h) the anchor epoch: a send after the anchor and before the first accept look is `sent-part` in the **anchor** FAIL matrix at the second accept look, while the previous join beside it reads `never-sent` — `0/4/0` and `0/0/4` on the same four words, both `closes yes`, headers `send since frame 200` / `300` |
 | 9 | `host::upcheck::tests::span_grid_clips_the_first_piece_and_counts_a_crossing` | `:5509` | (i) the grid's two edges: piece 0 of a copy at `0x1_0000_1234` addresses at the copy (`+16B 4w 1pc … copy 0x100001234`), and the last word of piece 0 plus the first of piece 1 are one span at `0x10000fffc+8B 2w 2pc`, not one piece |
+| 10 | `host::upcheck::tests::anchor_join_send_axis_starts_at_the_anchor` | `:5557` | (j) the epoch's **start**: a whole-piece send made *before* the anchor burst reads `never-sent` in the anchor FAIL matrix at the first look past it — `fails CARD-ONLY 0/0/4` on both lines, `closes yes` on both, the anchor line never `4/0/0`. It is the one assertion that dies when `Knowns::clear_anchor`'s call in `Look::end` (`:3236`) is deleted: the pre-anchor send would print as `sent-whole` there and **both totals would still close**, so no closure check and no other test notices |
 
-None of the nine begins with `the_`, and none contains another gate row's full
+None of the ten begins with `the_`, and none contains another gate row's full
 path, so the ledger lane's nine-row table (`the_` → 9 matched / 7 run /
 2 ignored, four by name, shadow 1, `faultbook::the_` → 3) and the wiring lane's
-sixteen runs still mean what they said. All nine are pure: no device, no card, no
+sixteen runs still mean what they said. All ten are pure: no device, no card, no
 process — they drive `Ledgers`/`Look`/`JoinTally` exactly as the wiring tests do.
 
 ### Predicted RED — the first round (309e3a7d), as measured
@@ -293,7 +306,8 @@ gate failure, never a pass (design §9). Kept here because it is how a
 Because all six lived in `mod tests` with every existing upcheck test, that
 failure stopped the whole module from building: the **twenty-one existing ordinary
 tests of `host::upcheck::tests` were RED at that head too** (`0 tests`; the module
-then held 32 `#[test]`s, 11 of them the `#[ignore]`d process fixtures).
+then held **38** `#[test]`s — 27 ordinary, the 21 that were there before plus the
+six — and 11 `#[ignore]`d process fixtures).
 
 ### Predicted RED — the correction round (eabb56e8)
 
@@ -308,8 +322,9 @@ then an **assertion RED** behind it, which is the one that means something:
 | 4 (`:5207`) | assertion RED on the skewed copy: with `start + piece·PIECE` the piece addresses to `0x100011234` (`0x100001234 + 0x10000`) and the token `0x100010000+32B 8w 1pc … copy 0x100001234` does not match |
 | 5 (`:5279`) | assertion RED only if the under-count stopped gating the appeared total (it already does — see §6) |
 
-The module then holds **41 `#[test]`s**, 11 of them `#[ignore]`d: 30 ordinary, the
-21 that were there before plus nine.
+At that head the module held **39 `#[test]`s**, 11 of them `#[ignore]`d: 28
+ordinary, the 21 that were there before plus seven. It holds **42** now — 31
+ordinary — §5 and §8 are the figures.
 
 ### The mutation controls the production round must survive
 
@@ -333,10 +348,11 @@ Each one line; the assertion that kills it is named.
 | 14 | cap at `TOP_SPANS + 1`, or print all | test 4's `rows.len() == TOP_SPANS` and `!line.contains(0x100080000+)` |
 | 15 | put the cells line **into** `printed`, or after the verdict | test 6's indices and `plain == printed(&r2)` |
 | 16 | take the anchor join's send from the look epoch (`Join::Anchor => sent_how`) | test 8 — at the second accept look the anchor line's `0/4/0` becomes `0/0/4` |
-| 17 | swap `at`'s last two arguments, or the two send buckets in `word` | test 8 — the anchor line reads `0/0/4`, and the previous line stops closing (`kept_now` on the anchor epoch is an `appeared under-count` against a never-sent map) |
+| 17 | swap `at`'s last two arguments, or the two send buckets in `word` | test 8 — the anchor line reads `0/0/4` **and** stops closing (`kept_now` on the anchor epoch is an `appeared under-count` against a never-sent map); the previous line is unaffected at that look, both its epochs being `never-sent` |
 | 18 | file `fails` by `kept_now`'s epoch (`self.sent`) | test 8 — the anchor line `0/4/0` becomes `0/0/4` |
 | 19 | drop the `max(start)` clip in `at` | test 9 — piece 0 at `0x1_0000_1234` addresses to `0x1_0000_0000`, and the crossing splits into two one-word spans |
 | 20 | count a span's pieces from the copy's start, not the absolute addresses | test 9 — `2pc` becomes `1pc` and the token does not match |
+| 21 | drop `Knowns::clear_anchor`'s call in `Look::end` (`:3236`), so a send made **before** the anchor stays in the anchor epoch | test 10 — the anchor line's `fails CARD-ONLY 0/0/4` becomes `4/0/0` (the pre-anchor send, read as evidence), and both totals still close, so only the token assertion dies |
 
 ## 4. What could not be pinned without production
 
@@ -349,7 +365,7 @@ Each one line; the assertion that kills it is named.
   `piece()` (`:5344`), so its content assertions pin the **consumption** path —
   `origins` → `Look::piece`'s read (`:3093`) → the piece's first word →
   `found()`/`unplaced()` — not the production tap: delete either call at `:774`/
-  `:823` and all 30 ordinary tests stay green. The live checklist is the guard on
+  `:823` and all 31 ordinary tests stay green. The live checklist is the guard on
   the tap: after a look with any failing word, every spans line must read
   `0 failing words without an origin` (§5), which a missing call turns into
   `N failing words without an origin`. The second loop's call is weaker still: a
@@ -424,13 +440,15 @@ division-aware figure there.
 
 ### The gate this round expects
 
-The nine new filters from §3 — their lines are `upcheck.rs:5046`, `:5114`,
-`:5167`, `:5207`, `:5279`, `:5338`, `:5408`, `:5452`, `:5509` — plus the
-**twenty-one pre-existing ordinary tests of `host::upcheck::tests`, unchanged and
-expected green**: the ledger lane's eleven, the wiring lane's nine, and
+The ten new filters from §3 — their lines are `upcheck.rs:5046`, `:5114`,
+`:5167`, `:5207`, `:5279`, `:5338`, `:5408`, `:5452`, `:5509` and (the tenth,
+§8's, added after this round) `:5557` — plus the **twenty-one pre-existing
+ordinary tests of `host::upcheck::tests`, unchanged and expected green**: the
+ledger lane's eleven, the wiring lane's nine, and
 `notes_are_cut_to_whole_words`. The 11 `#[ignore]`d process fixtures are not run.
-That is **30 ordinary tests and 11 ignored = 41**, where the correction round's
-gate was 28 and 11 and the first round's 27 and 11.
+That is **31 ordinary tests and 11 ignored = 42**, where the correction round's
+gate was 28 and 11, the first round's 27 and 11, and this round's own was 30 and
+11.
 
 The S1 test is the one that proves the print did not change shape: it asserts
 `printed` is three lines and `lines[2]` is the verdict, and `printed` gets there
@@ -632,8 +650,85 @@ of a copy at `0x1_0000_1234` (address = the copy, `+16B 4w 1pc`) and a span whos
 last word of piece 0 and first word of piece 1 meet across `0x1_0001_0000`
 (`0x10000fffc+8B 2w 2pc`). Rows 19-20 of §3 are the mutations that now die.
 
-The module now holds **41 `#[test]`s**, 11 of them `#[ignore]`d: 30 ordinary. The
-focused gate expected is 30 passed / 0 failed / 11 ignored; the prefixed full
-serial 635 + 9 = 644 passed / 2 failed / 43 ignored, the two the established
-descriptor-exposure pair. Both figures are the arithmetic of the suite, not a
-measurement — the orchestrator runs them.
+§7 left the module at **41 `#[test]`s**, 11 of them `#[ignore]`d: 30 ordinary.
+The focused gate expected there was 30 passed / 0 failed / 11 ignored; the
+prefixed full serial 635 + 9 = 644 passed / 2 failed / 43 ignored, the two the
+established descriptor-exposure pair. Both figures were the arithmetic of the
+suite, and the orchestrator has since measured them: 30 / 0 / 11 and 644 / 2 /
+43.
+
+---
+
+## 8. The fourth round — the anchor epoch's start (the third verdict's finding)
+
+The third independent verdict, at `2811e348`, returned **PASS WITH NOTES**: the
+two new fixtures pin what they claim (the frame-pinned headers, the mutually
+exclusive tokens, and `closes yes` forcing `kept_now` onto the look axis; the
+grid fixture right to the word), the call-site sentences are true, the names are
+truthful, and the counts match. It raised two cosmetic notes in this log and one
+substantive gap — the anchor epoch's **start** had no witness. §8 is that round:
+one test, this section, and the two corrected sentences; **no production
+change** again.
+
+### J — a send before the anchor could reach the anchor join
+
+`Join::Anchor`'s `sent` is `Knowns::anchor` (`upcheck.rs:3111`), and the only
+thing that makes the anchor epoch **begin** at the anchor is `clear_anchor`'s one
+call in `Look::end` (`:3236`). Nothing tested it: test 8 sends *after* the burst,
+and the only send that pre-dates an anchor in the suite (test 1's, `:5050`) is
+followed by no further look — test 1's anchor look is its last. Delete `:3236`
+and the suite as it stood could not see it, while a send made before the anchor
+would print as evidence for the anchor join. That matrix is the line run107 reads
+a producer off, so a `sent-whole`/`sent-part` there that §4.5 says is *not*
+evidence is exactly the misnaming this print exists to prevent. No section of
+this log claimed the epoch's start was pinned — which is the one thing the gap
+had in its favour.
+
+`anchor_join_send_axis_starts_at_the_anchor` (`:5557`) is test 8's mirror. A
+whole-piece send → look 100 → the anchor burst at 200 (whose `end` is where the
+epoch starts) → the first look past it at 300, answering both joins over the same
+four words. Both lines must read `fails CARD-ONLY 0/0/4` — the look epoch has no
+send either, `clear_look` having taken the pre-anchor one at 100 — both
+`closes yes`, with headers `since frame 200` and `(previous join)` /
+`(anchor join)` telling the two apart, and the anchor line must not contain
+`fails CARD-ONLY 4/0/0`.
+
+**Which assertion dies when `Knowns::clear_anchor()` is removed from `Look::end`**
+(§3, mutation row 21): the anchor line's
+`assert!(r.cells[1].contains("fails CARD-ONLY 0/0/4"))` (`:5599`). With the epoch
+never started, `knowns.anchor(7, 0)` still answers `Whole`, so the anchor line
+prints `fails CARD-ONLY 4/0/0`, and the negative token assertion beside it
+(`:5600`) fails with it. Nothing else moves: the four words are `persisted`
+either way, `fails.total()` is still 4, `appeared` is still 0, and both lines
+still print `closes yes` — so no closure check refuses, and no other fixture has
+a pre-anchor send plus a look past the anchor to see it. That is why the token is
+asserted and not only the total, and why this fixture is the only witness the
+call has.
+
+The other branch is already pinned: that a send *after* the anchor reaches the
+anchor join is test 8's, and that the anchor's bits survive a look's end is what
+its second accept look reads. What no test can do is drive `look()`: the two
+`Look::origin` call sites stay run-only (§4), and this fixture, like the other
+nine, enters at the `Ledgers`/`Look` seam.
+
+### The counts, and the two corrected sentences
+
+`016c0a78` adds the one test and no production line (58 insertions, all inside
+`mod tests`); the docs commit after it carries this section and the two
+corrections the verdict asked for:
+
+- **§3's mutation row 17** named the wrong ledger. With `at`'s last two arguments
+  swapped at the second accept look it is the **anchor** line that both reads
+  `0/0/4` and refuses (`appeared under-count`); the previous line is unaffected
+  at that look, both its epochs being `never-sent`. The mutation still dies on
+  test 8.
+- **§3's two historical counts** were off. At `309e3a7d` the module held **38**
+  `#[test]`s (27 ordinary + 11 ignored), not 32 — 32 is the base `f58f2b65` — and
+  at `eabb56e8` it held **39** (28 ordinary), not 41.
+
+The module now holds **42 `#[test]`s**, 11 of them `#[ignore]`d: **31 ordinary**
+(21 pre-existing + ten). The focused gate expected is **31 passed / 0 failed /
+11 ignored**; the prefixed full serial **644 + 1 = 645 passed / 2 failed / 43
+ignored**, the same two established descriptor-exposure failures. Both figures
+are the arithmetic of the suite, not a measurement — the orchestrator runs them,
+as it ran the mutations rows 16-21 name.
