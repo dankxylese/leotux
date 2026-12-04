@@ -20,7 +20,6 @@ Implementation, in priority order:
 
 - T040
 - T039
-- T004
 - T008
 
 Remove a ticket when it closes. Index-only tickets are deferred or waiting.
@@ -131,7 +130,7 @@ Done when: a short design note names the smallest safe readiness unit and the
 wait that can be removed without allowing stale reads. No production behavior
 changes in this ticket.
 
-## [ ] T004 — Prototype fine-grained readiness for that refresh path
+## [x] T004 — Prototype fine-grained readiness for that refresh path
 
 Depends on: T003.
 
@@ -148,10 +147,10 @@ State: GREEN, review pending at `2ea9f51d`; inert seam `833aeb99`, tests
 `2ea9f51d`, all pushed. All six discriminating tests and all nine controls pass;
 full serial 568/3/43 has exactly the established runner-exposure failures.
 Epoch, prefix-join and flush-resolution mutations were killed, with the restored
-flush control green (`run-dirs/review-gates/t004/`). Still needed: catch-unwind
-and resolve_all mutations, switch control, and an independent verdict. No
-runtime candidate or benefit is claimed. Design and commands:
-`run-dirs/fleet/t004-findings.md`.
+flush control green (`run-dirs/review-gates/t004/`). The catch-unwind and
+`resolve_all` mutations and the switch control were measured later, in the lane
+log's mutation sections and `run-dirs/review-gates/t004/`. No runtime candidate
+or benefit is claimed. Design and commands: `run-dirs/fleet/t004-findings.md`.
 
 Update 2026-12-03 (evening): HEAD `94f1edfd`. Two review rounds closed: the
 plan's claim now re-checks `pending_epoch` at every later use (`2a273cb9`), and
@@ -164,7 +163,11 @@ reverted (`cc8e9edd`): with real spans the bed's journal notes collide with the
 sparse walk's armed-asks check (a test-isolation defect; three remediations
 measured, none cleared it). **Follow-up (not yet a ticket):** redo the bed
 realism together with the journal-note isolation fix, then the ordering test
-becomes meaningful. A third verdict on the reverted state is in flight.
+becomes meaningful. Third verdict: cosmetic only, folded in at `8dfe3c5a`.
+T004 merged at `31a3999f`; merged-master serial **599/2/43**, only the two
+established descriptor exposure failures. Closed 2026-12-04 — the bed-realism
+follow-up is the one item it leaves behind, and runtime keep/revert belongs to
+T017.
 
 ## [x] T005 — Census one hot allocation's CPU write/guard cycle
 
