@@ -849,6 +849,25 @@ Done when: a keep/revert decision proves net GPU savings and no missed store.
 If title GPU time alone remains above 33.3 ms after layer reduction, record
 that boundary in `strategy.md` rather than claiming a CPU-side solution.
 
+## [ ] T043 — The title's null read past the usual stopping point
+
+Family: a null pointer the layer's skip table does not cover.
+
+Where: `victory-image-b99f876b74d4a77f.dll+0x47dc1`, instruction `cmp dword
+[rcx+0x1c], 0` with `rcx = 0` — `read 0x1c: nothing mapped there` — reached ~18 s
+after run107b's last judged look (frames >1618), with two null-chain loads
+skipped and one null-table probe answered not found before it. Stack
+`#1 +0x2cad7 … #10 +0x2215eca`, `kernel32+0x11709`, `ntdll+0x1116f`.
+
+Evidence: `run-dirs/leotux-t017/run107b-ledger.log:303-330` (first-chance then
+unhandled), trace to 18:24:54, tracker record `run107b-t017-ledger`
+(`rejected-crash`, exit status 5, one unhandled fault).
+
+Done when: the object the title expects at `rcx` is identified and the caller
+that passes null named, and either a null-skip row with a test covers the site or
+the layer supplies the object; a run held 60 s past the usual stopping point
+ends without an unhandled fault.
+
 ## [x] T019 — Fail closed on remapped and page-written journal overflow
 
 Session outcome: preserve every placed texture update when either bounded range
