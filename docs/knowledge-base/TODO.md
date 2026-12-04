@@ -739,12 +739,24 @@ is in one of the asking's surveyed view runs or is already a copy's — holes,
 absent, held, another asking's claim, aliased and foreign memory are refused.
 Over-covered blocks are classified foreign and given back; a refused span
 re-protects each of its ranges. 16 tests, twelve lethal mutation controls, one
-claim retired with a reason; merged-master serial 626/2/43. Cleanup noted by the
-verifier (not blocking): prime `guard_batch()` in `install()` so even the first
-fault skips the env read, gate the `views` Vec on the switch, fix
-`EveryViewRefused`'s doc, add a `held`-alone case. A measurement arm must read
-the protections line and the write-fault and covered-fault counters together —
-the trade only wins if protects fall by more than ~18x the added faults.
+claim retired with a reason; merged-master serial 626/2/43. A measurement arm
+must read the protections line and the write-fault and covered-fault counters
+together — the trade only wins if protects fall by more than ~18x the added
+faults.
+
+**GUARD_BATCH cleanup is merged at `909227bb`** (`leotux-guard-batch-cleanup`,
+from `f58f2b65`): `guard_batch()` primed in `install()` so even the first fault
+skips the environment read (the latch point moves to install; nothing in the
+tree sets the variable after it), the `views` Vec built only inside the switch's
+block, `Gate::EveryViewRefused`'s doc naming both refusal sites, and a held-alone
+span case with a positive control (`assert!(guard_batch())` and the gap block
+pinned `clean ∧ protected`). 17 `batch_` tests green, one ignored; prefixed full
+serial 636/2/43 (+1 the new test, the same two descriptor failures); merged-master
+the same. Fresh verdict PASS WITH NOTES, cosmetics folded in at `eafb8c22`. The
+held-clause mutation (drop `|| g.held.contains(block)` from `span_callable`) is
+lethal to the new test when run exactly — run the full `batch_` filter under that
+mutation and it does not finish (it hangs), so the row belongs to the exact test.
+Still switch-off; the arm above is its only runtime use.
 
 **The ledger is wired at `fcf62742`** (`leotux-t017-ledger-wiring`): the population
 line, `mark_sent` over the whole dirty list before the at-send cap, `LookMap` +
