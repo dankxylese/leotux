@@ -6,13 +6,20 @@ logic and tests only (`docs/knowledge-base/t017-ledger-instrument.md`), in that
 note's §12 order, so a run can print a ledger and a verdict. The design is
 `run-dirs/fleet/run102-instrument-design.md` (closed PASS).
 
-Lane state: **`tests-ready`**. This round is the tests for steps 1-5 and the seams
-for step 6, and nothing else. No `cargo`, no Wine, no game: the orchestrator
-measures every gate. The crate does not compile at this head — every new name is
-absent — which is the RED this round is for (the ledger lane's own shape at
-`83c948b0`).
+Lane state: **`production-ready`**. The tests round wrote the nine tests and
+nothing else; the production round (§6) filled the seams and wired `look()`,
+`record()` and `faultbook`. No `cargo`, no Wine, no game in either round: the
+orchestrator measured the RED at `d4215a62` (39 unresolved symbols, nothing else,
+`run-dirs/review-gates/t017-ledger-wiring/red-d4215a62.log`) and measures every
+gate after this one.
 
-Commit: `cb6a0b24` (`tests-ready`).
+Commits, pushed to `origin`:
+
+- `cb6a0b24` — the nine tests, `tests-ready`.
+- `d4215a62` — this log and note §14 (docs only).
+- the wiring commit on top — `JoinTally`, `Ledgers`/`Look`, `Looked`, the three
+  printers, `Terms.w1`'s refusal, `record()`'s marking and `line()`'s print,
+  `look()`'s split dispatch and its pass, `faultbook::v7`; `production-ready`.
 
 ---
 
@@ -206,3 +213,125 @@ These are expectations, not measurements: this lane runs no cargo.
   collector's denominator, not the ledger's.
 - No GPU fixture and no process fixture: every new test is pure, as the ledger's
   tests are.
+
+---
+
+## 6. The production round
+
+`production-ready`. What note §14 said would land, landed: the tests are the spec
+and nothing in them moved except two fixtures' spans (§6.1).
+
+### 6.1 One test correction, and why it is the fixture
+
+`marks_are_made_from_the_whole_dirty_list_before_the_cap` and
+`lost_marks_are_never_reset` wrote their 8 MiB sends at span `(0, 8 MiB)`, an
+exact multiple of 64 KiB, and expected `lost == 129`. 8 MiB at offset 0 is
+**128** pieces; the 129 belongs to the clipped span the ledger lane's test 3 uses
+(`(0x8000, 0x8000 + 8 MiB)` — a copy that does not begin on a 64 KiB boundary
+has a clipped first and last piece). The fixture was wrong, not the marking: it
+now uses the same `0x8000` span, and 129 is what `Knowns::mark` counts there.
+Stated because it is the one edit to a `tests-ready` head.
+
+### 6.2 What changed in production, in note §12's order
+
+1. **`look()`'s dispatch is the split** (§4.1c). Every piece of every carded copy
+   is enumerated on the copy's own grid; its pending set (`dirty ∪ sent`) is cut
+   out with `in_scope_runs`, and the compare dispatches **one run at a time**. A
+   piece with more than `MAXSPLIT` pending runs is excluded whole
+   (`part_pending`); a piece whose `card_sides()` is `None` at the dispatch is
+   `dispatch_skipped`. That is the one behaviour change in the diagnostics path:
+   a piece with one dirty byte is now compared in parts instead of dropped
+   whole — the design's "the exclusion is exact within the piece", and what
+   `Account::closes` is the witness for.
+2. **The ledger's pass is the same walk.** The dispatched pieces' card bytes come
+   back 64 MiB at a time (a window, not the population), and each piece is
+   classified word by word with its CPU side and **two** reads of title memory
+   (the `TITLE-MOVED` guard). `Look::piece` fills the account, `LookFacts`
+   (`in_cell`, `in_cell_late`, `pending_words`) and the new map, and meets both
+   older maps' words for that piece in the same call. `ledger()` is now
+   `JoinTally::new` + `word` per word + `finish`, so the streamed join and the
+   tested one are one implementation.
+3. **`Look::end`** prints the population line, then the previous ledger, then the
+   anchor's (`Join::Anchor`, the anchor's frame, the kept map), builds each
+   `Terms::of(&ledger, gates_ok, &knowns)` and prints `/` refuses with `verdict`,
+   and only then `clear_look()`; `clear_anchor()` at the anchor. It also sweeps
+   the older maps for the words this look did not answer — a copy that left is
+   `gone_absent`, a piece without a card side is `gone_absent` + `no_side`, a
+   skipped dispatch is `unmapped` — so a shrinking population still closes.
+4. **`record()`** marks the submission's whole dirty list before the cap and
+   before its early return, pruned to `CARDED` (the live ids are read from
+   `carded_copies()` once, outside the lock), counts the sends' bytes and ranges
+   for the `repaired by …` clause, and hands the cap's cost to the line
+   (`dropped`, `dropped_bytes`, `noted_bytes`, `marked`, `marked_words`).
+   `line()` prints through `send_line`, and `read()` tags each answer `whole` or
+   `part` from the marks (the words, not the pieces, as §4.3 words it).
+5. **`faultbook::v7`** composes `calibration_missing` → `derive_offset` →
+   `onset_frame` and answers `Covered { offset, spread, book }` / `Missing(slot)` /
+   `NotCovered(onset)`; `ok()` is the harness's half of `gates_ok`.
+6. **`gates_ok()`** is `VICTORY_UPCOPY_GATES=1` — the arm's word, read once,
+   **default off**, so a run whose gates were never asserted prints INCONCLUSIVE
+   on every ledger instead of a PASS nobody earned.
+7. **`Terms.w1`** (note §14): `verdict` refuses `w1 == 0` after the other
+   instrument witnesses and before FAIL.
+8. `LookMap` gained `pieces()` and `piece_runs(id, piece)`; `Sample` is unchanged.
+
+Everything stays inside `if upcheck::on()`: the two `at_rest` call sites and the
+one `record` call site are the ones that were there, `Knowns::mark` only runs
+when the check is on, and no `at_rest` entry was added. The ledger's state is one
+static `Mutex<Option<Ledgers>>` made on first use; `lost` is never reset.
+
+### 6.3 The gate's expected shape
+
+**24 ordinary tests** in the lane: 19 in `host::upcheck::tests` (11 before + 8
+new), 1 in `shadow::relay_tests`, 4 in `faultbook::book_tests` (3 before + `v7`).
+Nine runs:
+
+| filter | matched | run | ignored | shape |
+|---|---|---|---|---|
+| `host::upcheck::tests::the_` | 9 | 7 | 2 | 7 passed, 0 failed, 2 ignored — unchanged: no new test begins with `the_` |
+| `host::upcheck::tests::sent_ever_sees_ranges_the_cap_dropped` | 1 | 1 | 0 | 1 passed |
+| `host::upcheck::tests::a_page_never_taken_is_scored_not_skipped` | 1 | 1 | 0 | 1 passed |
+| `host::upcheck::tests::anchor_only_is_vanished` | 1 | 1 | 0 | 1 passed |
+| `host::upcheck::tests::appeared_cannot_be_bought_by_an_under_count` | 1 | 1 | 0 | 1 passed |
+| `shadow::relay_tests::pending_is_dirty_union_sent` | 1 | 1 | 0 | 1 passed |
+| `faultbook::book_tests::the_` | 3 | 3 | 0 | 3 passed |
+| `host::upcheck::tests::` **the eight new, each by its full path** (§3's table) | 1 each | 1 each | 0 | 8 × 1 passed |
+| `faultbook::book_tests::v7_names_the_book_the_onset_lies_in` | 1 | 1 | 0 | 1 passed |
+
+Fifteen runs in all. `host::upcheck::tests::` is a prefix of every upcheck test,
+so a filter that is not a full path matches more than one and is a gate failure
+(note §11.7's rule) — the eight new filters are full paths for that reason.
+
+### 6.4 The mutation controls, one behavioural pin each
+
+One line each, killed by a named assertion; the orchestrator measures them.
+
+| pin | one line | expected kill |
+|---|---|---|
+| population identity | `Look::piece`: count `in_cell += 1` without `self.map.add(...)` | `population_line_accounts_for_every_byte_it_prints` — `report.map_words == p.in_cell` |
+| population closure | `account()`'s `compared` term: count a skipped piece's bytes as `compared` | same test, the skipped fixture's `!closes()` / `dispatch_skipped` |
+| send split | `send_line`: `s.whole` ↔ `s.part` | `send_line_splits_whole_from_part` |
+| mark before the cap | `record()`: move the `LEDGERS…sent(...)` block below `if all.is_empty() { return None }` | `marks_are_made_from_the_whole_dirty_list_before_the_cap`'s second `mark_sent` (and, at a run, the at-send line's `marked`) |
+| mark's whole list | `mark_sent`: mark `send.ranges` after `b.min(MOST)` | same test — 2048 → 1024 pieces |
+| streamed join | `JoinTally::word` counting one fate twice, or `finish` taking `w1` from the words met | `streamed_join_is_the_ledger_the_seams_pin` (`fates`/`line` equality; `!closes`) |
+| map at the look's end | `Look::end`: `self.ledgers.prev` left as it was | `a_look_fills_the_map_and_the_next_joins_it` (no second line / the wrong `since frame`) |
+| epoch cleared after the join | `Look::begin`: `knowns.clear_look()` | same test — `repaired` becomes `vanished` |
+| anchor label | `Look::end`: build the anchor tally with `Join::Previous` | `anchor_join_is_kept_and_labelled` — `(anchor join)` on `lines[2]`, and `late_split_ok` |
+| anchor kept | `Look::end`: drain the anchor with `prev` | same test, look 4's `8 words in a cell then` on the anchor line |
+| zero-word refusal | `verdict`: drop `if t.w1 == 0` | `a_zero_word_ledger_does_not_pass` — the quiet join PASSes |
+| lost never reset | `Look::end`: `self.ledgers.knowns = Knowns::new(cap)` | `lost_marks_are_never_reset` — the evicted-marks join PASSes |
+| v7 containment | `v7`: `onset_frame` → the first book always | `v7_names_the_book_the_onset_lies_in` — book 5, and the `NotCovered` cases |
+| v7 estimator | `v7`: derive `median(m)` instead of `derive_offset`'s `min(m) − frame` | same test — the equality with the seam's answer |
+
+Two of these are the wiring's own hazards rather than the instrument's — the
+epoch order and the kept anchor map — and they are the ones a run would pay for.
+
+### 6.5 What was not measured
+
+No `cargo` here. The two dependency-free halves were **type-checked** in a
+scratch harness (the `instrument` module plus the nine tests, compiled as a test
+binary; the faultbook `V7` half the same way) so that a borrow or arity error did
+not reach the gate; the harness was **not run** — the numbers are the
+orchestrator's to measure. `look()` and `record()` are the parts no scratch can
+cover: their types come from `Host`, `Shadow` and `windows`, and they are checked
+by the gate's compile and by the run.

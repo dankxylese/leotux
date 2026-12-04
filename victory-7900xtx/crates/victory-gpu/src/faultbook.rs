@@ -257,6 +257,50 @@ pub(crate) fn calibration_missing(books: &[Decoded], slots: &[u64]) -> Option<u6
         .copied()
 }
 
+/// V7 as one answer, for the harness that runs it over the preserved books after
+/// a run (design §7, note §12's last step). It **composes** the three seams and
+/// derives nothing of its own: the offset is [`derive_offset`]'s (`min(m) − one
+/// frame`, not a second estimator), the book is [`onset_frame`]'s containment in
+/// a recorded range, and a missing calibration book is [`calibration_missing`]'s
+/// slot. V1-V7's word is what `Terms::of` takes as `gates_ok`; anything but
+/// `Covered` is INCONCLUSIVE.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum V7 {
+    /// Eight calibration books and an onset inside one of them: the offset, its
+    /// spread, and the book the onset lies in.
+    Covered { offset: f64, spread: f64, book: usize },
+    /// A calibration slot with no book: INCONCLUSIVE, and the slot is named.
+    Missing(u64),
+    /// The onset is not inside any recorded book: the arming frame, a gap between
+    /// two books that are both present, or outside the tiling.
+    NotCovered(Onset),
+}
+
+impl V7 {
+    /// Whether V7 is satisfied: only a covered onset beside eight books is.
+    pub(crate) fn ok(&self) -> bool {
+        matches!(self, V7::Covered { .. })
+    }
+}
+
+/// V7 over the books a run preserved. `slots` is the run's calibration slot map,
+/// `trace` each book's first-frame trace time (book order), `onset` the run's own
+/// first-nonzero frame and `frame` one frame in the trace's seconds.
+pub(crate) fn v7(books: &[Decoded], slots: &[u64], trace: &[f64], onset: u64, frame: f64) -> V7 {
+    if let Some(slot) = calibration_missing(books, slots) {
+        return V7::Missing(slot);
+    }
+    let Some((offset, spread)) = derive_offset(books, trace, frame) else {
+        // Eight books with fewer than eight trace times: no derivation, and no
+        // coverage claim either — the calibration is what V7 is about.
+        return V7::NotCovered(Onset::Uncovered);
+    };
+    match onset_frame(onset, books) {
+        Onset::Covered { book } => V7::Covered { offset, spread, book },
+        other => V7::NotCovered(other),
+    }
+}
+
 #[cfg(test)]
 mod book_tests {
     use super::*;

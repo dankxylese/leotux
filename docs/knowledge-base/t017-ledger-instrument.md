@@ -924,7 +924,11 @@ the four types this round touched (none other short) are in the log, §8.
 Lane `leotux-t017-ledger-wiring` (`worktrees/t017-ledger-wiring`, from master
 `750ff518`), log
 [`2026-12-04-t017-ledger-wiring.md`](logs/2026-12-04-t017-ledger-wiring.md).
-State: **`tests-ready`** — nine tests, no production.
+State: **`production-ready`** — nine tests, then the seams and the wiring.
+**§11.2's "what is deliberately not wired yet" is superseded by this section**: the
+population line, `record()`'s marking, the maps and both prints, `Terms`/`verdict`
+and the V7 harness call are in the tree; Change 6's `watch.rs` counters and
+estimator 2 remain out.
 
 §9 and §12 are the order; this section is what the order needs that §2 did not
 have. Two of its items are *sequence*, which §2's pure seams cannot express:
@@ -956,3 +960,32 @@ second estimator.
 ledger that scored no words is not a PASS. `gates_ok` is still the only
 caller-supplied term; the wiring's intent is a flag the arm sets, default off, so
 an unasserted gate prints INCONCLUSIVE.
+
+### What landed
+
+| item | what it does |
+|---|---|
+| `Looked`, `Ledgers`, `Look<'a>` | the population's ingress and the state across looks: `begin` decides the anchor, `piece` fills the account/map/facts and meets both joins, `end` prints and closes the look |
+| `LookReport`, `Population`, `population_line` | the population line first (V2's `compared/carded`, `closure … closes`, `balances`, `hist`), then one line per join |
+| `JoinTally` | §4.5's decision list, streamed; `ledger()` is now this, driven over a whole map |
+| `Dirty`, `Marked`, `mark_sent` | the whole dirty list, marked before the cap, pruned to `CARDED` |
+| `SendTally`, `send_line` | §4.3's at-send line: whole/part, the cap's drop, the full list's mark |
+| `ANCHOR_JUMP` | 90 copies (design §5.1) |
+| `faultbook::{V7, v7}` | V7's harness answer, composing the three seams |
+
+Three things the tests pinned that the production round had to state in code:
+
+- **`look()`'s dispatch is now the split** (`in_scope_runs`, one dispatch a run):
+  a piece with one pending byte is compared in parts instead of dropped whole.
+  That is the design's §4.1a and the only behaviour change on the diagnostics
+  path; `Account::closes` is its witness and `population_line` prints it.
+- **The pass reads every word of a dispatched piece** (card, CPU side, and two
+  reads of title memory for the guard), 64 MiB of card bytes at a time; that is
+  the cost the design prices, and the reason the join is met during the pass.
+- **`gates_ok`** is `VICTORY_UPCOPY_GATES=1`, default off: an arm that has not
+  asserted V1-V7 gets INCONCLUSIVE, never a PASS.
+
+The one test-side correction: `marks_are_made…` and `lost_marks_are_never_reset`
+now use the clipped `0x8000` span for their 8 MiB sends (129 pieces, as test 3
+pins), not `(0, 8 MiB)` (128). The fixture was wrong; nothing in the marking
+moved.

@@ -147,10 +147,52 @@ struct Stale {
     bytes: u64,
     sends: u64,
     words: u64,
+    /// The words found on pieces the send wrote whole, and on pieces it did not
+    /// write whole (§4.3): an overwrite and an artefact, counted apart.
+    whole: u64,
+    part: u64,
     some: Vec<String>,
 }
 
 static STALE: Mutex<BTreeMap<(u64, u64), Stale>> = Mutex::new(BTreeMap::new());
+
+/// What the at-send check has seen since its last line and cannot put per copy:
+/// the notes the 128 MB cap dropped, the bytes noted before it, and the whole
+/// dirty list's marking (§4.3).
+#[derive(Default)]
+struct Sending {
+    dropped: u64,
+    dropped_bytes: u64,
+    noted_bytes: u64,
+    marked: u64,
+    marked_words: u64,
+}
+
+static SENDING: Mutex<Sending> = Mutex::new(Sending { dropped: 0, dropped_bytes: 0, noted_bytes: 0, marked: 0, marked_words: 0 });
+
+/// The ledger's state for the run (§4.5, the note's §12 order): the maps, the
+/// send marks and the at-send totals. Made on the first look or send under
+/// `on()`; never rebuilt, so `lost` stays cumulative.
+static LEDGERS: Mutex<Option<Ledgers>> = Mutex::new(None);
+
+/// Whether the arm's gates (V1-V7) passed: the one term a look cannot supply
+/// (§2.5). `VICTORY_UPCOPY_GATES=1` is the arm's word; off by default, so a run
+/// whose gates were never asserted prints INCONCLUSIVE rather than a PASS.
+fn gates_ok() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_GATES").is_some_and(|v| v == "1"))
+}
+
+/// The ranges of `ranges` inside `[at, end)`, moved to that piece's own offsets.
+fn within(ranges: &[(usize, usize)], at: usize, end: usize) -> Vec<(usize, usize)> {
+    ranges
+        .iter()
+        .filter_map(|&(a, b)| {
+            let (a, b) = (a.max(at), b.min(end));
+            (a < b).then_some((a - at, b - at))
+        })
+        .collect()
+}
 
 /// Records the looks at what `dirty` sends up into `list`, ahead of the
 /// sends.
@@ -159,16 +201,45 @@ pub(super) fn record(
     list: &ID3D12GraphicsCommandList,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Looks> {
+    // The ledger's marks, from the submission's **whole** dirty list and before
+    // the at-send cap below can drop a note — and ahead of the early return, so a
+    // submission with nothing noted still marks (§4.3).
+    {
+        let live: std::collections::BTreeSet<u64> = crate::shadow::carded_copies().iter().map(|s| s.id()).collect();
+        let sends: Vec<Dirty> = dirty.iter().map(|(s, r)| Dirty { id: s.id(), span: s.span(), ranges: r.clone() }).collect();
+        let marked = LEDGERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Ledgers::new)
+            .sent(&sends, |id| live.contains(&id));
+        let mut sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        sending.marked += marked.pieces;
+        sending.marked_words += marked.words;
+    }
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut all: Vec<(std::sync::Arc<Shadow>, Noted)> = Vec::new();
-    let mut total = 0;
+    let mut total = 0usize;
+    let (mut noted_bytes, mut dropped, mut dropped_bytes) = (0u64, 0u64, 0u64);
     for (shadow, _) in dirty {
         for taken in noted.remove(&shadow.id()).unwrap_or_default() {
-            total += 2 * taken.was.len();
+            let n = 2 * taken.was.len();
+            noted_bytes += n as u64;
+            total += n;
             if total <= MOST {
                 all.push((shadow.clone(), taken));
+            } else {
+                // The cap's cost, named: a note it drops is a piece of the
+                // submission the look did not make (§4.3).
+                dropped += 1;
+                dropped_bytes += n as u64;
             }
         }
+    }
+    {
+        let mut sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        sending.noted_bytes += noted_bytes;
+        sending.dropped += dropped;
+        sending.dropped_bytes += dropped_bytes;
     }
     if all.is_empty() {
         return None;
@@ -222,6 +293,7 @@ impl Looks {
     pub(super) fn read(self) {
         // SAFETY: the mapping holds an answer for each; the card has run.
         let answers = unsafe { std::slice::from_raw_parts(self.found.1 as *const [u32; 4], self.of.len()) };
+        let knowns = LEDGERS.lock().unwrap_or_else(|e| e.into_inner());
         let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
         for ((shadow, bytes), &[words, at, card, cpu]) in self.of.iter().zip(answers) {
             let (start, len) = shadow.span();
@@ -231,11 +303,23 @@ impl Looks {
             if words > 0 {
                 e.sends += 1;
                 e.words += u64::from(words);
+                // Whether the piece the send looked at went up whole (§4.3): the
+                // marks are the submission's whole dirty list, so this is the
+                // overwrite half of the finding, not the artefact.
+                let how = knowns
+                    .as_ref()
+                    .map_or(SentHow::Never, |l| l.knowns().sent(shadow.id(), shadow.card_piece_of(at as usize) as usize));
+                match how {
+                    SentHow::Whole => e.whole += u64::from(words),
+                    SentHow::Part => e.part += u64::from(words),
+                    SentHow::Never => {}
+                }
                 if e.some.len() < 4 {
                     e.some.push(format!("{words} words from +{at:#x} (card {card:#x}, sent {cpu:#x}; {})", known(shadow.id(), at as usize)));
                 }
             }
         }
+        drop(knowns);
         line(&mut stale);
     }
 }
@@ -249,15 +333,25 @@ fn line(stale: &mut BTreeMap<(u64, u64), Stale>) {
         return;
     }
     let all = std::mem::take(stale);
+    let sending = std::mem::take(&mut *SENDING.lock().unwrap_or_else(|e| e.into_inner()));
     let sum = |f: fn(&Stale) -> u64| all.values().map(f).sum::<u64>();
     tracing::info!(
         frame = crate::frame::current(),
-        "up-copy check: {} pieces ({} KB) sent up again in {} buffers; {} of them put an older value over {} words the card had written",
-        sum(|s| s.looked),
-        sum(|s| s.bytes) >> 10,
-        all.len(),
-        sum(|s| s.sends),
-        sum(|s| s.words),
+        "{}",
+        send_line(&SendTally {
+            looked: sum(|s| s.looked),
+            bytes: sum(|s| s.bytes),
+            buffers: all.len() as u64,
+            sends: sum(|s| s.sends),
+            words: sum(|s| s.words),
+            whole: sum(|s| s.whole),
+            part: sum(|s| s.part),
+            dropped: sending.dropped,
+            dropped_bytes: sending.dropped_bytes,
+            noted_bytes: sending.noted_bytes,
+            marked: sending.marked,
+            marked_words: sending.marked_words,
+        }),
     );
     let mut worst: Vec<_> = all.into_iter().filter(|(_, s)| s.words > 0).collect();
     worst.sort_by_key(|(_, s)| std::cmp::Reverse(s.words));
@@ -519,81 +613,235 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
 fn look(host: &Host) -> Option<u64> {
     let pass = pass(host)?;
     let copies = crate::shadow::carded_copies();
-    // (copy, offset, bytes)
-    let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
-    for shadow in &copies {
-        // What has not gone up yet differs rightly.
+    let frame = crate::frame::current();
+
+    // One piece of the population as this look enumerated it: the copy's own grid
+    // (§5.2), its pending set in that grid's offsets, the in-scope runs the
+    // compare dispatches (§4.1c), and the take note of its page.
+    struct Planned {
+        copy: usize,
+        piece: u32,
+        at: usize,
+        len: usize,
+        dirty: Vec<(usize, usize)>,
+        sent: Vec<(usize, usize)>,
+        /// `None`: more than `MAXSPLIT` pending runs, excluded whole.
+        runs: Option<Vec<(usize, usize)>>,
+        take: u64,
+        card_side: bool,
+        skipped: bool,
+    }
+
+    let mut planned: Vec<Planned> = Vec::new();
+    for (copy, shadow) in copies.iter().enumerate() {
+        // What has not gone up yet, and what went up and has not come down: both
+        // are pending (§4.1a, F5).
         let dirty = shadow.card_dirty_now();
+        let sent = shadow.card_sent_now();
+        let card_side = shadow.card_sides().is_some();
         let len = shadow.span().1 as usize & !3;
         if len == 0 {
             continue;
         }
         // The copy's own pieces (§5.2): the take note, the card's compare and
-        // this pass must name one 64 KiB cell, and a copy whose start is not
-        // 64 KiB aligned has a clipped first and last piece. `at / PIECE` would
-        // be the wrong grid for those.
-        for i in shadow.pieces(0, len) {
-            let (at, end) = shadow.piece(i);
+        // this pass must name one 64 KiB cell; a copy whose start is not 64 KiB
+        // aligned has a clipped first and last piece.
+        for piece in shadow.pieces(0, len) {
+            let (at, end) = shadow.piece(piece);
             let end = end.min(len);
             if at >= end {
                 continue;
             }
             let n = end - at;
-            if !dirty.iter().any(|&(a, b)| a < end && b > at) {
-                pieces.push((shadow.clone(), at, n));
+            let dirty = within(&dirty, at, at + n);
+            let sent = within(&sent, at, at + n);
+            let runs = in_scope_runs((0, n), &pending_ranges(&dirty, &sent));
+            planned.push(Planned {
+                copy,
+                piece: piece as u32,
+                at,
+                len: n,
+                dirty,
+                sent,
+                runs,
+                take: shadow.card_take(at).unwrap_or(0),
+                card_side,
+                skipped: false,
+            });
+        }
+    }
+
+    // One dispatch an in-scope run: a piece is compared in parts instead of being
+    // dropped whole for one pending byte, and a piece with more than `MAXSPLIT`
+    // pending runs is excluded whole (`Account`'s `part_pending`).
+    let mut dispatch: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, piece) in planned.iter().enumerate() {
+        if !piece.card_side {
+            continue;
+        }
+        let Some(runs) = &piece.runs else { continue };
+        for &(a, b) in runs {
+            if a < b {
+                dispatch.push((index, piece.at + a, b - a));
             }
         }
     }
-    if pieces.is_empty() {
-        return Some(0);
-    }
-    let size = (pieces.len() as u64 * ANSWER).next_multiple_of(256);
-    let (found, answers) = host.shared_buffer(size)?;
-    // SAFETY: a mapping of that size.
-    unsafe { std::ptr::write_bytes(answers, 0, size as usize) };
-    run(host, |list| {
-        // SAFETY: an open list; live buffers (held by `pieces`).
-        unsafe {
-            list.SetComputeRootSignature(&pass.root);
-            list.SetPipelineState(&pass.pso);
-            list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
-            let mut bound = 0;
-            for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((staging, ..)) = shadow.card_sides() else {
-                    continue;
-                };
-                if bound != shadow.id() {
-                    bound = shadow.id();
-                    list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                    list.SetComputeRootShaderResourceView(2, staging.GetGPUVirtualAddress());
+    let mut words: Vec<u64> = vec![0; planned.len()];
+    if !dispatch.is_empty() {
+        let size = (dispatch.len() as u64 * ANSWER).next_multiple_of(256);
+        let (found, answers) = host.shared_buffer(size)?;
+        // SAFETY: a mapping of that size.
+        unsafe { std::ptr::write_bytes(answers, 0, size as usize) };
+        run(host, |list| {
+            // SAFETY: an open list; live buffers (held by `copies`).
+            unsafe {
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(&pass.pso);
+                list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
+                let mut bound = u64::MAX;
+                for (i, &(index, at, n)) in dispatch.iter().enumerate() {
+                    let shadow = &copies[planned[index].copy];
+                    let Some((staging, ..)) = shadow.card_sides() else {
+                        // In the dispatch list, not dispatched: the account names
+                        // it as `dispatch_skipped` (§4.1a).
+                        planned[index].skipped = true;
+                        continue;
+                    };
+                    if bound != shadow.id() {
+                        bound = shadow.id();
+                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootShaderResourceView(2, staging.GetGPUVirtualAddress());
+                    }
+                    let at = at as u32;
+                    let constants = [at, (n / 4) as u32, at, at, (i as u64 * ANSWER) as u32];
+                    list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                    list.Dispatch((n / 4).div_ceil(64) as u32, 1, 1);
                 }
-                let at = *at as u32;
-                let constants = [at, (*n / 4) as u32, at, at, (i as u64 * ANSWER) as u32];
-                list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
-                list.Dispatch((*n / 4).div_ceil(64) as u32, 1, 1);
+            }
+        })?;
+        // SAFETY: the mapping holds an answer for each; the card has run.
+        let answers = unsafe { std::slice::from_raw_parts(answers as *const [u32; 4], dispatch.len()) };
+        for (i, answer) in answers.iter().enumerate() {
+            words[dispatch[i].0] += u64::from(answer[0]);
+        }
+    }
+
+    // The ledger's pass: one look's population, its map and its joins, in this
+    // same walk (§12's first step). The dispatched pieces' card bytes come back a
+    // window at a time, so a look never maps the whole population on the CPU side.
+    const WINDOW: usize = 64 << 20;
+    let window = (WINDOW / PIECE).max(1);
+    let report = {
+        let mut guard = LEDGERS.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(Ledgers::new);
+        let mut look = state.begin(frame, copies.len() as u64);
+        let counted: Vec<usize> = (0..planned.len())
+            .filter(|&index| planned[index].card_side && !planned[index].skipped && planned[index].runs.is_some())
+            .collect();
+        let mut done = vec![false; planned.len()];
+        for chunk in counted.chunks(window) {
+            let (held, data) = host.shared_buffer((chunk.len() * PIECE) as u64)?;
+            run(host, |list| {
+                // SAFETY: an open list; live buffers, the ranges in them.
+                unsafe {
+                    for (slot, &index) in chunk.iter().enumerate() {
+                        let piece = &planned[index];
+                        let shadow = &copies[piece.copy];
+                        let base = (slot * PIECE) as u64;
+                        for &(a, b) in piece.runs.as_ref().expect("a counted piece has runs") {
+                            list.CopyBufferRegion(&held, base + a as u64, &shadow.buffer, (piece.at + a) as u64, (b - a) as u64);
+                        }
+                    }
+                }
+            })?;
+            for (slot, &index) in chunk.iter().enumerate() {
+                let piece = &planned[index];
+                let shadow = &copies[piece.copy];
+                let start = shadow.span().0 as usize;
+                // SAFETY: the mapping; the copies into it have run.
+                let card = unsafe { std::slice::from_raw_parts(data.add(slot * PIECE).cast_const(), piece.len) };
+                let mut samples = vec![NIL; piece.len / 4];
+                let mut mapped = true;
+                for &(a, b) in piece.runs.as_ref().expect("a counted piece has runs") {
+                    let cpu = shadow.card_held(piece.at + a, b - a);
+                    let mut title = vec![0u8; b - a];
+                    let mut again = vec![0u8; b - a];
+                    // Two reads of the same title words: the guard that keeps a
+                    // title write between them from scoring `NEITHER` (§4.4).
+                    mapped &= read_into((start + piece.at + a) as *const u8, &mut title);
+                    mapped &= read_into((start + piece.at + a) as *const u8, &mut again);
+                    let word = |buf: &[u8], k: usize| u32::from_le_bytes([buf[k], buf[k + 1], buf[k + 2], buf[k + 3]]);
+                    for k in (0..(b - a) & !3).step_by(4) {
+                        samples[(a + k) / 4] = Sample {
+                            card: word(card, a + k),
+                            cpu: word(&cpu, k),
+                            title: word(&title, k),
+                            title_again: word(&again, k),
+                            card_side: true,
+                            pending: None,
+                            mapped: true,
+                        };
+                    }
+                }
+                let l = Looked {
+                    id: shadow.id(),
+                    piece: piece.piece,
+                    len: piece.len,
+                    card_side: piece.card_side,
+                    mapped,
+                    skipped: piece.skipped,
+                    dirty: piece.dirty.clone(),
+                    sent: piece.sent.clone(),
+                    take: piece.take,
+                };
+                look.piece(l, &samples);
+                done[index] = true;
             }
         }
-    })?;
-    // SAFETY: the mapping holds an answer for each; the card has run.
-    let answers = unsafe { std::slice::from_raw_parts(answers as *const [u32; 4], pieces.len()) };
-    let differs: Vec<Differs> = pieces
+        // The pieces the compare did not dispatch still have their account's
+        // entry — no card side, excluded whole, or a skipped dispatch — and the
+        // population line is over every piece of every carded copy (§4.1c).
+        for (index, piece) in planned.iter().enumerate() {
+            if done[index] {
+                continue;
+            }
+            let shadow = &copies[piece.copy];
+            look.piece(
+                Looked {
+                    id: shadow.id(),
+                    piece: piece.piece,
+                    len: piece.len,
+                    card_side: piece.card_side,
+                    mapped: true,
+                    skipped: piece.skipped,
+                    dirty: piece.dirty.clone(),
+                    sent: piece.sent.clone(),
+                    take: piece.take,
+                },
+                &[],
+            );
+        }
+        let report = look.end(gates_ok());
+        drop(guard);
+        report
+    };
+    // The population line and the ledgers, in §12's order.
+    for line in &report.lines {
+        tracing::info!("{line}");
+    }
+
+    let differs: Vec<Differs> = planned
         .iter()
-        .zip(answers)
-        .filter(|(_, a)| a[0] > 0)
-        .map(|((shadow, at, len), a)| Differs {
-            shadow: shadow.clone(),
-            at: *at,
-            len: *len,
-            words: a[0],
-        })
+        .enumerate()
+        .filter(|(index, piece)| words[*index] > 0 && !piece.skipped)
+        .map(|(index, piece)| Differs { shadow: copies[piece.copy].clone(), at: piece.at, len: piece.len, words: words[index] as u32 })
         .collect();
-    let bytes: u64 = pieces.iter().map(|p| p.2 as u64).sum();
-    let words: u64 = differs.iter().map(|d| u64::from(d.words)).sum();
+    let total: u64 = differs.iter().map(|d| u64::from(d.words)).sum();
     tracing::info!(
-        frame = crate::frame::current(),
-        "up-copy check at rest: {} copies, {} MB; {words} words in {} pieces of them differ from the CPU's side",
+        frame,
+        "up-copy check at rest: {} copies, {} MB; {total} words in {} pieces of them differ from the CPU's side",
         copies.len(),
-        bytes >> 20,
+        report.population.account.compared >> 20,
         differs.len()
     );
     if differs.is_empty() {
@@ -668,27 +916,27 @@ fn look(host: &Host) -> Option<u64> {
             some.join("; ")
         );
     }
-    Some(words)
+    Some(total)
 }
 
-/// The ledger's pure seams (design §4.1, §4.3, §4.4, §4.5, §10): the cell, the
-/// population's closure, the sent attribute, the fates, the two joins and the
-/// verdict. Nothing here touches a device, a lock or the title, so every rule
+/// The ledger (design §4.1, §4.3, §4.4, §4.5, §10): the cell, the population's
+/// closure, the sent attribute, the fates, the two joins, the verdict — and, at
+/// the end, the wiring that drives them across looks (`Ledgers`/`Look`) and the
+/// two prints. Nothing here touches a device, a lock or the title, so every rule
 /// of the instrument is testable without one (`host::upcheck::tests`); `look()`
-/// and `record()` reach it as the population and print wiring lands.
+/// and `record()` are the callers.
 ///
 /// Re-exported flat below, because the tests name these as `upcheck`'s own
 /// (`use super::*`), and the design names them in `host/upcheck.rs`.
 ///
-/// **Every item carries `#[cfg_attr(not(test), allow(dead_code))]`** — "this
-/// exists for the wiring, which is the next round" — so a production build is
-/// quiet about the seams and still warns about anything nobody annotated. The
-/// four that used to hide incompleteness are read now: `KNOWN_CAP` by
-/// `Knowns::default`, `no_side`, `pending_words` and `sent_mb`/`sent_ranges` by
-/// `Ledger::line`, and the anchor epoch by `Knowns::anchor` (and so by the
-/// `repaired`/`vanished` split, §4.5).
+/// **Every item carries `#[cfg_attr(not(test), allow(dead_code))]`** — the ones
+/// only the tests call are quiet in a production build, and anything nobody
+/// annotated still warns. The four that used to hide incompleteness are read now:
+/// `KNOWN_CAP` by `Knowns::default`, `no_side`, `pending_words` and
+/// `sent_mb`/`sent_ranges` by `Ledger::line`, and the anchor epoch by
+/// `Knowns::anchor` (and so by the `repaired`/`vanished` split, §4.5).
 pub(crate) mod instrument {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::PIECE;
 
@@ -1457,6 +1705,20 @@ pub(crate) mod instrument {
         pub(crate) fn runs(&self) -> usize {
             self.pieces.iter().map(|p| p.runs.len()).sum()
         }
+
+        /// The pieces the map holds, in the order they were added: what the join's
+        /// sweep walks for the words a look did not meet.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn pieces(&self) -> &[PieceCells] {
+            &self.pieces
+        }
+
+        /// The runs of one piece, or none when the map has nothing there. A linear
+        /// scan: a look meets a few thousand pieces against a map of a few hundred.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn piece_runs(&self, id: u64, piece: u32) -> &[Run] {
+            self.pieces.iter().find(|p| p.id == id && p.piece == piece).map_or(&[], |p| &p.runs)
+        }
     }
 
     /// What a counter or a print line says a map holds — kept only so that a
@@ -1610,58 +1872,13 @@ pub(crate) mod instrument {
         now: impl Fn(&Before) -> Now,
         facts: LookFacts,
     ) -> Ledger {
-        let w1 = map.len();
-        let mut fates = [0u64; FATES];
-        let (mut persisted_late, mut moved_late, mut anchor_only, mut no_side) = (0, 0, 0, 0);
+        // One implementation of §4.5's decision list, driven over the whole map:
+        // the wiring meets the same words a piece at a time, through [`JoinTally`].
+        let mut tally = JoinTally::new(join, map);
         for before in map.iter() {
-            let at = now(&before);
-            let f = fate(&before, &at);
-            fates[f as usize] += 1;
-            if at.standing == Standing::NoCardSide {
-                no_side += 1;
-            }
-            if before.late {
-                match f {
-                    Fate::Persisted => persisted_late += 1,
-                    Fate::Moved => moved_late += 1,
-                    _ => {}
-                }
-            }
-            // The residual, computed apart from the fate table: no cell now,
-            // and none of §4.5's explained exits.
-            let explained = !at.carded
-                || at.standing == Standing::NoCardSide
-                || !at.mapped
-                || (before.take > 0 && at.take == 0)
-                || at.part_pending
-                || at.pending.is_some()
-                || at.sent
-                || matches!(at.standing, Standing::TitleMoved | Standing::In(_));
-            if !explained {
-                anchor_only += 1;
-            }
+            tally.word(&before, now(&before));
         }
-        let kept = fates[Fate::Persisted as usize] + fates[Fate::Moved as usize];
-        let kept_late = persisted_late + moved_late;
-        Ledger {
-            join,
-            since_frame: map.frame,
-            w1,
-            basis: if claimed.frame == map.frame && claimed.words == w1 { Basis::Own } else { Basis::Drained },
-            fates,
-            persisted_late,
-            moved_late,
-            // Only meaningful under `population_ok`; printed with it.
-            appeared: facts.in_cell.saturating_sub(kept),
-            appeared_late: facts.in_cell_late.saturating_sub(kept_late),
-            in_cell_late: facts.in_cell_late,
-            anchor_only,
-            no_side,
-            population_ok: facts.in_cell >= kept && facts.in_cell_late >= kept_late && facts.in_cell_late <= facts.in_cell,
-            sent_mb: facts.sent_mb,
-            sent_ranges: facts.sent_ranges,
-            pending_words: facts.pending_words,
-        }
+        tally.finish(claimed, facts)
     }
 
     /// §10's verdict.
@@ -1683,6 +1900,9 @@ pub(crate) mod instrument {
     #[derive(Clone, Copy, Default, Debug)]
     pub(crate) struct Terms {
         pub gates_ok: bool,
+        /// The ledger's own `W1`: a ledger that scored no words is no claim
+        /// (note §14), so `verdict` refuses it before anything else is read.
+        pub w1: u64,
         pub persisted: u64,
         pub moved: u64,
         pub appeared: u64,
@@ -1745,6 +1965,7 @@ pub(crate) mod instrument {
                 population_ok: ledger.population_ok,
                 no_side: ledger.no_side,
                 sent_ever_lost: knowns.lost,
+                w1: ledger.w1,
             }
         }
     }
@@ -1752,15 +1973,21 @@ pub(crate) mod instrument {
     /// §10's one ordered list. The gates come first — a failed V1-V7 is no
     /// claim at all — then the instrument's own witnesses (`basis`, `closes`,
     /// `identity_ok`, `population_ok`, the late split, `no_side`,
-    /// `sent_ever_lost`), so a drained basis, a lost mark or an anchor ledger
-    /// carrying late words cannot reach a PASS by a caller forgetting to AND
-    /// it in; then FAIL, which `appeared` can no longer veto.
+    /// `sent_ever_lost`, and at least one word scored), so a drained basis, a lost
+    /// mark, an anchor ledger carrying late words or a ledger of no words cannot
+    /// reach a PASS by a caller forgetting to AND it in; then FAIL, which
+    /// `appeared` can no longer veto.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn verdict(t: &Terms) -> Verdict {
         if !t.gates_ok {
             return Verdict::Inconclusive;
         }
         if t.basis != Basis::Own || !t.closes || !t.identity_ok || !t.population_ok || !t.late_split_ok {
+            return Verdict::Inconclusive;
+        }
+        if t.w1 == 0 {
+            // A ledger of no words closes on nothing: it is not evidence of a
+            // clean layer, and a run that opens quiet must not PASS here.
             return Verdict::Inconclusive;
         }
         if t.sent_ever_lost > 0 || t.no_side > 0 {
@@ -1773,6 +2000,637 @@ pub(crate) mod instrument {
             return Verdict::Inconclusive;
         }
         Verdict::Pass
+    }
+
+    // ---- the wiring: the population, the marks, the joins, the prints ----
+
+    /// One piece of a look's population, as `look()` read it (§4.1, §4.1a): the
+    /// copy's own grid, the card side and the title mapping, whether the dispatch
+    /// was made, what has not been settled in the piece (**piece-relative**
+    /// offsets), and the take note of the page the piece starts on.
+    ///
+    /// The piece's own terms — `card_side`, `mapped`, the pending runs — are
+    /// filled from here and never from a caller's [`Sample`], so a caller cannot
+    /// declare a word out of scope, in a cell, or repaired.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Debug)]
+    pub(crate) struct Looked {
+        pub id: u64,
+        pub piece: u32,
+        pub len: usize,
+        pub card_side: bool,
+        pub mapped: bool,
+        pub skipped: bool,
+        pub dirty: Vec<(usize, usize)>,
+        pub sent: Vec<(usize, usize)>,
+        pub take: u64,
+    }
+
+    /// The look's population as its line prints it: the account, the copies it
+    /// covers, and the words the same pass put in a cell (`in_cell` is the new
+    /// map's own length — one enumeration, not two).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Debug)]
+    pub(crate) struct Population {
+        pub frame: u64,
+        pub copies: u64,
+        /// Copies first printed after the anchor that this look saw.
+        pub late: u64,
+        /// Words of a dispatched piece the pass classified.
+        pub read: u64,
+        pub in_cell: u64,
+        pub in_cell_late: u64,
+        pub pending_words: u64,
+        pub account: Account,
+    }
+
+    /// What a look prints: the population line first, then one line per join, and
+    /// the verdict of each — the anchor's labelled `Join::Anchor`, so V4's late
+    /// split is read where it is a fault and not silently disabled by a
+    /// `Previous` label.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Debug)]
+    pub(crate) struct LookReport {
+        pub anchor: bool,
+        pub population: Population,
+        /// The map this look filled: the next look's `W1`.
+        pub map_words: u64,
+        pub lines: Vec<String>,
+        pub verdicts: Vec<(Join, Verdict)>,
+    }
+
+    /// §4.1c's population line: the terms that must sum to `carded`, the bytes
+    /// actually compared against it (V2's numerator), the late sub-count, and the
+    /// histogram that makes `MAXSPLIT` a measurement.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn population_line(p: &Population) -> String {
+        let a = &p.account;
+        format!(
+            "up-copy population at rest, frame {}: {} copies ({} late); compared {}/{} bytes in {} pieces, {} dispatches \
+             (reference {}, ceiling {}); {} words in a cell of {} read ({} in late copies), {} now pending; skipped {} bytes \
+             in {} pieces, {} without a card side; closure {}+{}+{}+{} = {} closes {}; balances {}; hist {:?}",
+            p.frame,
+            p.copies,
+            p.late,
+            a.compared,
+            a.carded,
+            a.in_pieces,
+            a.dispatches,
+            a.dispatch_reference(),
+            a.dispatch_ceiling(),
+            p.in_cell,
+            p.read,
+            p.in_cell_late,
+            p.pending_words,
+            a.dispatch_skipped,
+            a.skipped_pieces,
+            a.no_card_side,
+            a.compared,
+            a.pending(),
+            a.part_pending,
+            a.no_card_side,
+            a.carded,
+            if a.closes() { "yes" } else { "no" },
+            if a.balances() { "yes" } else { "no" },
+            a.hist,
+        )
+    }
+
+    /// One join's ledger, accumulated word by word as the look meets the older
+    /// map's pieces (§4.5). The decision list is [`fate`]'s and nothing else:
+    /// [`ledger`] is this, driven over a whole map, so the streamed join and the
+    /// tested one cannot drift.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Debug)]
+    pub(crate) struct JoinTally {
+        join: Join,
+        frame: u64,
+        w1: u64,
+        fates: [u64; FATES],
+        persisted_late: u64,
+        moved_late: u64,
+        anchor_only: u64,
+        no_side: u64,
+    }
+
+    impl JoinTally {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn new(join: Join, map: &LookMap) -> JoinTally {
+            JoinTally {
+                join,
+                frame: map.frame,
+                w1: map.len(),
+                fates: [0; FATES],
+                persisted_late: 0,
+                moved_late: 0,
+                anchor_only: 0,
+                no_side: 0,
+            }
+        }
+
+        /// One word of the older map, at this look: its fate, counted once.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn word(&mut self, before: &Before, now: Now) -> Fate {
+            let f = fate(before, &now);
+            self.fates[f as usize] += 1;
+            if now.standing == Standing::NoCardSide {
+                self.no_side += 1;
+            }
+            if before.late {
+                match f {
+                    Fate::Persisted => self.persisted_late += 1,
+                    Fate::Moved => self.moved_late += 1,
+                    _ => {}
+                }
+            }
+            // The residual, computed apart from the fate table: no cell now, and
+            // none of §4.5's explained exits.
+            let explained = !now.carded
+                || now.standing == Standing::NoCardSide
+                || !now.mapped
+                || (before.take > 0 && now.take == 0)
+                || now.part_pending
+                || now.pending.is_some()
+                || now.sent
+                || matches!(now.standing, Standing::TitleMoved | Standing::In(_));
+            if !explained {
+                self.anchor_only += 1;
+            }
+            f
+        }
+
+        /// The ledger of the words met. `claimed` is what a print line or a
+        /// counter says the map holds: anything but the map's own frame and
+        /// length is `Basis::Drained` (the T036 rule).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn finish(self, claimed: MapStamp, facts: LookFacts) -> Ledger {
+            let kept = self.fates[Fate::Persisted as usize] + self.fates[Fate::Moved as usize];
+            let kept_late = self.persisted_late + self.moved_late;
+            Ledger {
+                join: self.join,
+                since_frame: self.frame,
+                w1: self.w1,
+                basis: if claimed.frame == self.frame && claimed.words == self.w1 { Basis::Own } else { Basis::Drained },
+                fates: self.fates,
+                persisted_late: self.persisted_late,
+                moved_late: self.moved_late,
+                // Only meaningful under `population_ok`; printed with it.
+                appeared: facts.in_cell.saturating_sub(kept),
+                appeared_late: facts.in_cell_late.saturating_sub(kept_late),
+                in_cell_late: facts.in_cell_late,
+                anchor_only: self.anchor_only,
+                no_side: self.no_side,
+                population_ok: facts.in_cell >= kept && facts.in_cell_late >= kept_late && facts.in_cell_late <= facts.in_cell,
+                sent_mb: facts.sent_mb,
+                sent_ranges: facts.sent_ranges,
+                pending_words: facts.pending_words,
+            }
+        }
+    }
+
+    /// One entry of a submission's dirty list, as `record()` receives it: the
+    /// copy, its span, and the ranges a send took up.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Debug)]
+    pub(crate) struct Dirty {
+        pub id: u64,
+        pub span: (u64, u64),
+        pub ranges: Vec<(usize, usize)>,
+    }
+
+    /// What a marking covered: the copy-pieces now marked for the copies of the
+    /// list, and the words the ranges hold. Both are the **whole** list's — the
+    /// at-send cap never touches them (§4.3).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Default, Clone, Copy, Debug)]
+    pub(crate) struct Marked {
+        pub pieces: u64,
+        pub words: u64,
+    }
+
+    /// Marks every send of the dirty list in both epochs (§4.3), pruned to the
+    /// copies still in `CARDED`. Takes ids and spans, not `Shadow`s, so the
+    /// marking is testable without a device; called from `record()` before its
+    /// at-send cap and before its early return.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn mark_sent(knowns: &mut Knowns, sends: &[Dirty], live: impl Fn(u64) -> bool) -> Marked {
+        knowns.prune(&live);
+        let mut marked = Marked::default();
+        for send in sends {
+            if !live(send.id) {
+                continue;
+            }
+            knowns.mark(send.id, send.span, &send.ranges);
+            marked.pieces += knowns.map.get(&send.id).map_or(0, |k| k.any.count()) as u64;
+            let len = send.span.1.saturating_sub(send.span.0) as usize;
+            for &(a, b) in &send.ranges {
+                marked.words += (b.min(len).saturating_sub(a) / 4) as u64;
+            }
+        }
+        marked
+    }
+
+    /// The at-send check's totals for one line (§4.3): what it looked at, what it
+    /// found, how much of that stood on a piece a send wrote whole, what the cap
+    /// dropped, and what the whole dirty list marked.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Default, Clone, Copy, Debug)]
+    pub(crate) struct SendTally {
+        pub looked: u64,
+        pub bytes: u64,
+        pub buffers: u64,
+        pub sends: u64,
+        pub words: u64,
+        pub whole: u64,
+        pub part: u64,
+        pub dropped: u64,
+        pub dropped_bytes: u64,
+        pub noted_bytes: u64,
+        pub marked: u64,
+        pub marked_words: u64,
+    }
+
+    /// The at-send line (§4.3). `whole`/`part` are the words found on pieces the
+    /// send covered whole or only in part; `dropped`/`noted` are the cap's cost;
+    /// `marked` is the whole list's, before the cap.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn send_line(s: &SendTally) -> String {
+        format!(
+            "up-copy check: {} pieces ({} KB) sent up again in {} buffers; {} of them hold {} words the card's bytes differ \
+             from the CPU side at, {} of those on pieces this send writes whole and {} on pieces it does not write whole; \
+             {} pieces noted for it were not looked at ({} MB, the {} MB cap); {} MB were noted; {} pieces ({} words) marked \
+             sent before the cap",
+            s.looked,
+            s.bytes >> 10,
+            s.buffers,
+            s.sends,
+            s.words,
+            s.whole,
+            s.part,
+            s.dropped,
+            s.dropped_bytes >> 20,
+            super::MOST >> 20,
+            s.noted_bytes >> 20,
+            s.marked,
+            s.marked_words,
+        )
+    }
+
+    /// The copies a look's `copies` must exceed the look before it by, to be the
+    /// anchor (§5.1: run102's burst, 97 copies between two looks).
+    pub(crate) const ANCHOR_JUMP: u64 = 90;
+
+    /// The ledger across looks (§4.5, note §12's order): the previous look's map,
+    /// the anchor's, the send marks and the at-send totals. One per run;
+    /// `record()` marks it and `look()` closes each look on it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) struct Ledgers {
+        knowns: Knowns,
+        prev: Option<LookMap>,
+        anchor: Option<LookMap>,
+        /// The ids the anchor look's population named: a copy first printed after
+        /// it is `late`, whatever its id (§5.1).
+        anchor_ids: BTreeSet<u64>,
+        /// The previous look's copy count, for the anchor rule.
+        last_copies: u64,
+        /// The sends `record()` marked since the previous look: the `repaired by
+        /// … MB sent in … ranges` clause's own numbers.
+        sent_bytes: u64,
+        sent_ranges: u64,
+    }
+
+    impl Ledgers {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn new() -> Ledgers {
+            Ledgers::with_cap(KNOWN_CAP)
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn with_cap(cap: usize) -> Ledgers {
+            Ledgers {
+                knowns: Knowns::new(cap),
+                prev: None,
+                anchor: None,
+                anchor_ids: BTreeSet::new(),
+                last_copies: 0,
+                sent_bytes: 0,
+                sent_ranges: 0,
+            }
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn knowns(&self) -> &Knowns {
+            &self.knowns
+        }
+
+        /// `record()`'s door: the whole dirty list is marked before the at-send
+        /// cap can drop a note, pruned to `CARDED`; the ranges are also counted
+        /// for the line's `repaired by …` clause.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn sent(&mut self, sends: &[Dirty], live: impl Fn(u64) -> bool) -> Marked {
+            let marked = mark_sent(&mut self.knowns, sends, live);
+            for send in sends {
+                let len = send.span.1.saturating_sub(send.span.0) as usize;
+                for &(a, b) in &send.ranges {
+                    let b = b.min(len);
+                    if a < b {
+                        self.sent_bytes += (b - a) as u64;
+                        self.sent_ranges += 1;
+                    }
+                }
+            }
+            marked
+        }
+
+        /// A look begins: is it the anchor (the first look whose copies exceed the
+        /// look before it by [`ANCHOR_JUMP`]), and the joins it must answer.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn begin(&mut self, frame: u64, copies: u64) -> Look<'_> {
+            let anchor = self.anchor.is_none() && copies >= self.last_copies + ANCHOR_JUMP;
+            let mut tallies = [None, None];
+            for join in [Join::Previous, Join::Anchor] {
+                if let Some(map) = older(self, join) {
+                    tallies[join_index(join)] = Some(JoinTally::new(join, map));
+                }
+            }
+            Look {
+                ledgers: self,
+                frame,
+                copies,
+                anchor,
+                late_ids: BTreeSet::new(),
+                ids: BTreeSet::new(),
+                pieces: Vec::new(),
+                map: LookMap::new(frame),
+                read: 0,
+                in_cell: 0,
+                in_cell_late: 0,
+                pending_words: 0,
+                tallies,
+                met: [BTreeSet::new(), BTreeSet::new()],
+                seen: BTreeMap::new(),
+            }
+        }
+    }
+
+    /// The two joins, by index, so a look's tallies and the pieces it met are one
+    /// lookup each.
+    fn join_index(join: Join) -> usize {
+        match join {
+            Join::Previous => 0,
+            Join::Anchor => 1,
+        }
+    }
+
+    /// What this look's population said of one piece, for a word of an older map
+    /// there that the pass did not answer: no card side, or a dispatch that was
+    /// skipped.
+    #[derive(Clone, Copy)]
+    struct Seen {
+        card_side: bool,
+        skipped: bool,
+    }
+
+    /// A word of an older map whose copy is not in this look's population.
+    fn gone() -> Now {
+        Now { carded: false, mapped: false, take: 0, part_pending: false, pending: None, sent: false, standing: Standing::Unmapped }
+    }
+
+    /// A word of an older map whose piece this look found without a card side:
+    /// the F-b fold — `gone_absent`, counted as `no_side`.
+    fn lost_no_side() -> Now {
+        Now { carded: true, mapped: false, take: 0, part_pending: false, pending: None, sent: false, standing: Standing::NoCardSide }
+    }
+
+    /// A word of an older map whose piece this look did not dispatch: no reading,
+    /// so no reference — `unmapped`, and the population line's `dispatch_skipped`
+    /// is what names the cause.
+    fn lost_unmapped() -> Now {
+        Now { carded: true, mapped: false, take: 0, part_pending: false, pending: None, sent: false, standing: Standing::Unmapped }
+    }
+
+    /// The reads of a word no run covered: its piece's pending set decides its
+    /// scope, so the values are never read.
+    pub(crate) const NIL: Sample = Sample { card: 0, cpu: 0, title: 0, title_again: 0, card_side: true, pending: None, mapped: true };
+
+    /// Which pending list holds `at`, if one does: the union's run, split by cause
+    /// at the byte (C2).
+    fn cause_at(pending: &[(usize, usize)], dirty: &[(usize, usize)], at: usize) -> Option<PendingCause> {
+        if !pending.iter().any(|&(a, b)| a <= at && at < b) {
+            return None;
+        }
+        if dirty.iter().any(|&(a, b)| a <= at && at < b) { Some(PendingCause::Dirty) } else { Some(PendingCause::Sent) }
+    }
+
+    /// One look, driven piece by piece on [`Ledgers`]: the population's account,
+    /// the map the next look joins from, the facts the ledger reads, and the two
+    /// joins met **in the same pass** (§12). A dense map of this look's answers
+    /// for the older map's words would be S9's 1.7 GB one look later, so each
+    /// older map's words are answered as the pass walks their piece.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) struct Look<'a> {
+        ledgers: &'a mut Ledgers,
+        frame: u64,
+        copies: u64,
+        anchor: bool,
+        late_ids: BTreeSet<u64>,
+        ids: BTreeSet<u64>,
+        pieces: Vec<LookPiece>,
+        map: LookMap,
+        read: u64,
+        in_cell: u64,
+        in_cell_late: u64,
+        pending_words: u64,
+        /// The joins this look answers, by `join_index`.
+        tallies: [Option<JoinTally>; 2],
+        /// The older maps' pieces this look met, by `join_index`.
+        met: [BTreeSet<(u64, u32)>; 2],
+        seen: BTreeMap<(u64, u32), Seen>,
+    }
+
+    /// The older map a join scores, if there is one.
+    fn older(ledgers: &Ledgers, join: Join) -> Option<&LookMap> {
+        match join {
+            Join::Previous => ledgers.prev.as_ref(),
+            Join::Anchor => ledgers.anchor.as_ref(),
+        }
+    }
+
+    impl<'a> Look<'a> {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn anchor(&self) -> bool {
+            self.anchor
+        }
+
+        /// A copy first printed after the anchor (§5.1). Nothing is late before
+        /// the anchor, and nothing at it.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn late(&self, id: u64) -> bool {
+            !self.ledgers.anchor_ids.is_empty() && !self.ledgers.anchor_ids.contains(&id)
+        }
+
+        /// One piece of the population, and the older maps' words of it: the
+        /// account's entry, the cell words of the new map, the facts, and both
+        /// joins. `words` are the piece's word 0 on, one a 4 bytes of `len`; a
+        /// piece the look did not dispatch has none, and its words are never
+        /// classified (`Account` names it instead).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn piece(&mut self, l: Looked, words: &[Sample]) {
+            let pending = pending_ranges(&l.dirty, &l.sent);
+            let joined_dirty = pending_ranges(&l.dirty, &[]);
+            let part = in_scope_runs((0, l.len), &pending).is_none();
+            let late = self.late(l.id);
+            if late {
+                self.late_ids.insert(l.id);
+            }
+            self.ids.insert(l.id);
+            self.seen.insert((l.id, l.piece), Seen { card_side: l.card_side, skipped: l.skipped });
+            // The cell words of the new map. A piece excluded whole, skipped, or
+            // without a card side was not dispatched: its words are the
+            // account's, never a cell's.
+            if l.card_side && !l.skipped && !part {
+                let sent_how = self.ledgers.knowns.sent(l.id, l.piece as usize);
+                for (i, sample) in words.iter().enumerate() {
+                    let at = i * 4;
+                    let mut s = *sample;
+                    s.card_side = true;
+                    s.mapped = l.mapped;
+                    s.pending = cause_at(&pending, &joined_dirty, at);
+                    self.read += 1;
+                    match standing(s) {
+                        Standing::In(cell) => {
+                            self.in_cell += 1;
+                            if late {
+                                self.in_cell_late += 1;
+                            }
+                            self.map.add(Before { id: l.id, piece: l.piece, word: i as u32, cell, sent: sent_how, take: l.take, late });
+                        }
+                        Standing::Pending(_) => self.pending_words += 1,
+                        _ => {}
+                    }
+                }
+            }
+            // Both joins, met at this piece.
+            for join in [Join::Previous, Join::Anchor] {
+                let index = join_index(join);
+                if self.tallies[index].is_none() {
+                    continue;
+                }
+                let Some(map) = older(self.ledgers, join) else { continue };
+                let runs = map.piece_runs(l.id, l.piece).to_vec();
+                if runs.is_empty() {
+                    continue;
+                }
+                self.met[index].insert((l.id, l.piece));
+                let sent = match join {
+                    Join::Previous => self.ledgers.knowns.sent(l.id, l.piece as usize),
+                    Join::Anchor => self.ledgers.knowns.anchor(l.id, l.piece as usize),
+                } != SentHow::Never;
+                let tally = self.tallies[index].as_mut().expect("a map, a tally");
+                for run in &runs {
+                    for word in run.word..run.word + run.words {
+                        let now = match (l.card_side, l.skipped) {
+                            (false, _) => Now { carded: true, take: l.take, part_pending: part, sent, ..lost_no_side() },
+                            (true, true) => Now { carded: true, take: l.take, part_pending: part, sent, ..lost_unmapped() },
+                            (true, false) => match words.get(word as usize) {
+                                Some(sample) => {
+                                    let mut s = *sample;
+                                    s.card_side = true;
+                                    s.mapped = l.mapped;
+                                    s.pending = cause_at(&pending, &joined_dirty, word as usize * 4);
+                                    Now { carded: true, mapped: l.mapped, take: l.take, part_pending: part, pending: s.pending, sent, standing: standing(s) }
+                                }
+                                // No reading for the word: no reference. The
+                                // part flag still decides it, so a piece
+                                // excluded whole is `left_part_pending`.
+                                None => Now { carded: true, mapped: l.mapped, take: l.take, part_pending: part, sent, ..lost_unmapped() },
+                            },
+                        };
+                        let before = Before { id: l.id, piece: l.piece, word, cell: run.cell, sent: run.sent, take: run.take, late: run.late };
+                        tally.word(&before, now);
+                    }
+                }
+            }
+            self.pieces.push(LookPiece { len: l.len, card_side: l.card_side, skipped: l.skipped, dirty: l.dirty, sent: l.sent });
+        }
+
+        /// The look is over: the population line, then each ledger with its
+        /// verdict; the look epoch cleared **after** both joins read it, the
+        /// anchor's cleared at the anchor, the anchor map kept and the previous
+        /// one replaced. The `Knowns` is never rebuilt: `lost` is the run's.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn end(mut self, gates_ok: bool) -> LookReport {
+            let account = account(self.pieces);
+            let population = Population {
+                frame: self.frame,
+                copies: self.copies,
+                late: self.late_ids.len() as u64,
+                read: self.read,
+                in_cell: self.in_cell,
+                in_cell_late: self.in_cell_late,
+                pending_words: self.pending_words,
+                account,
+            };
+            let facts = LookFacts {
+                in_cell: self.in_cell,
+                in_cell_late: self.in_cell_late,
+                sent_mb: self.ledgers.sent_bytes >> 20,
+                sent_ranges: self.ledgers.sent_ranges,
+                pending_words: self.pending_words,
+            };
+            let mut lines = vec![population_line(&population)];
+            let mut verdicts = Vec::new();
+            for join in [Join::Previous, Join::Anchor] {
+                let index = join_index(join);
+                if self.tallies[index].is_none() {
+                    continue;
+                }
+                let Some(map) = older(self.ledgers, join) else { continue };
+                {
+                    let tally = self.tallies[index].as_mut().expect("a tally");
+                    // The words of the older map whose piece this look did not
+                    // answer: the copy left, its piece has no card side now, or
+                    // its dispatch was skipped. Each is one fate, and the sum
+                    // still closes.
+                    for piece in map.pieces() {
+                        if self.met[index].contains(&(piece.id, piece.piece)) {
+                            continue;
+                        }
+                        let now = match self.seen.get(&(piece.id, piece.piece)) {
+                            Some(Seen { card_side: false, .. }) => lost_no_side(),
+                            Some(_) => lost_unmapped(),
+                            None => gone(),
+                        };
+                        for run in &piece.runs {
+                            for word in run.word..run.word + run.words {
+                                let before = Before { id: piece.id, piece: piece.piece, word, cell: run.cell, sent: run.sent, take: run.take, late: run.late };
+                                tally.word(&before, now);
+                            }
+                        }
+                    }
+                }
+                let tally = self.tallies[index].take().expect("a tally");
+                let claimed = MapStamp { frame: map.frame, words: map.len() };
+                let l = tally.finish(claimed, facts);
+                lines.push(l.line());
+                verdicts.push((join, verdict(&Terms::of(&l, gates_ok, &self.ledgers.knowns))));
+            }
+            // A look is over: the epoch starts again, after the joins read it.
+            self.ledgers.knowns.clear_look();
+            if self.anchor {
+                // The anchor look completes: its epoch starts there (§4.5), its
+                // map is kept undrained, and its population is the late bound.
+                self.ledgers.knowns.clear_anchor();
+                self.ledgers.anchor_ids = self.ids;
+                self.ledgers.anchor = Some(self.map.clone());
+            }
+            let map_words = self.map.len();
+            self.ledgers.prev = Some(self.map);
+            self.ledgers.sent_bytes = 0;
+            self.ledgers.sent_ranges = 0;
+            self.ledgers.last_copies = self.copies;
+            LookReport { anchor: self.anchor, population, map_words, lines, verdicts }
+        }
     }
 }
 
@@ -3248,9 +4106,9 @@ mod tests {
         // The same marking through the wiring's own door: a cap that cannot hold
         // two copies counts the lost marks.
         let mut ledgers = Ledgers::with_cap(200);
-        ledgers.sent(&[dirty(7, (0, 8 << 20), vec![(0, 8 << 20)])], |_| true);
+        ledgers.sent(&[dirty(7, (0x8000, 0x8000 + (8 << 20)), vec![(0, 8 << 20)])], |_| true);
         assert_eq!(ledgers.knowns().lost, 0);
-        ledgers.sent(&[dirty(8, (0, 8 << 20), vec![(0, 8 << 20)])], |_| true);
+        ledgers.sent(&[dirty(8, (0x8000, 0x8000 + (8 << 20)), vec![(0, 8 << 20)])], |_| true);
         assert_eq!(ledgers.knowns().lost, 129, "the first copy's 129 pieces lost their mark");
     }
 
@@ -3439,8 +4297,8 @@ mod tests {
     #[test]
     fn lost_marks_are_never_reset() {
         let mut ledgers = Ledgers::with_cap(200);
-        ledgers.sent(&[dirty(7, (0, 8 << 20), vec![(0, 8 << 20)])], |_| true);
-        ledgers.sent(&[dirty(8, (0, 8 << 20), vec![(0, 8 << 20)])], |_| true);
+        ledgers.sent(&[dirty(7, (0x8000, 0x8000 + (8 << 20)), vec![(0, 8 << 20)])], |_| true);
+        ledgers.sent(&[dirty(8, (0x8000, 0x8000 + (8 << 20)), vec![(0, 8 << 20)])], |_| true);
         assert_eq!(ledgers.knowns().lost, 129);
         let mut first = ledgers.begin(100, 2);
         first.piece(looked(7, 0, 16), &[card_only(); 4]);
