@@ -111,3 +111,126 @@ pub(crate) fn frame() {
         ON.store(true, Relaxed);
     }
 }
+
+#[cfg(test)]
+mod book_tests {
+    use super::*;
+
+    /// One 40-byte record as the file holds it ([`Record`]).
+    fn record(what: u32, a: u64) -> [u8; 40] {
+        let mut r = [0u8; 40];
+        r[8..16].copy_from_slice(&a.to_le_bytes());
+        r[36..40].copy_from_slice(&what.to_le_bytes());
+        r
+    }
+
+    /// The watch thread's notes of the frame a book opens on: its first
+    /// *record* is not a `Frame` (run102's books open `Known, Known, Known`).
+    const OPENING: [u32; 3] = [What::Known as u32, What::Known as u32, What::Known as u32];
+
+    /// A book of `first ..= last`, decoded: its opening notes and one `Frame`
+    /// record a frame.
+    fn frames_book(slot: u64, first: u64, last: u64) -> Decoded {
+        let mut bytes = Vec::new();
+        for what in OPENING {
+            bytes.extend_from_slice(&record(what, 0));
+        }
+        for frame in first..=last {
+            bytes.extend_from_slice(&record(What::Frame as u32, frame));
+        }
+        decode(slot, &bytes).expect("a book with frames")
+    }
+
+    /// The book a slot arms: 40 frames from `first` (§7).
+    fn one_book(slot: u64, first: u64) -> Decoded {
+        frames_book(slot, first, first + 39)
+    }
+
+    /// The eight calibration slots of §7, and run102's own books: slot, the
+    /// frame of its first `Frame` record, and that frame's trace time.
+    const CALIBRATION: [(u64, u64, f64); 8] = [
+        (60, 1625, 74.787),
+        (70, 1910, 84.774),
+        (73, 1996, 87.846),
+        (75, 2055, 89.784),
+        (80, 2200, 94.774),
+        (90, 2488, 104.913),
+        (120, 3350, 134.776),
+        (150, 4216, 164.807),
+    ];
+
+    /// §7's correction, from the books themselves: a book's first record is a
+    /// watch-thread note, and the frame number is in the first `What::Frame`
+    /// record. A decoder that reads record 0 calls every book frame 0, and a
+    /// book with no `Frame` record at all is no book.
+    #[test]
+    fn the_first_record_of_a_book_is_not_its_first_frame() {
+        let mut bytes = Vec::new();
+        for what in OPENING {
+            bytes.extend_from_slice(&record(what, 0));
+        }
+        for frame in 1625..1665 {
+            bytes.extend_from_slice(&record(What::Frame as u32, frame));
+        }
+        let b = decode(60, &bytes).expect("a book");
+        assert_eq!(b.slot, 60);
+        assert_eq!((b.first(), b.last()), (Some(1625), Some(1664)), "the first Frame record, not record 0");
+        assert_eq!(b.frames.len(), 40);
+        assert_eq!(b.records, 43);
+        // No Frame record: `None`, never frame 0.
+        let mut none = Vec::new();
+        for what in OPENING {
+            none.extend_from_slice(&record(what, 0));
+        }
+        assert!(decode(60, &none).is_none(), "a book of no frames");
+        // A trailing partial record is not read past.
+        bytes.push(0);
+        assert_eq!(decode(60, &bytes).map(|b| b.frames.len()), Some(40), "a cut record is not a record");
+    }
+
+    /// §7's offset, from the arm's own calibration books: `min(m) − one
+    /// frame`, where `m = trace time of the book's first Frame − its slot`.
+    /// The naive `median(m)` is one frame of arming lag too high, which is
+    /// what this pins.
+    #[test]
+    fn the_offset_comes_from_the_calibration_books() {
+        let books: Vec<Decoded> = CALIBRATION.iter().map(|&(slot, first, _)| one_book(slot, first)).collect();
+        let trace: Vec<f64> = CALIBRATION.iter().map(|&(_, _, t)| t).collect();
+        let (offset, spread) = derive_offset(&books, &trace, 1.0 / 30.0).expect("eight calibration books");
+        // 14.774 − 0.0333 = 14.7407.
+        assert!((offset - 14.7407).abs() < 0.005, "the offset: {offset}");
+        // The tight books agree to one frame; the two books a long frame
+        // straddled (slots 73, 90) are not part of the spread.
+        assert!(spread <= 0.05, "the tight books' spread: {spread}");
+        assert!((offset - 14.786).abs() > 0.03, "not the naive median: {offset}");
+        // Fewer than eight: no derivation at all, rather than a looser one.
+        assert!(derive_offset(&books[..7], &trace[..7], 1.0 / 30.0).is_none());
+        assert!(derive_offset(&books, &trace[..7], 1.0 / 30.0).is_none(), "one trace time a book");
+    }
+
+    /// V7(iii): the run's own onset frame must lie in one preserved book's
+    /// **recorded** range — containment, never slot arithmetic. The arming
+    /// frame between two books is the one frame the tiling leaves uncovered,
+    /// and it is named as such rather than found in another book.
+    #[test]
+    fn the_onset_frame_lies_in_a_book_window() {
+        let books = vec![frames_book(237, 1001, 1040), frames_book(238, 1042, 1081)];
+        assert_eq!(onset_frame(1060, &books), Onset::Covered { book: 1 });
+        assert_eq!(onset_frame(1040, &books), Onset::Covered { book: 0 });
+        assert_eq!(onset_frame(1041, &books), Onset::ArmingFrame, "the frame between two books");
+        assert_eq!(onset_frame(900, &books), Onset::Uncovered);
+        // The tail of §14.1: a book armed at 6835 whose run ended 24 frames
+        // later records 6836-6859. The recorded last frame decides; `arm + 40`
+        // would claim 6874 and cover an onset that never happened.
+        let tail = vec![frames_book(249, 6836, 6859)];
+        assert_eq!(onset_frame(6859, &tail), Onset::Covered { book: 0 });
+        assert_eq!(onset_frame(6860, &tail), Onset::Uncovered);
+        // V7's other half: fewer than the eight calibration books names the
+        // slot that is missing, and never falls back to whatever books exist.
+        let slots: Vec<u64> = vec![60, 70, 73, 75, 80, 90, 120, 150, 237, 238];
+        let eight: Vec<Decoded> = CALIBRATION.iter().map(|&(slot, first, _)| one_book(slot, first)).collect();
+        assert_eq!(calibration_missing(&eight, &slots), None);
+        assert_eq!(calibration_missing(&eight[..7], &slots), Some(150), "the eighth calibration slot");
+        assert_eq!(calibration_missing(&eight[..3], &slots), Some(75), "the first one missing");
+    }
+}

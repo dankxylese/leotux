@@ -1519,6 +1519,37 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
 #[cfg(test)]
 mod relay_tests {
     use super::{Flights, changed_runs, merge_piece, outside};
+    use crate::host::upcheck::pending_ranges;
+
+    /// §4.1a/§4.6: what has not come down yet is not settled. `card_dirty_now`
+    /// is the ranges that have not gone **up**; a range the relay sent and no
+    /// fetch after it has merged is in `Card::sent` and is equally pending —
+    /// the at-rest look compares against a CPU side that a landing may yet
+    /// write (upcheck.rs:530 excludes `card_dirty_now` alone).
+    #[test]
+    fn pending_is_dirty_union_sent() {
+        use super::Shadow;
+        let copy = Shadow::unbacked_with_card(0x2_0000, std::ptr::null_mut(), 0x8000, Some(0x8000));
+        {
+            let card = copy.card.as_ref().expect("a card side");
+            card.dirty.lock().unwrap_or_else(|e| e.into_inner()).push((0x1000, 0x2000));
+            card.sent.lock().unwrap_or_else(|e| e.into_inner()).note(1, vec![(0x2000, 0x3000)]);
+        }
+        assert_eq!(copy.card_dirty_now(), vec![(0x1000, 0x2000)], "the ranges that have not gone up");
+        assert_eq!(copy.card_sent_now(), vec![(0x2000, 0x3000)], "the ranges that went up and have not come down");
+        let pending = pending_ranges(&copy.card_dirty_now(), &copy.card_sent_now());
+        assert_eq!(pending, vec![(0x1000, 0x3000)], "joined, touching ranges as one");
+        // The claim that matters: the sent run is pending, and `card_dirty_now`
+        // alone never returns it.
+        assert!(
+            pending.iter().any(|&(a, b)| a <= 0x2000 && 0x3000 <= b),
+            "pending: left {pending:x?}, right a set covering 0x2000..0x3000"
+        );
+        assert_eq!(copy.card_pending_now(), pending, "the accessor is the union, not the dirty list");
+        // A copy with no card side has nothing pending.
+        let bare = Shadow::unbacked_with_card(0x3_0000, std::ptr::null_mut(), 0x8000, None);
+        assert_eq!(bare.card_pending_now(), Vec::new());
+    }
 
     /// A range two flights declared is free only when both are done, in
     /// either order; a submission that declares it many times counts once.
