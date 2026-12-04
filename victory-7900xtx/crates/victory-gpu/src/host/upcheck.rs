@@ -2852,6 +2852,12 @@ pub(crate) mod instrument {
         /// The ids the anchor look's population named: a copy first printed after
         /// it is `late`, whatever its id (§5.1).
         anchor_ids: BTreeSet<u64>,
+        /// The burst was seen and no anchor has been claimed from it yet: the
+        /// claim is due, and [`Look::end`] makes it at the first look from the
+        /// burst on whose in-cell count is nonzero. A burst look that already
+        /// has cells claims at once, so the flag is armed and cleared in the
+        /// same look there.
+        anchor_due: bool,
         /// The previous look's copy count, for the anchor rule.
         last_copies: u64,
         /// The sends `record()` marked since the previous look: the `repaired by
@@ -2873,6 +2879,7 @@ pub(crate) mod instrument {
                 prev: None,
                 anchor: None,
                 anchor_ids: BTreeSet::new(),
+                anchor_due: false,
                 last_copies: 0,
                 sent_bytes: 0,
                 sent_ranges: 0,
@@ -2903,11 +2910,18 @@ pub(crate) mod instrument {
             marked
         }
 
-        /// A look begins: is it the anchor (the first look whose copies exceed the
-        /// look before it by [`ANCHOR_JUMP`]), and the joins it must answer.
+        /// A look begins: is it the burst (the first look whose copies exceed the
+        /// look before it by [`ANCHOR_JUMP`]), and the joins it must answer. The
+        /// burst **arms** the claim; it does not make it — [`Look::end`] does, at
+        /// the first look from here on with cells (run107: the jump at frame 990
+        /// had none, the mass showing at 1020).
         #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn begin(&mut self, frame: u64, copies: u64) -> Look<'_> {
             let anchor = self.anchor.is_none() && copies >= self.last_copies + ANCHOR_JUMP;
+            // Armed by the burst and re-armed from it every look while no claim
+            // has been made: `anchor` is false once `self.anchor` is `Some`, so
+            // this is a one-shot flag the claim's end clears.
+            self.anchor_due |= anchor;
             let mut tallies = [None, None];
             for join in [Join::Previous, Join::Anchor] {
                 if let Some(map) = older(self, join) {
@@ -3148,7 +3162,7 @@ pub(crate) mod instrument {
 
         /// The look is over: the population line, then each ledger with its cells
         /// line, its spans line and its verdict; the look epoch cleared **after**
-        /// both joins read it, the anchor's cleared at the anchor, the anchor map
+        /// both joins read it, the anchor's cleared at the claim, the anchor map
         /// kept and the previous one replaced. The `Knowns` is never rebuilt:
         /// `lost` is the run's.
         #[cfg_attr(not(test), allow(dead_code))]
@@ -3230,12 +3244,20 @@ pub(crate) mod instrument {
             }
             // A look is over: the epoch starts again, after the joins read it.
             self.ledgers.knowns.clear_look();
-            if self.anchor {
-                // The anchor look completes: its epoch starts there (§4.5), its
-                // map is kept undrained, and its population is the late bound.
+            // The claim: `begin` armed it at the burst, and it is made here at the
+            // first look from the burst on whose in-cell count is nonzero — which
+            // is the burst look itself when that look already has cells (§5.1).
+            // Run107 put the jump at frame 990, `0 words in a cell of 267273327
+            // read`, and the mass at frame 1020, so claiming at the jump kept an
+            // empty anchor map: every `(anchor join)` ledger read `w1 = 0` and
+            // `verdict()` refused it. Claimed here, the map and the ids are the
+            // claim look's, its end starts the anchor epoch (§4.5), and the flag
+            // clears — with `anchor.is_none()` saying a later jump cannot claim.
+            if self.ledgers.anchor_due && self.in_cell > 0 && self.ledgers.anchor.is_none() {
                 self.ledgers.knowns.clear_anchor();
                 self.ledgers.anchor_ids = self.ids;
                 self.ledgers.anchor = Some(self.map.clone());
+                self.ledgers.anchor_due = false;
             }
             let map_words = self.map.len();
             self.ledgers.prev = Some(self.map);

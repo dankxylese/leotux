@@ -3,10 +3,20 @@
 Branch `leotux-t017-anchor-claim`, worktree `worktrees/t017-anchor-claim`, from
 master `fb0be62a` as briefed (the ledger cells merge `a38160ea` and its docs).
 
-Lane state: **`tests-ready`**. This round is **six tests and this log**; no
-production line is touched, so the orchestrator measures the intentional RED and
-resumes the lane for the rule itself (§2). No `cargo`, no rustc, no test binary,
-no Wine, no game, no systemd unit was run here.
+Lane state: **`production-ready`**. The first round was **six tests and this
+log**, no production line; the orchestrator measured the intentional RED at
+`05653487` exactly as predicted — **32 passed / 5 failed / 11 ignored**, the five
+deferral tests failing, `a_burst_look_with_cells_is_claimed_at_the_burst` green,
+and the 31 pre-existing ordinary tests green. The second round is the rule
+itself (§7), a four-hunk production change and no test line. No `cargo`, no
+rustc, no test binary, no Wine, no game, no systemd unit was run here.
+
+Commits, pushed to `origin`:
+
+- `05653487` — the six tests and this log, no production change; `tests-ready`,
+  RED measured `32 / 5 / 11`.
+- the production commit after it — `upcheck: the anchor is claimed at the first
+  look after the burst with cells`; `production-ready` (§7).
 
 ---
 
@@ -163,9 +173,12 @@ are today's rule and tomorrow's too-eager one.
   stays the one source of truth for "an anchor exists". `LookReport.anchor`
   keeps meaning "this look is the burst" — it is read by nothing in `look()`, so
   nothing downstream changes shape.
-- **The burst-with-cells case is the same statement, not a branch.** `due =
-  self.anchor || anchor_due`, claim `= due && in_cell > 0 && anchor.is_none()`.
-  Test 3 exists so this cannot be "simplified" into "always wait one look".
+- **The burst-with-cells case is the same statement, not a branch.** As landed,
+  `begin` folds the burst into the flag (`anchor_due |= anchor`) and `end` claims
+  on `anchor_due && in_cell > 0 && anchor.is_none()` — the same rule as the
+  round-one sketch's `due = self.anchor || anchor_due`, with the burst's part of
+  it already recorded by the time the look ends. Test 3 exists so this cannot be
+  "simplified" into "always wait one look".
 - **`in_cell > 0`, not `map_words > 0`.** They are the same number by
   construction (`population_line_accounts_for_every_byte_it_prints` asserts it),
   and `in_cell` is the name the brief and run107's reading use.
@@ -178,10 +191,48 @@ are today's rule and tomorrow's too-eager one.
   against an anchor that does not exist, and a copy printed before the claim is
   not in the anchor map at all. Test 6 pins both halves.
 
-## 7. Files
+## 7. The production round
 
-- `victory-7900xtx/crates/victory-gpu/src/host/upcheck.rs` — six `#[test]`s and
-  two helpers, appended to `mod tests` (§3); **no production line**.
+`production-ready`. Four hunks, one `bool`, and no other production line moved:
+
+| item | line | what it is |
+|---|---|---|
+| `Ledgers::anchor_due` | `upcheck.rs:2860` | the flag: the burst was seen and no anchor has been claimed from it yet |
+| `Ledgers::with_cap` | `:2882` | `anchor_due: false` |
+| `Ledgers::begin` | `:2924` | `self.anchor_due |= anchor;` — the burst **arms** the claim and re-arms it every look while `anchor` is still `None`, as the brief asks; once `self.anchor` is `Some`, `anchor` is false forever, so it is a one-shot flag |
+| `Look::end` | `:3256` | `if self.ledgers.anchor_due && self.in_cell > 0 && self.ledgers.anchor.is_none() {` → `knowns.clear_anchor()`, `anchor_ids = self.ids`, `anchor = Some(self.map.clone())`, `anchor_due = false`; otherwise the flag stays set |
+
+What did **not** move: `Look::begin`'s burst detection and `Look::anchor()` /
+`LookReport.anchor` (still "this look is the burst"), the two joins, `fate`, the
+fate table, `w1`, `basis`, `Terms`, `verdict`, `fail_count`, the population line,
+the cells and spans print, and the late-copy semantics — `anchor_ids` are the
+claim look's ids *by construction*, because the claim is the only place they are
+assigned. A run whose every look after the burst reads `0 words in a cell` claims
+no anchor: no `(anchor join)` ledger prints and the arm is INCONCLUSIVE, not a
+zero-word refusal.
+
+**The run107 evidence it answers, once more in the code's own terms.** `Ledgers::begin`
+(:2910) detected the jump at frame 990 (population 1 -> 102 copies) and the old
+`end` claimed there; that look's cells were empty — `0 words in a cell of
+267273327 read` — so `w1 = 0` on every anchor ledger and `verdict()` refused it
+on its zero-word term (:2079-2083), eight looks running, while the previous join
+carried a seven-look Fail. Under this rule the anchor is claimed at frame 1020,
+whose cells hold 12,689,121 words: the `(anchor join)` line at frame 1050 reads
+`since frame 1020`, `w1 = 12,689,121 > 0` and — gated — a Fail or Pass the arm
+can read, which is the conditions' `judged anchor w1 > 0` gate met on the shape
+it was written for.
+
+**The gate this round expects.** The six new filters (§3) at **37 passed / 0
+failed / 11 ignored**, with the 31 pre-existing ordinary tests unchanged green —
+they are unaffected by construction, every burst fixture in the bed driving its
+burst look with words in a cell (§2, "Why the existing suite cannot see this
+change"). The full serial gate is the orchestrator's.
+
+## 8. Files
+
+- `victory-7900xtx/crates/victory-gpu/src/host/upcheck.rs` — round one: six
+  `#[test]`s and two helpers, appended to `mod tests`, no production line (§3);
+  round two: the four hunks above (§7).
 - `docs/knowledge-base/logs/2026-12-04-t017-anchor-claim.md` — this log.
 
 No `TODO.md`, `strategy.md`, `closed-paths.md` or `run-dirs/` file was edited.
