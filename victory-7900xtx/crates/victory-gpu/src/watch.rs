@@ -8597,13 +8597,13 @@ pub(crate) enum Gate {
     /// The tail: the last look opened nothing, and `came_back` found no
     /// mapping change to wait for either.
     Tail = 0,
-    /// A give-back the guards asked for was refused, and the page could not be
-    /// made writable another way: `open_every_view` could not open every view of
-    /// a copy's block whose open was refused, or — with `VICTORY_GUARD_BATCH` —
-    /// the one-block give-back of a block a batch's span covered was refused
-    /// ([`covered_fault`]'s `Cover::Refused`), which has no other view to open
-    /// and is declined here rather than fallen through to the paths that would
-    /// charge the write to a copy.
+    /// A give-back the guards asked for was refused and the page could not be
+    /// made writable: `open_every_view` could not open every view of a copy's
+    /// block whose open was refused, or — with `VICTORY_GUARD_BATCH` — the
+    /// one-block give-back of a block a batch's span covered was refused
+    /// ([`covered_fault`]'s `Cover::Refused`). No other way is tried for that
+    /// one — it is no copy's, and the paths below would charge the write to a
+    /// copy — so the store is declined here rather than fallen through.
     EveryViewRefused = 1,
     /// The `desynced` fallback's all-view open could not open every view.
     FallbackRefused = 2,
@@ -16148,6 +16148,7 @@ mod tests {
             g.held.insert(held);
         }
         seams::arm_guard_batch(true);
+        assert!(guard_batch(), "the switch must be on for this test to pin the span rule");
         batch_written_into(view, &[0, 16]);
         let _ = seams::take_calls();
         assert_eq!(
@@ -16161,6 +16162,10 @@ mod tests {
                 && !g.foreign.contains(&held)
                 && !g.protecting.contains_key(&held)),
             "the premise: the block is held and nothing else"
+        );
+        assert!(
+            guarded(held, |g| g.clean.contains(held) && g.protected.contains(held)),
+            "and otherwise a copy's: the only state refusing the span is `held`"
         );
         assert_eq!(
             batch_offsets(view, &seams::take_calls()),

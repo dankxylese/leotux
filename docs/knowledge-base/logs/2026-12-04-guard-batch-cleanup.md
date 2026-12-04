@@ -1,11 +1,12 @@
 # GUARD_BATCH cleanup — the verifier's four non-blocking items
 
-State: **production-ready** — the tests head `792f6744` measured GREEN by the orchestrator
-(`batch_`: 17 passed, 0 failed, 1 ignored), and the production round is `4c4f9cc8`, awaiting
-the orchestrator's rerun of the `batch_` filter and the full serial gate, which is what moves
-this to GREEN. Branch `leotux-guard-batch-cleanup`, worktree
-`worktrees/guard-batch-cleanup`, based on master `f58f2b65` (the merge `6477fe88` and the
-lane's head `7db851a4` are both in it).
+State: **verifier-reviewed, PASS WITH NOTES (no substantive findings)** — the tests head
+`792f6744` and the production head `c4b77088` were measured by the orchestrator (`batch_`:
+17 passed, 0 failed, 1 ignored; full serial **636/2/43**, the two named pre-existing
+failures), and the fresh-context verdict's four cosmetic items are folded in at the commit
+after `c4b77088` — tests and docs only, no production change. Branch
+`leotux-guard-batch-cleanup`, worktree `worktrees/guard-batch-cleanup`, based on master
+`f58f2b65` (the merge `6477fe88` and the lane's head `7db851a4` are both in it).
 
 The feature is `VICTORY_GUARD_BATCH`, default **off** (`crate::switch::on`,
 `crates/victory-gpu/src/watch.rs:5491`). Nothing here changes the batch's policy, cap,
@@ -22,9 +23,12 @@ gap, span rule, covered-block handling, the decline decision or the default.
 
 Commits: `792f6744` the held-alone test, the gate doc and this log; then `4c4f9cc8`
 `watch: guard-batch cleanup — the switch is primed and the views are not built when off`
-(items 1-2). Items 1 and 2 are production changes in `watch.rs` and were kept out of the
-tests-only commit, as the handoff requires; they were committed after the orchestrator
-measured the tests head GREEN.
+(items 1-2); then `c4b77088`, the log's production-hash fix; then the commit after it — the
+fresh-context verdict's four cosmetic items (the held-alone test's positive control and
+`clean ∧ protected` premise, the gate doc's justification, and this log's numbers and
+latch semantics), tests and docs only. Items 1 and 2 are production changes in `watch.rs`
+and were kept out of the tests-only commit, as the handoff requires; they were committed
+after the orchestrator measured the tests head GREEN.
 
 ### 1. Prime the switch in `install()` — unobservable, no test
 
@@ -59,13 +63,19 @@ unchanged: it asserts `guard_batch() == crate::switch::on("VICTORY_GUARD_BATCH")
 
 **Unobservable, so no test.** The change adds one read of the environment at install time and
 removes one from the first fault. It changes no protection, no call, no order, no decision:
-the value the cell holds is the value `crate::switch::on` answers, and that answer cannot
-change within a process (the switch is read once either way). A black-box test cannot tell
+the value the cell holds is the value `crate::switch::on` answers, and once latched it cannot
+change within a process. The one semantic that does move: the latch point is the **first
+`install()`** — which a remap or `safecopy::on` can reach during startup — not the first
+asking, so a `SetEnvironmentVariable` of
+`VICTORY_GUARD_BATCH` after that point is ignored where the old code would still have read
+it. Nothing in the tree sets it at runtime (`set_var` appears only in `victory-shader`'s
+oracle tests), so no behaviour changes. A black-box test cannot tell
 "read at install" from "read at the first fault" — only the cost of the first fault differs,
 which is not a behaviour a test can see. The evidence that nothing moved is the whole
 `batch_` filter (17 passed, 1 ignored — the four pre-existing tests and the twelve of the
-lane's included) and the full serial gate with the switch unset (626/2/43 at the merge; the
-two named pre-existing failures unchanged).
+lane's included) and the full serial gate with the switch unset (**635/2/43** at this lane's
+base `f58f2b65`, the two named pre-existing failures; **636/2/43** measured at the head,
+the +1 being the new held-alone test).
 
 ### 2. Gate the `views` Vec on the switch — unobservable, no test
 
@@ -119,12 +129,14 @@ path unchanged.
 ### 3. `Gate::EveryViewRefused`'s doc — done
 
 The variant is now also the return site of the covered block's refused give-back
-(`on_write`, `watch.rs:8256`), where there is no `open_every_view` and no open: the doc said
+(`on_write`, `watch.rs:8258`), where there is no `open_every_view` and no open: the doc said
 only "a give-back of the open was refused and `open_every_view` could not open every view of
 the page", which is the older half. It now names both the open's give-back and the
-covered block's one-block give-back (`covered_fault`'s `Cover::Refused`), and why the store
-is declined there rather than fallen through. The name and the handler's decision are
-unchanged.
+covered block's one-block give-back (`covered_fault`'s `Cover::Refused`), and says what the
+code does there: no other way is tried for that block — it is no copy's, and the paths below
+would charge the write to one — so the store is declined rather than fallen through. It
+does not claim the block has no other view (the handler never asks `open_every_view` for a
+covered block). The name and the handler's decision are unchanged.
 
 ### 4. The `held`-alone test — done, and it is a **regression pin, no RED**
 
@@ -133,10 +145,13 @@ Two places, one rule:
 - `watch::tests::batch_a_held_block_alone_is_no_span_and_both_ranges_keep_their_calls`
   (new): drives the real asking path on the 4 MiB view. The whole view is guarded once (every
   block a copy's, clean and read-only), one gap block is then noted `held` **alone** — not
-  `absent`, not `foreign`, no claim — blocks 0 and 16 are written, and the asking is made
-  with the switch on. The span `0..17` is refused, so the plan is two calls, each over its
-  own range (`[(0,1),(16,17)]` by offset), both range blocks read-only and still
-  `protected ∧ clean`, nothing recorded `covered`, and the held block untouched.
+  `absent`, not `foreign`, no claim, and still `clean ∧ protected` so that `held` is the one
+  state refusing the span — blocks 0 and 16 are written, and the asking is made with the
+  switch on (`assert!(guard_batch())` right after the seam is armed: an armed switch that
+  never took is a failure by name, not a pass on the switch-off plan). The span `0..17` is
+  refused, so the plan is two calls, each over its own range (`[(0,1),(16,17)]` by offset),
+  both range blocks read-only and still `protected ∧ clean`, nothing recorded `covered`, and
+  the held block untouched.
 - `watch::tests::batch_a_span_never_reaches_over_a_hole_or_anothers_memory`: a `held` block
   with nothing absent beside it is added to the predicate sweep (`!span_callable`), between
   the claim case and the end, with the doc saying each refusal is shown with the state it
@@ -207,9 +222,12 @@ orchestrator.
 ## What is left
 
 The orchestrator's rerun of the `batch_` filter (expected `17 passed; 0 failed; 1 ignored`,
-as at `792f6744`) and of the full serial gate with `VICTORY_GUARD_BATCH` unset (626/2/43 at
-the merge; the two named pre-existing failures are not this lane's). No new test, no new
-mutation row: items 1-2 are unobservable by construction and their argument is above.
+unchanged: the held-alone test was amended, not added) and of the full serial gate with
+`VICTORY_GUARD_BATCH` unset — **635/2/43** at this lane's base `f58f2b65` and **636/2/43** at
+the head, the +1 the new test, the two named pre-existing failures not this lane's. No new
+test and no new mutation row for items 1-2, which are unobservable by construction and whose
+argument is above; the held-alone test's mutation (row 13, `span_callable`'s `held` clause) is
+still to be run by the orchestrator — this lane is read-only and could not execute it.
 
 Lane rules kept: no cargo, no rustc, no test binary, no Wine, no game, no units; TODO,
 strategy and closed-paths untouched.
