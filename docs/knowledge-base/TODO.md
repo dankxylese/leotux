@@ -702,7 +702,22 @@ mutation controls all lethal; merged-master serial 614/2/43, the two established
 descriptor failures). It is not wired: the wiring round must populate
 `LookFacts.in_cell`/`in_cell_late` in the pass that fills the `LookMap`, refuse a
 zero-word ledger (`w1 > 0`), build `Terms` only via `Terms::of`, label the anchor
-`Join::Anchor`, and read the epoch before `clear_look`. The instrument/population design is
+`Join::Anchor`, and read the epoch before `clear_look`.
+
+**Journal decision (2026-12-04): deferred, not stopped.**
+`run-dirs/fleet/journal-granularity.md` computes what §5's `D` would be if the
+journal keyed on declaration ranges. The declaration-level dword share is
+**0.232** — 2.6x short of 0.60, and an upper bound; the conservative per-piece
+share, after removing pieces any classless declaration also touches, is
+**≈0.000**. One key has exactly one dword and one classless declaration over the
+identical 576-piece copy: 0.50 by the raw share, 0.00 conservatively. Keying on
+declarations therefore cannot pass either; the lever is the translator's
+coverage — a stage whose stores cannot be named declares *every* view it binds
+as NONE, poisoning everything it touches. Order of work: (1) a per-copy piece
+mask (`dword-only / declared`) printed by the census, which measures the
+conservative share in the gate's own unit; (2) the translator coverage work;
+(3) only then reconsider the journal (declaration-keyed needs p >= 0.60,
+span-keyed needs p >= 0.914 at k 5.7). The instrument/population design is
 `run-dirs/fleet/run102-instrument-design.md`; its arm is run107, not yet built
 or queued.
 
