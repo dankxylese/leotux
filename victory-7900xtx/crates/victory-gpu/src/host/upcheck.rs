@@ -714,7 +714,7 @@ pub(crate) mod instrument {
 
     /// What a send did with the piece a word is in (§4.3, §4.4).
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(crate) enum Sent {
+    pub(crate) enum SentHow {
         /// A send covered the whole piece.
         Whole,
         /// A send covered part of it — an over-approximation, per 64 KiB piece.
@@ -723,12 +723,12 @@ pub(crate) mod instrument {
         Never,
     }
 
-    impl Sent {
+    impl SentHow {
         pub(crate) fn name(self) -> &'static str {
             match self {
-                Sent::Whole => "sent-whole",
-                Sent::Part => "sent-part",
-                Sent::Never => "never-sent",
+                SentHow::Whole => "sent-whole",
+                SentHow::Part => "sent-part",
+                SentHow::Never => "never-sent",
             }
         }
     }
@@ -756,7 +756,7 @@ pub(crate) mod instrument {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum PendingCause {
         Dirty,
-        Sent,
+        SentHow,
     }
 
     impl PendingCause {
@@ -1088,11 +1088,11 @@ pub(crate) mod instrument {
         }
 
         /// What the sends did with `piece` of `id`, in the `look` epoch.
-        pub(crate) fn sent(&self, id: u64, piece: usize) -> Sent {
+        pub(crate) fn sent(&self, id: u64, piece: usize) -> SentHow {
             match self.map.get(&id) {
-                Some(k) if k.whole.get(piece) => Sent::Whole,
-                Some(k) if k.any.get(piece) => Sent::Part,
-                _ => Sent::Never,
+                Some(k) if k.whole.get(piece) => SentHow::Whole,
+                Some(k) if k.any.get(piece) => SentHow::Part,
+                _ => SentHow::Never,
             }
         }
     }
@@ -1121,7 +1121,7 @@ pub(crate) mod instrument {
         pub piece: u32,
         pub word: u32,
         pub cell: Cell,
-        pub sent: Sent,
+        pub sent: SentHow,
         pub take: u64,
         pub late: bool,
     }
@@ -2099,7 +2099,7 @@ mod tests {
     // orchestrator can tell "the name is missing" from "the ledger is wrong".
 
     fn was(id: u64, piece: u32, word: u32, cell: Cell, take: u64) -> Before {
-        Before { id, piece, word, cell, sent: Sent::Never, take, late: false }
+        Before { id, piece, word, cell, sent: SentHow::Never, take, late: false }
     }
 
     /// The word at this look, in scope, mapped, nothing pending, still
@@ -2133,7 +2133,7 @@ mod tests {
                         // and `taken` are carried, never scored, so all four
                         // combinations must land in the same place.
                         let mut by_attribute: Option<Standing> = None;
-                        for sent in [Sent::Whole, Sent::Part] {
+                        for sent in [SentHow::Whole, SentHow::Part] {
                             for taken in [Taken::Taken, Taken::NeverTaken] {
                                 let sample = Sample { card, cpu, title, title_again: again, card_side: true, pending: cause, mapped };
                                 let got = standing(sample);
@@ -2246,9 +2246,9 @@ mod tests {
         let k = known.map.get(&7).expect("marked");
         assert_eq!(k.any.count(), 129, "every piece of the dirty list, cap or no cap");
         assert_eq!(k.whole.count(), 128, "the clipped first piece was sent, not sent whole");
-        assert_eq!(known.sent(7, 0), Sent::Part);
-        assert_eq!(known.sent(7, 1), Sent::Whole);
-        assert_eq!(known.sent(7, 129), Sent::Never, "past the copy");
+        assert_eq!(known.sent(7, 0), SentHow::Part);
+        assert_eq!(known.sent(7, 1), SentHow::Whole);
+        assert_eq!(known.sent(7, 129), SentHow::Never, "past the copy");
         // The cap: 128 MiB of notes, of which the at-send look sees 64 MiB
         // (MOST/2). `mark_sent` runs on the whole list first, so 2048 pieces
         // are marked where the look looked at 1024.
@@ -2277,7 +2277,7 @@ mod tests {
         assert_eq!(takenness(0), Taken::NeverTaken);
         assert_eq!(takenness(41), Taken::Taken);
         assert_eq!(Taken::NeverTaken.name(), "never-taken");
-        assert_eq!(Sent::Never.name(), "never-sent");
+        assert_eq!(SentHow::Never.name(), "never-sent");
         assert_eq!(Cell::CardOnly.name(), "CARD-ONLY");
         // The card holds another value, title memory agrees with the CPU side,
         // no send covered the piece: decision 5, CARD-ONLY, never-sent.

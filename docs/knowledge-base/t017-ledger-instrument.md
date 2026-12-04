@@ -61,7 +61,7 @@ The test module is `host::upcheck::tests` (`upcheck.rs:662-663`), so every path 
 pub(crate) const MAXSPLIT: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Cell { CardOnly, CpuOnly, Neither }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Sent { Whole, Part, Never }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum SentHow { Whole, Part, Never }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Taken { Taken, NeverTaken }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum PendingCause { Dirty, Sent }
 
@@ -78,7 +78,7 @@ pub(crate) fn standing(s: Sample) -> Standing;
 pub(crate) fn takenness(take: u64) -> Taken;   // 0 → NeverTaken
 ```
 
-`Cell::name` → `"CARD-ONLY" | "CPU-ONLY" | "NEITHER"`; `Sent::name` →
+`Cell::name` → `"CARD-ONLY" | "CPU-ONLY" | "NEITHER"`; `SentHow::name` →
 `"sent-whole" | "sent-part" | "never-sent"`; `Taken::name` → `"taken" |
 "never-taken"`.
 
@@ -161,7 +161,7 @@ pub(crate) struct Knowns { pub map: BTreeMap<u64, Known>, pub lost: u64, .. }
 impl Knowns {
     pub fn new(cap_pieces: usize) -> Knowns;    // `KNOWN_CAP` in production; a test cap by hand
     pub fn mark(&mut self, id: u64, span: (u64, u64), ranges: &[(usize, usize)]);
-    pub fn sent(&self, id: u64, piece: usize) -> Sent;
+    pub fn sent(&self, id: u64, piece: usize) -> SentHow;
 }
 ```
 
@@ -174,7 +174,7 @@ cap can drop a note (`upcheck.rs:162-172`). A piece a send covered in part is
 `at / PIECE`. When the cap forces a clear, `lost` counts the copy-pieces whose
 mark went, and `sent_ever_lost > 0` is INCONCLUSIVE (V4).
 
-`Knowns` is separate from `Card::sent` on purpose: `Sent::forget(fetched)`
+`Knowns` is separate from `Card::sent` on purpose: `SentRuns::forget(fetched)`
 (`shadow.rs:858-860`, called from `card_dirty` at `:914` and `:950`) prunes
 `sent` to sends after the last **global** fetch, so the attribute would silently
 shrink between looks.
@@ -187,7 +187,7 @@ shrink between looks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Before {
     pub id: u64, pub piece: u32, pub word: u32,
-    pub cell: Cell, pub sent: Sent, pub take: u64,   // copied.pages[piece] at the older look
+    pub cell: Cell, pub sent: SentHow, pub take: u64,   // copied.pages[piece] at the older look
     pub late: bool,
 }
 
@@ -381,7 +381,7 @@ value and that the naive median is *not* what comes out.
 
 *This section is as measured at the tests-only head `83c948b0`: the lines are
 that commit's, the filters have not changed, and the seams' own lines are in
-§11.*
+§11. (The attribute enum was named `Sent` then and is `SentHow` now — §11.1.)*
 
 All twelve are build-RED at this commit: the crate does not compile because the
 names in §2 do not exist, so `cargo test` prints no test binary and no
@@ -449,7 +449,7 @@ which sit at the end of each file.)
 | `merging`; `placed_copy`'s `.write()`; `card_merge_relay` | `:135-139`, `:7012`, `:7274-7287` | `:146`, `:7139`/`:7145`, `:7379` |
 | host MB = buffers + window card + window mapped; the HUD's BVH subtraction | `:590-592`, `:447`, `:451-452` | `live_span_bytes` `:590`, `vram_breakdown` `:464`, the subtraction `:466-471` |
 | `WINDOW_CARD_BYTES` / `WINDOW_MAPPED_BYTES` / `BY_ADDRESS_CARD_BYTES` | `:619`, `:759`, `:447` | `:735`, `:773`, `:461` |
-| `Card::sent` pruning (`Sent::forget`) | `:844-845`, `:897-900` | `:858-860`, called at `:914` and `:950` |
+| `Card::sent` pruning (`SentRuns::forget`) | `:844-845`, `:897-900` | `:858-860`, called at `:914` and `:950` |
 | `watch::written_since` and its five `return raw` | `:227`, `:240/245/264/272/294` | `:227`, `:240/245/264/272/294` (unchanged) |
 | `epoch_line` (diagnostics-gated) and the `epoch_tests` `journal()` | `:3131-3132`, `:13356/13361` | `:3736-3737`, `:15620/15625` |
 | `torn::STATS` (3 today), `Check::new` | `torn.rs:43`, `:95` | `:43`, `:95` (unchanged) |
@@ -569,16 +569,28 @@ wiring does not call yet; `pub(crate) use instrument::*;` is what makes the name
 `upcheck`'s own, as the design says they are, and keeps `use super::*` in
 `host::upcheck::tests` working unchanged.
 
-**Two renames were forced by name collisions, and both are on the pre-existing
-side:**
+**Three renames, all on the instrument's side: two direct collisions, one
+ambiguous glob.**
 
 - `upcheck`'s note record `Taken` (the `was`/`new` pair of a refresh,
   `upcheck.rs:97`) became `Noted`. `Taken` is now §4.4's attribute enum, which is
-  the name the contract and the tests use.
+  the name the contract and the tests use. *A direct collision: `Taken` was
+  defined in `upcheck`.*
 - the per-copy `sent` record inside `instrument` is `Marks`, because `upcheck`
   already has a `Known` (the declared ranges and fetched frames of a copy,
   `upcheck.rs:277`). The tests name `Knowns`, not `Marks`, so nothing in the
-  contract moved.
+  contract moved. *A direct collision too.*
+- **the attribute enum is `SentHow`, because `host` has a `Sent`** (a
+  submission's deferred work, `host.rs:3190`). This one is subtler than the other
+  two: `upcheck` says `use super::*` (`upcheck.rs:28`), so `host::Sent` is in
+  scope here, and `pub(crate) use instrument::*;` is a second glob — a name two
+  globs provide is **ambiguous** (E0659), not shadowed, and every `Sent::Whole`
+  in the tests failed to resolve. Local definitions beat glob imports; a
+  re-export does not. The sweep is now against the parent's whole namespace
+  (§11.6), not just `upcheck`'s own definitions, and `SentHow` is the only name
+  the instrument yields.
+
+`PendingCause::Sent` is a variant of its own enum and is untouched.
 
 ### 11.2 What is deliberately not wired yet
 
@@ -645,7 +657,33 @@ the trichotomy, the offset, the fate order).
 The `min - frame` mutation is the estimator's own correction; a median instead of
 a minimum (`let min = m[m.len() / 2];`) is killed by the same assertion.
 
-### 11.5 Test lines at this head
+### 11.5 The namespace sweep (and why `Sent` was missed)
+
+The first sweep compared the instrument's names with `upcheck`'s own top-level
+definitions, and with `host`'s top-level definitions — which is why `Taken` and
+`Known` were caught. It missed the path the compiler found because the collision
+is **glob against glob**: `upcheck` has `use super::*` (so every name in `host`'s
+namespace is in scope) *and* `pub(crate) use instrument::*;`, and a name both
+globs provide is ambiguous rather than shadowed. Only `Sent` was in both.
+
+The sweep as re-run, over the instrument's 33 public names:
+
+| namespace searched | collisions |
+|---|---|
+| `host.rs`'s top-level items (`struct`/`enum`/`fn`/`const`/`static`/`type`/`trait`/`mod`, all visibilities) | `Sent` → `struct Sent`, `host.rs:3190` |
+| `host.rs`'s `use` bindings (private ones included, because `use super::*` reaches them) | none |
+| `upcheck`'s own top-level items and `use` bindings | none |
+
+Names checked: `Cell`, `SentHow`, `Taken`, `PendingCause`, `Standing`, `Sample`,
+`LookPiece`, `Account`, `BitSet`, `Marks`, `Knowns`, `Join`, `Before`, `Now`,
+`Fate`, `MapStamp`, `LookMap`, `Basis`, `Ledger`, `Verdict`, `Terms`, `MAXSPLIT`,
+`FATES`, `KNOWN_CAP`, `standing`, `takenness`, `in_scope_runs`, `account`,
+`piece_index`, `pending_ranges`, `fate`, `ledger`, `verdict`. Every one is unique
+in `host`'s and `upcheck`'s namespaces after the three renames. The rule this
+leaves: **check the parent's namespace, not just the module's own** — a re-export
+into a module that globs its parent is a collision waiting for the next name.
+
+### 11.6 Test lines at this head
 
 The filters are unchanged (§6). The tests moved down by the `instrument` module:
 `the_two_axes_cover_every_word_once` `:2118`, `the_look_line_accounts_for_every_byte`
