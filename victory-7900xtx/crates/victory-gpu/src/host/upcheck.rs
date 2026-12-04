@@ -1941,6 +1941,7 @@ pub(crate) mod instrument {
 
     /// Whether a line is the print-only attribution (a ledger's cells or spans) —
     /// the two lines `printed` leaves out.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn attribution(line: &str) -> bool {
         line.starts_with("up-copy cells") || line.starts_with("up-copy spans")
     }
