@@ -69,6 +69,7 @@ not links to current `dankxylese/leotux` tickets or claims.
 | Document | Measured content |
 |---|---|
 | [d3d12_vulkan.md](d3d12_vulkan.md) | Xbox D3D12 to Vulkan plan and status; device proxy, queues, command lists, barriers, copies. |
+| [wine_cargo_tests.md](wine_cargo_tests.md) | Running the `victory-7900xtx` Windows-target suite under Wine on Linux: which prefix makes a D3D12 device (`victory-proton/pfx`, not `leonida-wine`), the prefixed gate command, and the two failure baselines (11 no-device vs the 2 runner-exposure pair). |
 | [boot.md](boot.md) | The first real boot: the `gta6rt --trace`/`--trace-d3d12` runbook, the startup + D3D12 trace summary (`tools/boot_trace.py`), the triage order and the Q1–Q22 checklist. |
 | [retail_boot_chain.md](retail_boot_chain.md) | How far `gta6rt --run` gets with the retail executable: the stops in order and what clears each, the physical-page export shapes, and device slots 26, 48 and 73. |
 | [modding.md](modding.md) | The mod format: a `mods/<folder>/mod.json` next to `gta6rt.exe` or under `--mods DIR`, swapping a named (or `joaat`) archetype for another; load order, the start-up log, and the fact that a swap waits for the executable's archetype lookup address (RT-5). |
