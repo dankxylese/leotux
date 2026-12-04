@@ -8569,9 +8569,11 @@ pub(crate) fn install() {
                 // opens it through the all-view open, which refuses if any view
                 // does not come back, and counts it — off unless a run says the
                 // door is what the block needed.)
-                if delta_door() && delta_without_record(at, block) && open_every_view(block) {
-                    let _ = DOOR_RESUMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return EXCEPTION_CONTINUE_EXECUTION;
+                if delta_door() && delta_without_record(at, block) && door_may_open(block) {
+                    if open_every_view(block) {
+                        let _ = DOOR_RESUMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
                 }
                 terminal_decline(at, block, Gate::Tail, passes, opened_last, refused_last, came, offlock, fallback)
             }
@@ -9329,6 +9331,19 @@ fn delta_without_record(at: usize, block: usize) -> bool {
     regions_of(block, false).any
 }
 
+/// Whether the Δ door may open `block` now: always, but for a fixture's cap on
+/// its resumptions ([`seams::arm_door_once`]) — a door that resumes a store onto
+/// a page it did not prove faults again and is resumed again, and a suite that
+/// waits is no measurement.
+fn door_may_open(block: usize) -> bool {
+    #[cfg(test)]
+    if let Some(may) = seams::door_may_resume(block) {
+        return may;
+    }
+    let _ = block;
+    true
+}
+
 /// How many stores the Δ-without-record door resumed since the process began
 /// ([`delta_door`]; T043's part 2). The record's line prints it beside the gate
 /// (`door=`), so a run says how far the door was leaned on; a fixture reads it
@@ -9874,6 +9889,13 @@ mod seams {
         /// switch is read once for the process, and the door's two sides are one
         /// fixture's ([`arm_delta_door`]).
         static DOOR: Cell<Option<bool>> = const { Cell::new(None) };
+        /// The block a fixture caps the door's resumptions for, and how many are
+        /// left (0, 0: no cap): `(block, left)` ([`arm_door_once`]). A door that
+        /// resumes a store onto a page it did not prove faults again and is
+        /// resumed again — for ever. The cap makes that one resume and no more,
+        /// so the test sees the resume and fails on it, instead of the suite
+        /// waiting on a store that never lands.
+        static DOOR_ONCE: Cell<(usize, u8)> = const { Cell::new((0, 0)) };
         /// Region queries made through `allocation_at`, for the no-query
         /// ordinary give-back regression.
         static QUERIES: Cell<usize> = const { Cell::new(0) };
@@ -10175,6 +10197,27 @@ mod seams {
         DOOR.get()
     }
 
+    /// One resumption of the door for `block`, and none after it: the fixture
+    /// that shows a door resuming a page it did not prove would otherwise fault
+    /// and be resumed for ever (`super::door_may_open`).
+    pub(super) fn arm_door_once(block: usize) {
+        DOOR_ONCE.set((block, 1));
+    }
+
+    /// [`arm_door_once`]: `None` where nothing is armed; `Some(true)` for the
+    /// one resumption it allows, and `Some(false)` for every one after it.
+    pub(super) fn door_may_resume(block: usize) -> Option<bool> {
+        let (armed, left) = DOOR_ONCE.get();
+        if armed == 0 || armed != block {
+            return None;
+        }
+        if left == 0 {
+            return Some(false);
+        }
+        DOOR_ONCE.set((armed, left - 1));
+        Some(true)
+    }
+
     /// `block` as the journal's block, for one test (`0` to disarm).
     pub(super) fn arm_watched(block: usize) {
         WATCHED.set(block);
@@ -10194,6 +10237,7 @@ mod seams {
         PARTIAL.set(0);
         SKIPPED.set(0);
         DOOR.set(None);
+        DOOR_ONCE.set((0, 0));
         WATCHED.set(0);
         IN_WINDOW.with(|armed| *armed.borrow_mut() = None);
         AFTER_CALL.with(|armed| *armed.borrow_mut() = None);
@@ -16968,6 +17012,18 @@ mod tests {
         );
         assert_eq!(terminals_in_test(), 1, "one decline, one record");
         assert_eq!(door_resumed_in_test(), before, "the door was not leaned on: the block is not its to open");
+        // (And it did not even try the block: `open_every_view` on a block
+        // nothing of the walk's owns records a `desynced` on the way out — a
+        // record of the guards' for memory that is nobody's — so the ownership
+        // clause is what keeps the door off it, not the open's refusal.)
+        let block = at / BLOCK;
+        let record = terminal_in_test().expect("a declined write leaves its record");
+        assert!(
+            !record.marks.desynced,
+            "the door reached a block nothing of the guards' owns: its record says `desynced`, and the next asking \
+             would take that memory for the guards'"
+        );
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "and the shard carries the record");
     }
 
     /// T043 (5), the record's per-region print: `base+size/protect/allocation`
@@ -17020,6 +17076,137 @@ mod tests {
             "the record must bound the block's regions at three and say `,more` for a fourth, as `{want}` (T043): {line}"
         );
         drop(views);
+    }
+
+    /// T043 (7): the door's predicate is asked of the block, the page is what
+    /// decides. A block with a region the walk owns beside a read-only region
+    /// that is not ours — ownership at the block, the page nothing of ours — is
+    /// admitted by `delta_without_record`, and `open_every_view` gives back the
+    /// regions it owns and says every view came back. So the door must ask the
+    /// page again after the open: resuming on the open's answer alone faults the
+    /// same page for ever, and it would be the one resume in the handler that
+    /// does not check the page. run110's block, one region further out.
+    ///
+    /// The block is private memory: pages 0..8 the census's (a view's, as far as
+    /// the walk can tell — the walk's ownership is the census's, and the census
+    /// can be wrong, which is run110's shape), pages 8..16 read-only and no
+    /// view's, the write coming at the second.
+    ///
+    /// The door's resumptions are capped at one for the block
+    /// ([`seams::arm_door_once`]): without the cap this fixture faults and is
+    /// resumed for ever, and a suite that waits is no measurement.
+    #[test]
+    fn the_door_does_not_resume_a_page_that_is_not_the_walks() {
+        let _seams = seams::armed();
+        forget_terminal();
+        let before = door_resumed_in_test();
+        let block_page = PrivateBlock::take();
+        let view = block_page.0;
+        let block = view / BLOCK;
+        let at = view + 8 * KERNEL_PAGE + 0x3a0;
+        let mut old = 0;
+        // SAFETY: our block; only the second half's protection changes.
+        assert_ne!(
+            unsafe { VirtualProtect((view + 8 * KERNEL_PAGE) as *const _, 8 * KERNEL_PAGE, PAGE_READONLY, &mut old) },
+            0,
+            "the block split: the page the write comes at read-only"
+        );
+        crate::inplace::title_memory_view(view, 8 * KERNEL_PAGE, 0x7465_7374, 0);
+        // (The premises: the page is read-only and nothing of the guards' says
+        // anything of the block; a region of it is the walk's.)
+        assert_eq!(protection_of(at), PAGE_READONLY, "the premise: read-only");
+        assert!(!writable(at), "the premise: not writable");
+        assert!(regions_of(block, false).any, "the premise: a region of the block is the walk's");
+        assert!(guarded(block, |g| {
+            !g.protected.contains(block) && !g.clean.contains(block) && !g.desynced.contains(&block)
+        }));
+        // (The door on, and its resumptions capped: a door that resumed would
+        // fault again and be resumed again, and the test must fail, not wait.)
+        seams::arm_delta_door(true);
+        seams::arm_door_once(block);
+        let probe = DecliningProbe::arm(at, at + KERNEL_PAGE);
+        // SAFETY: our page, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x0430_0008) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(
+            declined, 1,
+            "the write at {at:#x} was not declined: the door resumed a store onto a page nothing of the guards' owns"
+        );
+        assert_eq!(
+            door_resumed_in_test(),
+            before,
+            "the door resumed a store onto a page its open did not make writable: the one resume in the handler \
+             that does not ask the page, and a fault for ever in a run with VICTORY_GUARD_DELTA_DOOR=1"
+        );
+        assert_eq!(terminals_in_test(), 1, "one decline, one record");
+        let record = terminal_in_test().expect("a declined write leaves its record");
+        assert_eq!(record.gate, Gate::Tail, "the page nothing of ours is the tail's decline");
+        assert!(
+            record.marks.desynced,
+            "the block the door could not open is not recorded: the next store there is declined with nothing saying why"
+        );
+    }
+
+    /// T043 (8): the off-lock rescue must prove the page too. A block read-only
+    /// by our hand with the bit still set and the entry a landed call took away
+    /// — the window's state — whose give-back comes back for the region it owns
+    /// and not for the one the write comes at: `make_writable` answers true, the
+    /// page stays read-only, and the store must not be resumed. The record it
+    /// leaves is the block's only provenance, and `offlock=refused` is the word
+    /// this return says it by.
+    #[test]
+    fn the_off_lock_rescue_keeps_the_record_when_the_give_back_does_not_prove_the_page() {
+        let _seams = seams::armed();
+        if !protect_off_lock() {
+            eprintln!("VICTORY_PROTECT_OFFLOCK=0: the branch this test is of is off");
+            return;
+        }
+        let (section, view) = one_view_one_shard(BLOCK);
+        let views = Views::take(section, &[(view, BLOCK)]);
+        let block = view / BLOCK;
+        // A copy takes the block: read-only by our hand, guarded and clean.
+        assert_eq!(guard(view, view + BLOCK), Some(vec![view / PAGE]), "the block's page, written");
+        assert_eq!(guard(view, view + BLOCK), Some(Vec::new()), "nothing written since");
+        // The landing: the region at the block's start read-only still, the tail
+        // given back — and the entry gone, the bit still set, as the window
+        // leaves them.
+        let mut old = 0;
+        // SAFETY: a view of ours; only the tail's protection changes.
+        assert_ne!(
+            unsafe { VirtualProtect((view + 8 * KERNEL_PAGE) as *const _, 8 * KERNEL_PAGE, PAGE_READWRITE, &mut old) },
+            0,
+            "the block split in two regions"
+        );
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.remove(block);
+        }
+        assert!(PROTECTED.any(block, block + 1), "the premise: the bit is set");
+        assert!(guarded(block, |g| !g.protected.contains(block)), "the premise: no entry");
+        assert_eq!(protection_of(view), PAGE_READONLY, "the premise: the page is read-only");
+        // (The give-back's walk reads the start's region as not ours, so it gives
+        // back nothing of it and answers `back` while the page stays read-only.)
+        seams::arm_region_skipped(view);
+        forget_terminal();
+        let at = view + 0x3a0;
+        let probe = DecliningProbe::arm(view, view + BLOCK);
+        // SAFETY: the view, opened by the probe once the guards decline.
+        unsafe { (at as *mut u32).write(0x0430_0009) };
+        let declined = probe.declined();
+        drop(probe);
+        assert_eq!(declined, 1, "the write at {at:#x} was not declined: the rescue resumed onto a page it did not prove");
+        let record = terminal_in_test().expect("a declined write leaves its record");
+        assert_eq!(
+            record.offlock,
+            GiveBack::Refused,
+            "the off-lock rescue resumed a store onto a page its give-back did not prove, and the record does not say so"
+        );
+        assert!(
+            record.marks.desynced,
+            "the block the rescue could not prove is not recorded: the next store there is declined with nothing saying why"
+        );
+        assert!(guarded(block, |g| g.desynced.contains(&block)), "and the shard carries the record");
     }
 }
 
