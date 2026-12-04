@@ -409,4 +409,34 @@ mod book_tests {
             .collect();
         assert_eq!(calibration_missing(&hole, &slots), Some(75), "a hole names the hole");
     }
+
+    /// The harness call the wiring adds (note §12 step 6): V7's engine over the
+    /// preserved books, as one answer — the missing calibration slot first, then
+    /// the offset, then the onset's book. It **composes** the three seams and
+    /// derives nothing of its own: the estimator the arm reads is
+    /// [`derive_offset`]'s, and coverage is containment in a recorded range.
+    #[test]
+    fn v7_names_the_book_the_onset_lies_in() {
+        let books: Vec<Decoded> = CALIBRATION.iter().map(|&(slot, first, _)| one_book(slot, first)).collect();
+        let slots: Vec<u64> = vec![60, 70, 73, 75, 80, 90, 120, 150];
+        let trace: Vec<f64> = CALIBRATION.iter().map(|&(_, _, t)| t).collect();
+        let frame = 1.0 / 30.0;
+        // Inside the sixth book: slot 90 records frames 2488..=2527.
+        let out = v7(&books, &slots, &trace, 2500, frame);
+        let V7::Covered { offset, spread, book } = out else { panic!("{out:?}") };
+        assert_eq!(book, 5, "the onset's book, by containment");
+        let (want, want_spread) = derive_offset(&books, &trace, frame).expect("eight calibration books");
+        assert_eq!((offset, spread), (want, want_spread), "the calibration books' offset, not a second estimator");
+        assert!((offset - 14.7407).abs() < 0.005, "{offset}");
+        assert!(out.ok());
+        // Fewer than the eight calibration books: the missing slot is named, and
+        // no offset is derived from whatever books exist.
+        let short = v7(&books[..7], &slots, &trace[..7], 2500, frame);
+        assert_eq!(short, V7::Missing(150), "{short:?}");
+        assert!(!short.ok(), "a book that was never written is INCONCLUSIVE");
+        // A gap between two adjacent books is not coverage, and neither is an
+        // onset outside every recorded range.
+        assert_eq!(v7(&books, &slots, &trace, 1700, frame), V7::NotCovered(Onset::Gap));
+        assert_eq!(v7(&books, &slots, &trace, 900, frame), V7::NotCovered(Onset::Uncovered));
+    }
 }

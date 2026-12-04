@@ -2873,6 +2873,9 @@ mod tests {
                 appeared,
                 anchor_only,
                 late_cell,
+                // A ledger of at least one word: `w1 == 0` is its own refusal
+                // (step 5), and it is `a_zero_word_ledger_does_not_pass`'s.
+                w1: 1,
                 persisted_late: 0,
                 moved_late: 0,
                 late_split_ok: true,
@@ -3072,5 +3075,392 @@ mod tests {
         assert!(!over.population_ok);
         assert_eq!(over.appeared, 0);
         assert_eq!(verdict(&Terms::of(&over, true, &intact)), Verdict::Inconclusive);
+    }
+
+    // ---- the wiring (note §12's order, one test a step) ----
+    //
+    // The population first — a ledger over a population whose closure is not
+    // printed is the failure this instrument exists to avoid — then the marks
+    // before the cap, then the map and its two epochs, then the prints and the
+    // verdict, then the zero-word refusal. Every one of these drives the same
+    // state the production round wires into `look()` and `record()`, with no
+    // device and no card: the pieces, the words and the sends are given.
+
+    /// One word's three reads, with the piece's own terms left for `Look::piece`
+    /// to fill from the [`Looked`] (`card_side`, `mapped`, `pending`): a caller
+    /// cannot declare a word out of scope, or a cell it is not in.
+    fn sample(card: u32, cpu: u32, title: u32) -> Sample {
+        Sample { card, cpu, title, title_again: title, card_side: true, pending: None, mapped: true }
+    }
+
+    /// Title memory agrees with the CPU side and the card holds another value:
+    /// `CARD-ONLY`, in a cell.
+    fn card_only() -> Sample {
+        sample(0xdead_beef, 0, 0)
+    }
+
+    /// The card and the CPU side agree: whatever the pass counted, not a cell.
+    fn alike() -> Sample {
+        sample(0, 0, 0)
+    }
+
+    /// One piece of a look's population, dispatched whole and mapped.
+    fn looked(id: u64, piece: u32, len: usize) -> Looked {
+        Looked { id, piece, len, card_side: true, mapped: true, skipped: false, dirty: Vec::new(), sent: Vec::new(), take: 41 }
+    }
+
+    /// One entry of a submission's dirty list: a copy, its span, the ranges a
+    /// send took up.
+    fn dirty(id: u64, span: (u64, u64), ranges: Vec<(usize, usize)>) -> Dirty {
+        Dirty { id, span, ranges }
+    }
+
+    /// Step 1: the population line, from the pass that fills the map.
+    ///
+    /// The account's four terms close on `carded` and the line prints
+    /// `compared/carded` — V2's numerator — and `in_cell` **is** the map's own
+    /// length: one enumeration, not two. The late copies are a sub-count of it,
+    /// a piece excluded whole is `part_pending` and in no other term, a piece
+    /// without a card side is `no_card_side`, and a skipped dispatch is the fifth
+    /// term — `closes no`, `balances yes` — whose words are in no map at all.
+    #[test]
+    fn population_line_accounts_for_every_byte_it_prints() {
+        let mut ledgers = Ledgers::new();
+        // A burst makes the first look the anchor (design §5.1): one copy, four
+        // words in a cell, so the look below has a previous map and copy 8 is
+        // first printed after the anchor.
+        let mut anchor = ledgers.begin(50, ANCHOR_JUMP);
+        assert!(anchor.anchor(), "the first look at a burst of copies is the anchor");
+        anchor.piece(looked(7, 0, 16), &[card_only(); 4]);
+        anchor.end(true);
+
+        let mut look = ledgers.begin(100, 2);
+        assert!(!look.anchor(), "the anchor is the first one only");
+        assert!(!look.late(7) && look.late(8), "a copy first printed after the anchor is late");
+        // 16 words in a cell; 12 in a cell and 4 not diverged, on a late copy;
+        // 8 on a late copy with half its bytes pending; 5 pending runs on a late
+        // copy (excluded whole); a piece of the late copy with no card side.
+        look.piece(looked(7, 0, 64), &[card_only(); 16]);
+        let mut mixed = vec![card_only(); 16];
+        mixed[12..].fill(alike());
+        look.piece(looked(8, 0, 64), &mixed);
+        look.piece(Looked { dirty: vec![(0, 16)], ..looked(8, 1, 32) }, &[card_only(); 8]);
+        let many = Looked {
+            dirty: vec![(0, 4), (8, 12), (16, 20), (24, 28), (32, 36)],
+            ..looked(8, 2, 64)
+        };
+        look.piece(many, &[card_only(); 16]);
+        look.piece(Looked { card_side: false, ..looked(8, 3, 64) }, &[card_only(); 16]);
+        let report = look.end(true);
+        let p = &report.population;
+        assert_eq!((p.copies, p.late), (2, 1));
+        assert_eq!(p.account.carded, 288);
+        assert_eq!(p.account.compared, 144);
+        assert_eq!(p.account.pending(), 16);
+        assert_eq!(p.account.part_pending, 64);
+        assert_eq!(p.account.no_card_side, 64);
+        assert_eq!((p.account.in_pieces, p.account.dispatches), (3, 3));
+        assert_eq!(p.account.hist, [2, 1, 0, 0, 0, 1], "pieces by pending runs, card-side pieces only");
+        assert!(p.account.closes() && p.account.balances());
+        assert_eq!((p.in_cell, p.in_cell_late, p.pending_words, p.read), (32, 16, 4, 40));
+        assert_eq!(report.map_words, p.in_cell, "the ledger's numerator is the map's own length");
+        let line = population_line(p);
+        assert!(line.contains("2 copies (1 late)"), "{line}");
+        assert!(line.contains("compared 144/288 bytes"), "{line}");
+        assert!(line.contains("32 words in a cell of 40 read (16 in late copies)"), "{line}");
+        assert!(line.contains("closure 144+16+64+64 = 288 closes yes"), "{line}");
+        assert!(line.contains("balances yes"), "{line}");
+        assert!(line.contains("64 without a card side"), "{line}");
+
+        // A skipped dispatch: the fifth term, and the four-term witness says no
+        // rather than claiming bytes nobody looked at. Its words are ignored, not
+        // classified — the look did not read them.
+        let mut ledgers = Ledgers::new();
+        let mut look = ledgers.begin(200, 1);
+        look.piece(looked(7, 0, 64), &[card_only(); 16]);
+        look.piece(Looked { skipped: true, ..looked(7, 1, 64) }, &[card_only(); 16]);
+        let report = look.end(true);
+        let p = &report.population;
+        assert_eq!((p.account.dispatch_skipped, p.account.skipped_pieces), (64, 1));
+        assert!(p.account.balances(), "five terms still sum to carded");
+        assert!(!p.account.closes(), "a skipped dispatch is not a closed population");
+        assert_eq!(report.map_words, 16, "words nobody read are in no map");
+        let line = population_line(p);
+        assert!(line.contains("closes no"), "{line}");
+        assert!(line.contains("skipped 64 bytes in 1 pieces"), "{line}");
+    }
+
+    /// Step 2, the print: the at-send line says how much of what it found stood
+    /// on a piece the send wrote whole, what the 128 MB cap dropped, and how much
+    /// the **whole** dirty list marked — which the cap never touches.
+    #[test]
+    fn send_line_splits_whole_from_part() {
+        let tally = SendTally {
+            looked: 3,
+            bytes: 3 << 20,
+            buffers: 2,
+            sends: 2,
+            words: 9,
+            whole: 5,
+            part: 4,
+            dropped: 4,
+            dropped_bytes: 8 << 20,
+            noted_bytes: 140 << 20,
+            marked: 2048,
+            marked_words: 33_554_432,
+        };
+        let line = send_line(&tally);
+        assert!(line.contains("3 pieces (3072 KB) sent up again in 2 buffers"), "{line}");
+        assert!(line.contains("2 of them hold 9 words"), "{line}");
+        assert!(line.contains("5 of those on pieces this send writes whole and 4 on pieces it does not write whole"), "{line}");
+        assert!(line.contains("4 pieces noted for it were not looked at (8 MB, the 128 MB cap)"), "{line}");
+        assert!(line.contains("140 MB were noted"), "{line}");
+        assert!(line.contains("2048 pieces (33554432 words) marked sent before the cap"), "{line}");
+    }
+
+    /// Step 2: `record()`'s marking, from the submission's **whole** dirty list
+    /// and before the at-send cap can drop a note — a submission with no notes
+    /// must still mark, which is why the call is ahead of `record()`'s early
+    /// return. Pruned to `CARDED`, and a cap that clears the map counts what it
+    /// lost instead of forgetting it.
+    #[test]
+    fn marks_are_made_from_the_whole_dirty_list_before_the_cap() {
+        let span = (0x1_0000u64, 0x1_0000 + (128 << 20));
+        let mut knowns = Knowns::new(1 << 20);
+        let marked = mark_sent(&mut knowns, &[dirty(8, span, vec![(0, 128 << 20)])], |_| true);
+        assert_eq!(
+            (marked.pieces, marked.words),
+            (2048, 33_554_432),
+            "the whole list is marked: the at-send look sees half of it under the cap"
+        );
+        assert_eq!(knowns.marked(), 2048);
+        assert_eq!(knowns.sent(8, 0), SentHow::Whole);
+        // Marking the same ranges again marks nothing new.
+        let again = mark_sent(&mut knowns, &[dirty(8, span, vec![(0, 128 << 20)])], |_| true);
+        assert_eq!((again.pieces, knowns.marked()), (2048, 2048));
+        // Pruned to `CARDED`: a copy that left the population is not marked, and
+        // one that is still in it keeps what it had.
+        let gone = (0x2_0000, 0x2_0000 + (1 << 16));
+        let dead = mark_sent(&mut knowns, &[dirty(9, gone, vec![(0, 1 << 16)])], |id| id == 8);
+        assert_eq!(dead.pieces, 0, "not in the population, not marked");
+        assert!(!knowns.map.contains_key(&9));
+        assert!(knowns.map.contains_key(&8));
+        // The same marking through the wiring's own door: a cap that cannot hold
+        // two copies counts the lost marks.
+        let mut ledgers = Ledgers::with_cap(200);
+        ledgers.sent(&[dirty(7, (0, 8 << 20), vec![(0, 8 << 20)])], |_| true);
+        assert_eq!(ledgers.knowns().lost, 0);
+        ledgers.sent(&[dirty(8, (0, 8 << 20), vec![(0, 8 << 20)])], |_| true);
+        assert_eq!(ledgers.knowns().lost, 129, "the first copy's 129 pieces lost their mark");
+    }
+
+    /// Step 3's seam: the join is met word by word as the pass walks the pieces,
+    /// and a stream that meets every word of the map once **is** the ledger these
+    /// tests pin — the wiring does not keep a second, dense map of this look's
+    /// answers (S9). A word met twice does not close.
+    #[test]
+    fn streamed_join_is_the_ledger_the_seams_pin() {
+        let map = map_of(100, (0..6u32).map(|i| was(7, i / 3, i % 3, Cell::CardOnly, 41)));
+        let base = now_at(Standing::In(Cell::CardOnly), 41);
+        let nows = [
+            base,
+            Now { standing: Standing::Same, ..base },
+            base,
+            base,
+            base,
+            Now { standing: Standing::In(Cell::CpuOnly), ..base },
+        ];
+        let at = |b: &Before| nows[(b.piece as usize) * 3 + b.word as usize];
+        let facts = LookFacts { in_cell: 5, ..Default::default() };
+        let whole = ledger(Join::Anchor, &map, stamp(100, 6), &at, facts);
+        let mut tally = JoinTally::new(Join::Anchor, &map);
+        for b in map.iter() {
+            tally.word(&b, at(&b));
+        }
+        let streamed = tally.finish(stamp(100, 6), facts);
+        assert_eq!(streamed.fates, whole.fates, "one decision list, met in another order");
+        assert_eq!(streamed.line(), whole.line());
+        assert!(streamed.closes() && streamed.identity_ok());
+        // The same map, with one word met twice: the sum is against the map's own
+        // length, so it cannot close.
+        let mut twice = JoinTally::new(Join::Anchor, &map);
+        for b in map.iter().chain(map.iter().take(1)) {
+            twice.word(&b, base);
+        }
+        let over = twice.finish(stamp(100, 6), facts);
+        assert_eq!(over.scored(), 7);
+        assert!(!over.closes(), "a word met twice is not a map met once");
+        assert!(over.line().contains("closes no"), "{}", over.line());
+    }
+
+    /// Step 3: the map is filled at a look's end and joined at the next, the
+    /// population line first. A copy that leaves `CARDED` is `gone_absent` and the
+    /// ledger still closes; a send between the looks — marked by `record()`, its
+    /// MB and ranges printed — is what makes a word `repaired`, and a repair is
+    /// not a fault.
+    #[test]
+    fn a_look_fills_the_map_and_the_next_joins_it() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 2);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.piece(looked(8, 0, 16), &[card_only(); 4]);
+        let r1 = first.end(true);
+        assert_eq!(r1.lines.len(), 1, "the first look has nothing to join");
+        assert!(r1.lines[0].starts_with("up-copy population"), "{}", r1.lines[0]);
+        assert!(r1.verdicts.is_empty());
+        assert_eq!(r1.map_words, 8);
+
+        // Copy 8 is gone; copy 7's four words are still in their cell.
+        let mut second = ledgers.begin(200, 1);
+        second.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r2 = second.end(true);
+        assert_eq!(r2.lines.len(), 2, "{:?}", r2.lines);
+        assert!(r2.lines[0].starts_with("up-copy population"), "the population is printed first");
+        assert!(r2.lines[1].contains("since frame 100 (previous join)"), "{}", r2.lines[1]);
+        assert!(r2.lines[1].contains("8 words in a cell then"), "{}", r2.lines[1]);
+        assert!(r2.lines[1].contains("4 gone with their copies"), "{}", r2.lines[1]);
+        assert!(r2.lines[1].contains("closes yes"), "{}", r2.lines[1]);
+        assert!(r2.lines[1].contains("identity_ok"), "{}", r2.lines[1]);
+        assert_eq!(r2.verdicts, vec![(Join::Previous, Verdict::Fail)], "four words still diverged");
+
+        // A send between the looks, in two ranges: the same four words are
+        // `repaired`, and the clause's numbers are the record()'s own.
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 8), (8, 16)])], |_| true);
+        let mut third = ledgers.begin(300, 1);
+        third.piece(looked(7, 0, 16), &[alike(); 4]);
+        let r3 = third.end(true);
+        assert!(r3.lines[1].contains("4 repaired by 0 MB sent in 2 ranges"), "{}", r3.lines[1]);
+        assert!(r3.lines[1].contains("fail-count 0"), "{}", r3.lines[1]);
+        assert!(r3.lines[1].contains("identity_ok"), "{}", r3.lines[1]);
+        assert_eq!(r3.verdicts, vec![(Join::Previous, Verdict::Pass)], "a send that repaired is not a fault");
+    }
+
+    /// Steps 3 and 4: the anchor map is kept, never drained, and its join is
+    /// labelled `Anchor` — a `Previous` label would silently disable V4's
+    /// late-split fault and the line would claim the wrong interval. A copy first
+    /// printed after the anchor is `late`: its words can empty the FAIL set, and
+    /// the late cell is then what refuses the look.
+    #[test]
+    fn anchor_join_is_kept_and_labelled() {
+        let mut ledgers = Ledgers::new();
+        let mut quiet = ledgers.begin(10, 1);
+        assert!(!quiet.anchor(), "one copy is not a burst");
+        quiet.piece(looked(7, 0, 16), &[card_only(); 4]);
+        quiet.end(true);
+
+        // The burst: ANCHOR_JUMP more copies than the look before (design §5.1).
+        let mut burst = ledgers.begin(20, 1 + ANCHOR_JUMP);
+        assert!(burst.anchor(), "the first look whose copies exceed the last by ANCHOR_JUMP");
+        assert!(!burst.late(8), "nothing is late at the anchor");
+        burst.piece(looked(7, 0, 16), &[card_only(); 4]);
+        burst.piece(looked(8, 0, 16), &[card_only(); 4]);
+        let r2 = burst.end(true);
+        assert_eq!(
+            r2.verdicts.iter().map(|&(j, _)| j).collect::<Vec<_>>(),
+            vec![Join::Previous],
+            "the anchor look is not joined to itself"
+        );
+
+        // A copy first printed after the anchor is late, and its words are in a
+        // cell now: the previous join keeps them, the anchor join never saw them.
+        let mut third = ledgers.begin(30, 3);
+        assert!(!third.late(7) && !third.late(8) && third.late(9));
+        third.piece(looked(7, 0, 16), &[card_only(); 4]);
+        third.piece(looked(8, 0, 16), &[card_only(); 4]);
+        third.piece(looked(9, 0, 16), &[card_only(); 4]);
+        let r3 = third.end(true);
+        assert_eq!(
+            r3.verdicts,
+            vec![(Join::Previous, Verdict::Fail), (Join::Anchor, Verdict::Fail)],
+            "the previous join keeps eight words, the anchor's eight are still there"
+        );
+        assert!(r3.lines[1].contains("(previous join)"), "{}", r3.lines[1]);
+        assert!(r3.lines[1].contains("8 words in a cell then"), "{}", r3.lines[1]);
+        assert!(r3.lines[1].contains("appeared 4 words"), "{}", r3.lines[1]);
+        assert!(r3.lines[2].contains("since frame 20 (anchor join)"), "{}", r3.lines[2]);
+        assert!(r3.lines[2].contains("8 words in a cell then"), "{}", r3.lines[2]);
+
+        // The anchor survives the next look's map — the fourth look joins the
+        // third's twelve words on the previous join and the anchor's eight on the
+        // other — and only the late copy is left diverged: the late exclusion
+        // empties the FAIL set and the late cell refuses the look, never a PASS.
+        let mut fourth = ledgers.begin(40, 1);
+        assert!(fourth.late(9));
+        fourth.piece(looked(9, 0, 16), &[card_only(); 4]);
+        let r4 = fourth.end(true);
+        assert!(r4.lines[1].contains("since frame 30 (previous join)"), "{}", r4.lines[1]);
+        assert!(r4.lines[1].contains("12 words in a cell then"), "{}", r4.lines[1]);
+        assert!(r4.lines[1].contains("fail-count 0"), "{}", r4.lines[1]);
+        assert!(r4.lines[1].contains("4 in late copies"), "{}", r4.lines[1]);
+        assert!(r4.lines[1].contains("8 gone with their copies"), "{}", r4.lines[1]);
+        assert!(r4.lines[2].contains("since frame 20 (anchor join)"), "{}", r4.lines[2]);
+        assert!(r4.lines[2].contains("8 words in a cell then"), "{}", r4.lines[2]);
+        assert!(r4.lines[2].contains("appeared 4 words"), "{}", r4.lines[2]);
+        assert_eq!(
+            r4.verdicts,
+            vec![(Join::Previous, Verdict::Inconclusive), (Join::Anchor, Verdict::Inconclusive)],
+            "a divergence confined to the late copy is no claim on either join"
+        );
+    }
+
+    /// Step 5: a ledger of no words is no claim. The instrument refuses it in
+    /// `verdict`, from the ledger's own `w1` — not from a caller's boolean — so a
+    /// run that opens quiet cannot PASS on a join that scored nothing.
+    #[test]
+    fn a_zero_word_ledger_does_not_pass() {
+        let none = Terms { gates_ok: true, ..Default::default() };
+        assert_eq!(none.w1, 0);
+        assert_eq!(verdict(&none), Verdict::Inconclusive, "no words scored, no claim");
+        // And through the wiring: a quiet first look fills an empty map, and the
+        // next look's join is over zero words — `closes yes`, nothing in a cell
+        // now, every other term clean — and still not a PASS.
+        let mut ledgers = Ledgers::new();
+        let quiet = Looked { dirty: vec![(0, 16)], ..looked(7, 0, 16) };
+        let mut first = ledgers.begin(10, 1);
+        first.piece(quiet.clone(), &[card_only(); 4]);
+        let r1 = first.end(true);
+        assert_eq!((r1.population.in_cell, r1.map_words), (0, 0), "every word is in a pending run");
+        let mut second = ledgers.begin(20, 1);
+        second.piece(quiet, &[card_only(); 4]);
+        let r2 = second.end(true);
+        assert!(r2.lines[1].contains("0 words in a cell then"), "{}", r2.lines[1]);
+        assert!(r2.lines[1].contains("closes yes"), "{}", r2.lines[1]);
+        assert_eq!(
+            r2.verdicts,
+            vec![(Join::Previous, Verdict::Inconclusive)],
+            "a zero-word ledger has nothing to pass on"
+        );
+    }
+
+    /// Step 4: the `Knowns` `Terms::of` is handed is the one the marks were made
+    /// in, and its `lost` count is cumulative for the run. Reset it — or build a
+    /// fresh one per look — and a run whose marks were evicted PASSes on a join it
+    /// cannot see.
+    #[test]
+    fn lost_marks_are_never_reset() {
+        let mut ledgers = Ledgers::with_cap(200);
+        ledgers.sent(&[dirty(7, (0, 8 << 20), vec![(0, 8 << 20)])], |_| true);
+        ledgers.sent(&[dirty(8, (0, 8 << 20), vec![(0, 8 << 20)])], |_| true);
+        assert_eq!(ledgers.knowns().lost, 129);
+        let mut first = ledgers.begin(100, 2);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.piece(looked(8, 0, 16), &[card_only(); 4]);
+        assert!(first.end(true).verdicts.is_empty());
+        // Every word leaves its cell for a pending run: no FAIL, no appeared, no
+        // vanish, no late cell. The lost marks are the only term left, and they
+        // are still there after the second look.
+        let quiet = Looked { dirty: vec![(0, 16)], ..looked(7, 0, 16) };
+        let mut second = ledgers.begin(200, 2);
+        second.piece(quiet.clone(), &[card_only(); 4]);
+        second.piece(Looked { id: 8, ..quiet }, &[card_only(); 4]);
+        let r2 = second.end(true);
+        assert!(r2.lines[1].contains("fail-count 0"), "{}", r2.lines[1]);
+        assert!(r2.lines[1].contains("closes yes"), "{}", r2.lines[1]);
+        assert_eq!(
+            r2.verdicts,
+            vec![(Join::Previous, Verdict::Inconclusive)],
+            "the marks were evicted: the repairs this join cannot see are its own fault"
+        );
+        assert_eq!(ledgers.knowns().lost, 129, "cumulative across looks, never reset");
     }
 }
