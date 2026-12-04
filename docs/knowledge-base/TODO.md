@@ -717,7 +717,31 @@ as NONE, poisoning everything it touches. Order of work: (1) a per-copy piece
 mask (`dword-only / declared`) printed by the census, which measures the
 conservative share in the gate's own unit; (2) the translator coverage work;
 (3) only then reconsider the journal (declaration-keyed needs p >= 0.60,
-span-keyed needs p >= 0.914 at k 5.7). The instrument/population design is
+span-keyed needs p >= 0.914 at k 5.7).
+
+**The mask is merged at `750ff518`** (`census-mask`): the per-copy
+`dword-only A / B declared` pair — §8 (b), the conservative distinct-piece
+share, NOT the gate's `D` (whose denominator is the per-frame joined-piece
+sum). 27 tests in the diagnostics feature, five mutation controls lethal. It is
+*unwired*: nothing on the host side passes a declaration's `from`/`to` yet, so a
+live run prints `0 / 0` on every copy until the wiring lane lands. Read `B`
+against the copy's grid (`pieces_of` of the key), never against the `N pieces`
+field beside it, which is the joined-range sum. The non-feature serial is
+unchanged at 614/2/43 because the module is compiled out of it.
+
+**GUARD_BATCH is merged at `6477fe88`** (switch `VICTORY_GUARD_BATCH`, default
+off). Bounded page-granular batching: cap 64 calls a frame spent lazily against
+the frame counter, a 1 MiB join gap, and a span admitted only when every block
+is in one of the asking's surveyed view runs or is already a copy's — holes,
+absent, held, another asking's claim, aliased and foreign memory are refused.
+Over-covered blocks are classified foreign and given back; a refused span
+re-protects each of its ranges. 16 tests, twelve lethal mutation controls, one
+claim retired with a reason; merged-master serial 626/2/43. Cleanup noted by the
+verifier (not blocking): prime `guard_batch()` in `install()` so even the first
+fault skips the env read, gate the `views` Vec on the switch, fix
+`EveryViewRefused`'s doc, add a `held`-alone case. A measurement arm must read
+the protections line and the write-fault and covered-fault counters together —
+the trade only wins if protects fall by more than ~18x the added faults. The instrument/population design is
 `run-dirs/fleet/run102-instrument-design.md`; its arm is run107, not yet built
 or queued.
 
