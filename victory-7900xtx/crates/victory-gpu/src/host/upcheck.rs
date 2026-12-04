@@ -5602,4 +5602,327 @@ mod tests {
             assert!(line.contains("closes yes"), "both matrices close on the same words: {line}");
         }
     }
+
+    // ---- the anchor claim (t017 anchor claim): the claim follows the burst ----
+    //
+    // A burst is **detected** in `Look::begin` — the first look whose copies
+    // exceed the look before it by `ANCHOR_JUMP` — and **claimed** at a look's
+    // end, where `Knowns::clear_anchor` starts the anchor epoch, `anchor_ids`
+    // fixes the late bound and `Ledgers::anchor` keeps the map every
+    // `(anchor join)` ledger scores. Run107 (5ca9e567) put the jump at frame
+    // 990, the population 1 -> 102 copies, and that look printed `0 words in a
+    // cell of 267273327 read`; the divergence first shows at frame 1020,
+    // 12,689,121 words. Claimed at the jump, the anchor map held no in-cell word
+    // at all, so every `(anchor join)` ledger read `w1 = 0`, `verdict()` refused
+    // it (§10's "a ledger of no words is no claim"), and the judged join was
+    // Inconclusive for the whole run while the previous join carried a clean
+    // seven-look Fail.
+    //
+    // The rule these six pin: the claim is made at the end of the first look
+    // **after** the burst whose in-cell count is nonzero — and at the burst
+    // itself when that look already has cells, which is today's shape — and it
+    // is made once. A run whose every look after the burst is empty claims no
+    // anchor, and its anchor join is absent: INCONCLUSIVE is the honest outcome.
+
+    /// One look of a run whose divergence has not started: four words read and
+    /// none of them in a cell — run107's `0 words in a cell of N read`, at a
+    /// piece that was dispatched and compared.
+    fn empty_piece(id: u64, piece: u32) -> (Looked, Vec<Sample>) {
+        (looked(id, piece, 16), vec![alike(); 4])
+    }
+
+    /// A whole piece of one copy, four words, all in a cell: the mass a burst
+    /// look carries once the divergence has started, and the anchor map the
+    /// claim keeps.
+    fn celled_piece(id: u64, piece: u32) -> (Looked, Vec<Sample>) {
+        (looked(id, piece, 16), vec![card_only(); 4])
+    }
+
+    /// A burst look with nothing in a cell claims nothing: the look after it
+    /// answers the previous join only — one ledger, no `(anchor join)` line, one
+    /// cells line, one spans line — and nothing is late, because nothing has
+    /// been claimed for the late bound to be read against. (The absence of the
+    /// anchor ledger **is** `Ledgers::anchor` being unset: `begin` builds an
+    /// anchor tally exactly when `older(.., Join::Anchor)` is `Some`.)
+    #[test]
+    fn a_burst_look_with_no_cells_claims_no_anchor() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        // The burst: ANCHOR_JUMP more copies, and not one word in a cell.
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        assert!(burst.anchor(), "the burst is still detected where it is");
+        let (piece, words) = empty_piece(7, 0);
+        burst.piece(piece, &words);
+        let r = burst.end(true);
+        assert_eq!(
+            (r.population.in_cell, r.map_words),
+            (0, 0),
+            "the shape of run107's frame 990: {:?}",
+            r.population
+        );
+        // The look after it: no anchor to join, and nothing late. `late` is read
+        // before `end` consumes the look; the assertion waits for the report so
+        // the first thing that fails is the absent ledger.
+        let mut after = ledgers.begin(300, 2);
+        let late = after.late(8);
+        let (piece, words) = empty_piece(7, 0);
+        after.piece(piece, &words);
+        let r = after.end(true);
+        assert_eq!(r.lines.len(), 2, "the population and one ledger: {:?}", r.lines);
+        assert_eq!(
+            r.verdicts.iter().map(|&(join, _)| join).collect::<Vec<_>>(),
+            vec![Join::Previous],
+            "the anchor join is absent, not zero: {:?}",
+            r.verdicts
+        );
+        assert_eq!((r.cells.len(), r.spans.len()), (1, 1), "one ledger, one of each: {:?}", r.cells);
+        assert!(!r.lines[1].contains("(anchor join)"), "{}", r.lines[1]);
+        assert_eq!(r.population.in_cell, 0, "and the look itself is still empty: {:?}", r.population);
+        assert!(!late, "nothing is late: no anchor has been claimed");
+    }
+
+    /// The first look with cells after the burst makes the claim, and the anchor
+    /// join then scores the burst mass: the next look prints an `(anchor join)`
+    /// ledger whose header names the **claim** frame, not the burst's, and whose
+    /// `w1` is the claim look's in-cell words — a Fail on the gates, where
+    /// run107 read a zero-word Inconclusive on every look.
+    #[test]
+    fn claim_is_the_first_look_after_the_burst_with_cells() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        let (piece, words) = empty_piece(7, 0);
+        burst.piece(piece, &words);
+        assert_eq!(burst.end(true).population.in_cell, 0, "the burst look has no cells");
+
+        // The first look with cells: the claim is made at this look's end, so it
+        // still answers the previous join only.
+        let mut claim = ledgers.begin(300, 2);
+        claim.origin(7, 0x1_0000_0000);
+        let (piece, words) = celled_piece(7, 0);
+        claim.piece(piece, &words);
+        let r = claim.end(true);
+        assert_eq!(r.population.in_cell, 4, "{:?}", r.population);
+        assert_eq!(
+            r.verdicts.iter().map(|&(join, _)| join).collect::<Vec<_>>(),
+            vec![Join::Previous],
+            "the claim is made at the look's end, not before it: {:?}",
+            r.verdicts
+        );
+
+        // The next look answers both joins. Both score the claim look's map, so
+        // the anchor's header names frame 300 — the burst was 200 — and its `w1`
+        // is that look's four in-cell words.
+        let mut next = ledgers.begin(400, 2);
+        next.origin(7, 0x1_0000_0000);
+        let (piece, words) = celled_piece(7, 0);
+        next.piece(piece, &words);
+        let r = next.end(true);
+        assert_eq!(r.cells.len(), 2, "both joins answer after the claim: {:?}", r.cells);
+        assert!(
+            r.cells[1].starts_with(
+                "up-copy cells at rest, since frame 300 (anchor join; cell at this look, send since frame 300): "
+            ),
+            "the anchor's epoch starts at the claim, not the burst: {}",
+            r.cells[1]
+        );
+        assert!(r.lines[2].contains("since frame 300 (anchor join)"), "{}", r.lines[2]);
+        assert!(r.lines[2].contains("4 words in a cell then"), "the claim look's in-cell mass: {}", r.lines[2]);
+        assert!(r.lines[2].contains("fail-count 4"), "{}", r.lines[2]);
+        assert_eq!(
+            r.verdicts,
+            vec![(Join::Previous, Verdict::Fail), (Join::Anchor, Verdict::Fail)],
+            "the anchor join scores the burst mass and fails on it, the gates asserted: {:?}",
+            r.verdicts
+        );
+
+        // And it stays claimed, at the claim's numbers.
+        let mut third = ledgers.begin(500, 2);
+        third.origin(7, 0x1_0000_0000);
+        let (piece, words) = celled_piece(7, 0);
+        third.piece(piece, &words);
+        let r = third.end(true);
+        assert!(r.lines[2].contains("since frame 300 (anchor join)"), "{}", r.lines[2]);
+        assert_eq!(r.verdicts[1], (Join::Anchor, Verdict::Fail), "{:?}", r.verdicts);
+    }
+
+    /// A burst look that already has cells is claimed at the burst, exactly as
+    /// today: the deferral is for the empty look, not a rule that always waits a
+    /// look.
+    #[test]
+    fn a_burst_look_with_cells_is_claimed_at_the_burst() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        // The burst, with four words in a cell already: the anchor is this look.
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        assert!(burst.anchor(), "the first look past the jump is the burst");
+        burst.origin(7, 0x1_0000_0000);
+        let (piece, words) = celled_piece(7, 0);
+        burst.piece(piece, &words);
+        assert_eq!(burst.end(true).population.in_cell, 4, "the burst look has cells");
+        // The very next look answers both joins, over the burst's own four words.
+        let mut next = ledgers.begin(300, 2);
+        next.origin(7, 0x1_0000_0000);
+        let (piece, words) = celled_piece(7, 0);
+        next.piece(piece, &words);
+        let r = next.end(true);
+        assert_eq!(r.cells.len(), 2, "no deferral: the burst's own cells are the anchor's: {:?}", r.cells);
+        assert!(r.lines[2].contains("since frame 200 (anchor join)"), "{}", r.lines[2]);
+        assert!(r.lines[2].contains("4 words in a cell then"), "{}", r.lines[2]);
+        assert_eq!(
+            r.verdicts,
+            vec![(Join::Previous, Verdict::Fail), (Join::Anchor, Verdict::Fail)],
+            "{:?}",
+            r.verdicts
+        );
+    }
+
+    /// The anchor epoch starts at the **claim**, not at the burst: a send made
+    /// between the two is not evidence for the anchor join (§4.5), because the
+    /// claim look's end is where `Knowns::clear_anchor` runs. The send is marked
+    /// before the claim look, so it is in the look epoch there and in no anchor
+    /// epoch after it.
+    #[test]
+    fn anchor_epoch_starts_at_the_claim() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.origin(7, 0x1_0000_0000);
+        let (piece, words) = celled_piece(7, 0);
+        first.piece(piece, &words);
+        first.end(true);
+        // The burst, empty; then a send of the whole piece, after it and before
+        // any claim.
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        let (piece, words) = empty_piece(7, 0);
+        burst.piece(piece, &words);
+        assert_eq!(burst.end(true).population.in_cell, 0);
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 16)])], |_| true);
+        // The first look with cells claims; its end starts the epoch.
+        let mut claim = ledgers.begin(300, 2);
+        claim.origin(7, 0x1_0000_0000);
+        let (piece, words) = celled_piece(7, 0);
+        claim.piece(piece, &words);
+        claim.end(true);
+        assert_eq!(
+            ledgers.knowns().anchor(7, 0),
+            SentHow::Never,
+            "the claim look's end starts the anchor epoch: a send before it is not the anchor's"
+        );
+        // The look after the claim: the anchor line's send columns are the
+        // epoch's, and the epoch holds nothing.
+        let mut next = ledgers.begin(400, 2);
+        next.origin(7, 0x1_0000_0000);
+        let (piece, words) = celled_piece(7, 0);
+        next.piece(piece, &words);
+        let r = next.end(true);
+        assert_eq!(r.cells.len(), 2, "{:?}", r.cells);
+        assert!(
+            r.cells[1].contains("fails CARD-ONLY 0/0/4"),
+            "a send between burst and claim is not the anchor's: {}",
+            r.cells[1]
+        );
+        assert!(
+            !r.cells[1].contains("fails CARD-ONLY 4/0/0"),
+            "not the send that pre-dates the claim: {}",
+            r.cells[1]
+        );
+        assert!(r.cells[1].contains("closes yes"), "{}", r.cells[1]);
+    }
+
+    /// Claimed once: a second population jump after the claim neither re-claims
+    /// nor moves the anchor's `since frame`, and the anchor map stays the claim
+    /// look's — the eight words the second jump's look had in a cell are the
+    /// previous join's, not the anchor's.
+    #[test]
+    fn a_second_jump_after_the_claim_does_not_re_claim() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        let (piece, words) = empty_piece(7, 0);
+        burst.piece(piece, &words);
+        burst.end(true);
+        // The claim, at four words in one cell.
+        let mut claim = ledgers.begin(300, 2);
+        let (piece, words) = celled_piece(7, 0);
+        claim.piece(piece, &words);
+        assert_eq!(claim.end(true).population.in_cell, 4);
+        // A second jump — ANCHOR_JUMP more copies again — with eight words in a
+        // cell: a burst by the rule, and not a re-claim, because the anchor is
+        // claimed already.
+        let mut second = ledgers.begin(400, 4 + ANCHOR_JUMP);
+        assert!(!second.anchor(), "the anchor is claimed once: a second jump is not a second anchor");
+        let (piece, words) = celled_piece(7, 0);
+        second.piece(piece, &words);
+        let (piece, words) = celled_piece(7, 1);
+        second.piece(piece, &words);
+        let r = second.end(true);
+        assert_eq!(r.population.in_cell, 8, "{:?}", r.population);
+        assert_eq!(r.cells.len(), 2, "{:?}", r.cells);
+        assert!(r.lines[2].contains("since frame 300 (anchor join)"), "{}", r.lines[2]);
+        // And at the next look the two joins are told apart by their own maps:
+        // the previous join's eight words, the anchor's four.
+        let mut after = ledgers.begin(500, 5);
+        let (piece, words) = celled_piece(7, 0);
+        after.piece(piece, &words);
+        let (piece, words) = celled_piece(7, 1);
+        after.piece(piece, &words);
+        let r = after.end(true);
+        assert!(r.lines[1].contains("since frame 400 (previous join)"), "{}", r.lines[1]);
+        assert!(r.lines[1].contains("8 words in a cell then"), "{}", r.lines[1]);
+        assert!(r.lines[2].contains("since frame 300 (anchor join)"), "the claim did not move: {}", r.lines[2]);
+        assert!(r.lines[2].contains("4 words in a cell then"), "the claim look's map, not the second jump's: {}", r.lines[2]);
+    }
+
+    /// The late bound follows the claim: a copy first printed **between** the
+    /// burst and the claim is not late (there is no anchor population to be late
+    /// against), and one first printed after the claim is. Run107's late bound
+    /// was the burst look's population, which in the empty-look case is nothing.
+    #[test]
+    fn late_bound_is_the_claim_looks_population() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        let (piece, words) = empty_piece(7, 0);
+        burst.piece(piece, &words);
+        burst.end(true);
+        // Between burst and claim: copy 8 is first printed, and nothing is late.
+        let mut between = ledgers.begin(250, 2);
+        assert!(!between.late(7) && !between.late(8), "nothing is late before the claim");
+        let (piece, words) = empty_piece(7, 0);
+        between.piece(piece, &words);
+        let (piece, words) = empty_piece(8, 0);
+        between.piece(piece, &words);
+        let r = between.end(true);
+        assert_eq!(r.population.in_cell, 0, "{:?}", r.population);
+        assert!(r.lines[0].contains("2 copies (0 late)"), "a look between burst and claim adds no late copies: {}", r.lines[0]);
+        // The claim: copy 7's four words are in a cell, so 7 is the anchor's
+        // population and 8 — printed before the claim — is not in it either.
+        let mut claim = ledgers.begin(300, 2);
+        let (piece, words) = celled_piece(7, 0);
+        claim.piece(piece, &words);
+        assert_eq!(claim.end(true).population.in_cell, 4);
+        // After the claim: 7 is the anchor's, 8 is late, and the anchor join's
+        // own words carry no late split (8 has no words in the anchor map).
+        let mut after = ledgers.begin(400, 2);
+        assert!(!after.late(7) && after.late(8), "a copy first printed after the claim is late");
+        let (piece, words) = celled_piece(7, 0);
+        after.piece(piece, &words);
+        let (piece, words) = empty_piece(8, 0);
+        after.piece(piece, &words);
+        let r = after.end(true);
+        assert!(r.lines[0].contains("2 copies (1 late)"), "{}", r.lines[0]);
+        assert_eq!(r.cells.len(), 2, "{:?}", r.cells);
+        assert!(r.lines[2].contains("4 persisted (0 in late copies)"), "{}", r.lines[2]);
+        assert_eq!(r.verdicts[1], (Join::Anchor, Verdict::Fail), "{:?}", r.verdicts);
+    }
 }
