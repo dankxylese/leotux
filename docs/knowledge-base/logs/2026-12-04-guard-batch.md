@@ -130,6 +130,32 @@ compile and **no assertion was evaluated** (measured: `red-62416a2e.log`, 30
 | `batch_off_makes_the_calls_it_makes_today` | `seams::arm_guard_batch` |
 | `batch_of_nothing_protects_nothing` | `seams::arm_guard_batch` |
 
+## Gate failure at 4ce74993, and the accessor decision
+
+The head did not compile: seven `E0308`s, every one a guard-set accessor called with the
+wrong argument form (`run-dirs/review-gates/guard-batch/green-4ce74993.log`). `Guards::covered`
+was a `BTreeSet<usize>` — the shape of `foreign`/`desynced`, which take `&block` — while
+`clean`/`protected`/`absent`/`held`/`aliased` are `Blocks`, a per-block bit, and take `block`
+by value. I had written it both ways, in the field, in `theirs`, in `covered_fault` and in the
+test.
+
+**Decision: `covered` is a `Blocks`, not a `BTreeSet`.** It is a per-block bit like
+`protected`'s — a span sets it over the blocks it covers — not a sparse set of exceptional
+blocks like `foreign`/`desynced`. No existing set's signature changed. Every accessor the
+batch uses (`contains`, `insert`, `remove`, `range`) is by value now, and `range` still yields
+`usize` (the `.copied()` a `BTreeSet` needed went with it).
+
+**The sweep.** Every `contains(` on a guard set in `watch.rs` was re-read after the fix, the
+tests included: `clean`/`protected`/`absent`/`held`/`aliased`/`covered` by value,
+`foreign`/`desynced` by reference, `protecting`/`opened`/`heat` by `contains_key`. A regex pass
+over the whole file finds no by-reference `contains` on a `Blocks` set and no by-value
+`contains` on `foreign`/`desynced`. The seven the compiler stopped at were not the limit:
+three more `covered.contains(&block)` sites (`covered_fault`, the test's covered filter, the
+test's post-fault assertion) and the two `.copied()` range reads sat behind them, and all are
+fixed. Lesson for the next set: a new guard set is either a `Blocks` bit (by value) or a
+`BTreeSet` of exceptions (by reference), and mixing the two shapes in one round is what cost
+this gate.
+
 ## Mutations, one per behavioural test (after GREEN; each must kill exactly its test)
 
 Line numbers are this head's `crates/victory-gpu/src/watch.rs` (tests at 15447-15740).
@@ -137,14 +163,17 @@ Apply one at a time, run `batch_`, revert.
 
 | # | line | the one-line change | must kill |
 | --- | --- | --- | --- |
-| 1 | 5586 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
-| 2 | 5586 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
-| 3 | 8070 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
-| 4 | 5963 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(&block)` false: the span made a non-range block a copy's) |
-| 5 | 5541 | in `batch_allowed`, `spent + calls > cap` → `false` (the allowance ignored) | `batch_above_the_cap_falls_back_to_the_ranges` (cap-1 arm makes two calls) |
-| 6 | 5495 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (5 calls become 1) |
-| 7 | 5683 | `apply_runs`' `if runs.is_empty() && covers.is_empty() { return; }` → no early return, and a one-block span protected for it | `batch_of_nothing_protects_nothing` |
-| 8 | 5818 | in the span's validation, `!g.protecting.contains_key(&block)` → `true` (a span may claim another asking's block) | none of the six: it is the one-claim-per-block invariant, which a single-threaded fixture cannot see. The orchestrator's review item, not a mutation. |
+| 1 | 5587 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
+| 2 | 5587 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
+| 3 | 8071 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
+| 4 | 5964 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(block)` false: the span made a non-range block a copy's) |
+| 5 | 5542 | in `batch_allowed`, `spent + calls > cap` → `false` (the allowance ignored) | `batch_above_the_cap_falls_back_to_the_ranges` (cap-1 arm makes two calls) |
+| 6 | 5496 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (5 calls become 1) |
+| 7 | 5684 | `apply_runs`' `if runs.is_empty() && covers.is_empty() { return; }` → no early return, and a one-block span protected for it | `batch_of_nothing_protects_nothing` |
+| 8 | 5819 | in the span's validation, `!g.protecting.contains_key(&block)` → `true` (a span may claim another asking's block) | none of the six: it is the one-claim-per-block invariant, which a single-threaded fixture cannot see. A review item, not a mutation. |
+
+(Tests: `watch.rs:15508-15760`. Lines move whenever the file grows by one; they are this
+head's.)
 
 Mutations 3 and 4 are the two halves of (b): the give-back must be the block's, and the span
 must not clean what is not a range's.

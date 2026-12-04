@@ -4010,7 +4010,8 @@ struct Guards {
     /// charges nothing: a fault there is foreign, not the title's write to a
     /// copy. Excluded wherever the guards' sets are read as "a copy's"
     /// ([`passed_over`], the plan's `theirs`) and never cleaned by a span.
-    covered: BTreeSet<usize>,
+    /// A [`Blocks`] bit like `protected`'s — read by value, as those are.
+    covered: Blocks,
     /// Blocks whose write faults follow one another ([`hot_frames`]).
     heat: std::collections::HashMap<usize, Heat, std::hash::BuildHasherDefault<PageHash>>,
     /// Those of them that are hot, or were and have not been made read-only
@@ -4032,7 +4033,7 @@ impl Guards {
             protecting: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             desynced: BTreeSet::new(),
-            covered: BTreeSet::new(),
+            covered: Blocks::new(),
             heat: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             hot_blocks: 0,
         }
@@ -5137,7 +5138,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                     // the plan covers: the batch's, and no copy's. Left as it
                     // is — never a run of this asking's, and never noted clean
                     // by it.)
-                    || g.covered.contains(&block)
+                    || g.covered.contains(block)
                 {
                     if watched(block) && (g.foreign.contains(&block) || g.left_alone(block)) {
                         // (The journal's block, which this pass cannot make
@@ -5617,7 +5618,7 @@ fn passed_over(g: &Guards, block: usize) -> bool {
         && !g.absent.contains(block)
         && !g.held.contains(block)
         && !g.foreign.contains(&block)
-        && !g.covered.contains(&block)
+        && !g.covered.contains(block)
         && !g.left_alone(block)
         && !g.rests(block, rest())
         && !watched(block)
@@ -5945,7 +5946,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     // this plan's pieces had none of: read-only by that asking's
                     // hand, and its `clean` note is `seen_elsewhere`'s, not this
                     // span's. Left exactly as it is.)
-                    g.covered.remove(&block);
+                    g.covered.remove(block);
                 } else if !in_range {
                     if applied[i]
                         && !g.aliased.contains(block)
@@ -5968,7 +5969,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                         // back below, as any other.)
                         g.protected.remove(block);
                         g.clean.remove(block);
-                        g.covered.remove(&block);
+                        g.covered.remove(block);
                         PROTECTED.clear(block);
                         unpublish(block, Why::ApplyRuns);
                         back.push(block);
@@ -5999,7 +6000,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     // `desynced`.)
                     g.protected.remove(block);
                     g.clean.remove(block);
-                    g.covered.remove(&block);
+                    g.covered.remove(block);
                     PROTECTED.clear(block);
                     // (And nothing of it is the journal's to answer for: the
                     // write access is given back below, so what is there can
@@ -6915,7 +6916,7 @@ fn open_fault(
                 g.clean.remove(block);
                 // (Opened: whatever the batch had of it is gone with the
                 // write access — no span covers a writable block.)
-                g.covered.remove(&block);
+                g.covered.remove(block);
                 alias_forgotten(&mut g, block);
                 unpublish(block, Why::FaultOpened);
                 // (A title's write opening a block a protection call is over:
@@ -8032,9 +8033,9 @@ fn title_memory_changed_with_census(at: usize, len: usize, forget_views: bool) {
         }
         // (Nor a block a batched span covered and no range did: the memory it
         // was read-only over is gone or someone else's.)
-        let covered: Vec<usize> = g.covered.range(from..to).copied().collect();
+        let covered: Vec<usize> = g.covered.range(from..to).collect();
         for block in covered {
-            g.covered.remove(&block);
+            g.covered.remove(block);
         }
         let aliased: Vec<usize> = g.aliased.range(from..to).collect();
         for block in aliased {
@@ -8063,10 +8064,10 @@ fn title_memory_changed_with_census(at: usize, len: usize, forget_views: bool) {
 /// as it is for any page it cannot open.
 fn covered_fault(block: usize) -> bool {
     let mut g = Guards::lock(shard_of(block));
-    if !g.covered.contains(&block) || g.protected.contains(block) || g.clean.contains(block) {
+    if !g.covered.contains(block) || g.protected.contains(block) || g.clean.contains(block) {
         return false;
     }
-    g.covered.remove(&block);
+    g.covered.remove(block);
     let done = make_writable(std::slice::from_ref(&block));
     if done {
         #[cfg(feature = "diagnostics")]
@@ -9874,7 +9875,7 @@ mod tests {
                 g.desynced.remove(&block);
                 // (A block a batch's span covered and no range does — the
                 // batch's alone until its first fault, [`covered_fault`].)
-                g.covered.remove(&block);
+                g.covered.remove(block);
                 // (A call the test left in flight — a panic between its set
                 // and its clear — would make the next test's open at a
                 // recycled block look like a race.)
@@ -15617,21 +15618,21 @@ mod tests {
         // Inside the span and no range's: marked apart, clean by nothing, and
         // the write that opened it in flight is the call's proof, not a copy's.
         let covered: Vec<usize> = (calls[0].0..calls[0].1)
-            .filter(|&block| guarded(block, |g| g.covered.contains(&block)))
+            .filter(|&block| guarded(block, |g| g.covered.contains(block)))
             .map(|block| block - first)
             .collect();
         assert_eq!(covered, vec![block - first], "the block between the ranges is the batch's, and only it");
         assert_eq!(protection_of(block * BLOCK), PAGE_READONLY, "the spanning call made it read-only");
         assert!(PROTECTED.any(block, block + 1), "the bit of ours stands over it until its fault");
         assert!(
-            guarded(block, |g| !g.clean.contains(&block) && !g.protected.contains(&block) && !g.desynced.contains(&block)),
+            guarded(block, |g| !g.clean.contains(block) && !g.protected.contains(block) && !g.desynced.contains(&block)),
             "no copy of ours took it, and the open's refusal record is superseded: the bit and the batch's entry say it all"
         );
         assert!(covered_fault(block), "a covered block's fault is foreign, not the title's");
         // The write is given back; nothing is noted; no bit of ours is left.
         assert_ne!(protection_of(block * BLOCK), PAGE_READONLY, "the store goes on");
         assert!(
-            guarded(block, |g| !g.covered.contains(&block) && !g.clean.contains(&block) && !g.protected.contains(&block)),
+            guarded(block, |g| !g.covered.contains(block) && !g.clean.contains(block) && !g.protected.contains(block)),
             "nothing of the covered block is charged to a copy"
         );
         assert!(!PROTECTED.any(block, block + 1), "and no bit of ours stands over it");
@@ -15640,7 +15641,7 @@ mod tests {
         for &range in &[first, first + 16] {
             assert_eq!(protection_of(range * BLOCK), PAGE_READONLY, "the range's block {range:#x} was opened with the gap");
             assert!(
-                guarded(range, |g| g.protected.contains(&range) && g.clean.contains(&range)),
+                guarded(range, |g| g.protected.contains(range) && g.clean.contains(range)),
                 "and the range's record stands over it"
             );
         }
