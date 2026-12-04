@@ -52,242 +52,180 @@ Everything below is `pub(crate)` in `host/upcheck.rs` unless the table says
 otherwise, and **unconditionally compiled** — the same choice as
 `card_dirty_now`, which carries no `#[cfg]` (design §4.6; `upcheck` is declared
 `pub(crate) mod upcheck;` at `host.rs:4564`, its `look()` is runtime-gated only).
-The test module is `host::upcheck::tests` (`upcheck.rs:662-663`), so every path is
+The test module is `host::upcheck::tests`, so every path is
 `host::upcheck::tests::…`.
+
+Every item carries `#[cfg_attr(not(test), allow(dead_code))]`: "this exists for
+the wiring, which is the next round". A production build is therefore quiet
+about the seams and still warns about anything nobody declared.
 
 ### 2.1 The cell and its attributes (§4.4)
 
 ```rust
 pub(crate) const MAXSPLIT: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Cell { CardOnly, CpuOnly, Neither }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum SentHow { Whole, Part, Never }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Taken { Taken, NeverTaken }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum PendingCause { Dirty, Sent }
+enum Cell  { CardOnly, CpuOnly, Neither }          // + name()
+enum SentHow { Whole, Part, Never }                // + name(); `SentHow`, not `Sent` (§11.1)
+enum Taken { Taken, NeverTaken }                    // + name()
+enum PendingCause { Dirty, Sent }                   // + name()
+enum Standing { NoCardSide, Pending(PendingCause), Unmapped, Same, TitleMoved, In(Cell) }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Standing { NoCardSide, Pending(PendingCause), Unmapped, Same, TitleMoved, In(Cell) }
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Sample {
-    pub card: u32, pub cpu: u32, pub title: u32, pub title_again: u32,
-    pub card_side: bool, pub pending: Option<PendingCause>, pub mapped: bool,
-}
-
-pub(crate) fn standing(s: Sample) -> Standing;
-pub(crate) fn takenness(take: u64) -> Taken;   // 0 → NeverTaken
+struct Sample { card: u32, cpu: u32, title: u32, title_again: u32, card_side: bool, pending: Option<PendingCause>, mapped: bool }
+fn standing(s: Sample) -> Standing;
+fn takenness(take: u64) -> Taken;
 ```
 
-`Cell::name` → `"CARD-ONLY" | "CPU-ONLY" | "NEITHER"`; `SentHow::name` →
-`"sent-whole" | "sent-part" | "never-sent"`; `Taken::name` → `"taken" |
-"never-taken"`.
-
-`standing` is §4.4's decision list, first match wins, and the order is the
-exhaustiveness proof:
-
-1. `!card_side` → `NoCardSide`
-2. `pending` → `Pending(cause)`
-3. `!mapped` → `Unmapped`
-4. `card == cpu` → `Same` (not diverged, whatever the pass counted)
-5. `title == cpu` → `In(CardOnly)`
-6. `title == card` → `In(CpuOnly)`
-7. `title != title_again` → `TitleMoved` (the guard; only reachable at 7, exactly
-   as the design has it — a title write is nobody's lock, §4.4's guard paragraph)
-8. otherwise → `In(Neither)`
-
-`sent` and `taken` are **attributes, not tests**: they are carried beside the
-call, and the tests assert that no combination of them moves a cell. That is why
-the classifier takes a `Sample` and not a word: the axes are orthogonal by
-construction, not by convention.
+`standing` is §4.4's decision list, first match wins: no card side → pending →
+unmapped → `card == cpu` (`Same`) → `title == cpu` (`CARD-ONLY`) → `title == card`
+(`CPU-ONLY`) → the two title reads disagree (`TitleMoved`) → `Neither`. `sent` and
+`taken` are attributes, never tests: no combination of them moves a cell (test 1
+asserts it over all 162 cases).
 
 ### 2.2 The population and its closure (§4.1)
 
 ```rust
-#[derive(Clone, Debug)]
-pub(crate) struct LookPiece {
-    pub len: usize, pub card_side: bool,
-    pub dirty: Vec<(usize, usize)>, pub sent: Vec<(usize, usize)>,
-}
+struct LookPiece { len: usize, card_side: bool, skipped: bool, dirty: Vec<(usize, usize)>, sent: Vec<(usize, usize)> }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Account {
-    pub carded: u64, pub compared: u64,
-    pub pending_dirty: u64, pub pending_sent: u64, pub part_pending: u64,
-    pub no_card_side: u64, pub in_pieces: u64, pub dispatches: u64,
-    pub hist: [u64; 6],              // 0,1,2,3,4,5+ pending runs per in-scope piece
+struct Account {
+    carded: u64,
+    compared: u64,          // dispatched bytes only
+    dispatch_skipped: u64,  // a piece whose card_sides() was None at the dispatch
+    skipped_pieces: u64,
+    pending_dirty: u64, pending_sent: u64, part_pending: u64, no_card_side: u64,
+    in_pieces: u64, dispatches: u64,
+    hist: [u64; 6],         // 0..4, 5+ pending runs per card-side piece
 }
-
-pub(crate) fn in_scope_runs(piece: (usize, usize), pending: &[(usize, usize)]) -> Option<Vec<(usize, usize)>>;
-pub(crate) fn account(pieces: impl IntoIterator<Item = LookPiece>) -> Account;
 
 impl Account {
-    pub fn pending(&self) -> u64;            // dirty + sent
-    pub fn closes(&self) -> bool;            // compared + pending + part_pending + no_card_side == carded
-    pub fn dispatch_reference(&self) -> u64; // 2 × in_pieces — a cost bound, never a gate
-    pub fn dispatch_ceiling(&self) -> u64;   // (MAXSPLIT + 1) × in_pieces
+    fn pending(&self) -> u64;             // dirty + sent
+    fn closes(&self) -> bool;             // the design's four-term witness
+    fn balances(&self) -> bool;           // the same with `dispatch_skipped` as a fifth term
+    fn dispatch_reference(&self) -> u64;  // 2 × in_pieces — a cost bound, never a gate
+    fn dispatch_ceiling(&self) -> u64;    // (MAXSPLIT + 1) × in_pieces — an upper bound
 }
+
+fn in_scope_runs(piece: (usize, usize), pending: &[(usize, usize)]) -> Option<Vec<(usize, usize)>>;
+fn account(pieces: impl IntoIterator<Item = LookPiece>) -> Account;
 ```
 
-`in_scope_runs` is interval subtraction within one piece and returns `None` when
-the piece holds more than `MAXSPLIT` pending runs — the piece is `part_pending`,
-excluded whole, and its bytes go to that term and to no other. Four excluded runs
-leave five in-scope runs, which is the case the dispatch ceiling is sized for and
-the boundary test 2 pins. `hist` is of card-side pieces only: a piece with no
-card side is not in scope, it is `no_card_side`.
+`closes()` is §4.1c's printed identity: `compared + pending + part_pending +
+no_card_side == carded`. A **skipped dispatch is in none of those four**, so it
+breaks the witness — that is the gate — and `dispatch_skipped`/`skipped_pieces`
+are the diagnosis. `balances()` adds it as a fifth term and holds for any input,
+which is what proves nothing was dropped twice or not at all (`compared` never
+claims a byte nobody dispatched).
 
-`closes()` is the arithmetic the design requires V4 to see printed: **every byte
-of `carded` lands in exactly one of four terms**, and a split piece's bytes are
-counted once (its runs partition it).
+`in_scope_runs` subtracts the pending union from the piece and returns `None`
+when more than `MAXSPLIT` pending runs remain (excluded whole, `part_pending`).
+The excluded bytes are split by cause **at the byte**: the dirty share is the
+intersection with the joined dirty list, so a run that is half dirty is half
+`pending_dirty`, half `pending_sent` (C2).
 
-### 2.3 `sent_ever` (§4.3)
+### 2.3 `sent_ever`, and its two epochs (§4.3, §4.5)
 
 ```rust
-pub(crate) fn piece_index(span: (u64, u64), at: usize) -> usize;
-    // (span.0 as usize + at) / PIECE − (span.0 as usize / PIECE)
+fn piece_index(span: (u64, u64), at: usize) -> usize;      // the copy's own grid, not at/PIECE
+fn pending_ranges(dirty: &[(usize, usize)], sent: &[(usize, usize)]) -> Vec<(usize, usize)>;
 
-pub(crate) fn pending_ranges(dirty: &[(usize, usize)], sent: &[(usize, usize)]) -> Vec<(usize, usize)>;
-    // joined union — `Card::dirty` alone is **not** the pending set
+struct BitSet { .. }                 // set_range/get/count
+struct Marks { any, whole, anchor_any, anchor_whole: BitSet }
+const KNOWN_CAP: usize = 16 << 20;   // copy-pieces: four bitsets, 8 MiB
 
-#[derive(Default, Clone, PartialEq, Eq, Debug)]
-pub(crate) struct BitSet { .. }
-impl BitSet { pub fn set_range(&mut self, r: std::ops::Range<usize>); pub fn get(&self, i: usize) -> bool; pub fn count(&self) -> u64; }
-
-#[derive(Default, Clone)]
-pub(crate) struct Known { pub any: BitSet, pub whole: BitSet, pub anchor_any: BitSet, pub anchor_whole: BitSet }
-
-pub(crate) const KNOWN_CAP: usize = 16 << 20;   // copy-pieces: four bitsets, one bit each = 8 MiB
-
-pub(crate) struct Knowns { pub map: BTreeMap<u64, Known>, pub lost: u64, .. }
+struct Knowns { map: BTreeMap<u64, Marks>, lost: u64, cap: usize }
 impl Knowns {
-    pub fn new(cap_pieces: usize) -> Knowns;    // `KNOWN_CAP` in production; a test cap by hand
-    pub fn mark(&mut self, id: u64, span: (u64, u64), ranges: &[(usize, usize)]);
-    pub fn sent(&self, id: u64, piece: usize) -> SentHow;
+    fn new(cap: usize) -> Knowns;  fn default() -> Knowns;   // KNOWN_CAP
+    fn mark(&mut self, id: u64, span: (u64, u64), ranges: &[(usize, usize)]);  // both epochs
+    fn sent(&self, id: u64, piece: usize) -> SentHow;        // the look epoch
+    fn anchor(&self, id: u64, piece: usize) -> SentHow;      // the anchor epoch
+    fn clear_look(&mut self);      // at every look
+    fn clear_anchor(&mut self);    // when the anchor look completes
+    fn prune(&mut self, live: impl Fn(u64) -> bool);         // follows CARDED
 }
 ```
 
-`mark` writes the same ranges to both epochs (`any`/`whole` for the
-previous→current join, `anchor_any`/`anchor_whole` for the anchor→confirm join)
-and runs over the submission's **whole** `dirty` list, before the 128 MB at-send
-cap can drop a note (`upcheck.rs:162-172`). A piece a send covered in part is
-`sent` but not `sent whole`; the clipped first and last pieces of a copy whose
-`start` is not 64 KiB-aligned are marked on `card_piece_of`'s grid, never
-`at / PIECE`. When the cap forces a clear, `lost` counts the copy-pieces whose
-mark went, and `sent_ever_lost > 0` is INCONCLUSIVE (V4).
-
-`Knowns` is separate from `Card::sent` on purpose: `SentRuns::forget(fetched)`
-(`shadow.rs:858-860`, called from `card_dirty` at `:914` and `:950`) prunes
-`sent` to sends after the last **global** fetch, so the attribute would silently
-shrink between looks.
+The epochs are windows, not totals: `clear_look` at every look and
+`clear_anchor` when the anchor completes. That is what makes §4.5's
+`repaired`/`vanished` split honest — a word a **landing** repaired between the
+looks has no send in the window and is `vanished`; a cumulative bit would file it
+`repaired` and turn the landing's INCONCLUSIVE into a PASS (test 14).
 
 ### 2.4 The ledger (§4.5)
 
 ```rust
-#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Join { Previous, Anchor }
+struct Before { id: u64, piece: u32, word: u32, cell: Cell, sent: SentHow, take: u64, late: bool }
+struct Now { carded: bool, mapped: bool, take: u64, part_pending: bool, pending: Option<PendingCause>, sent: bool, standing: Standing }
+enum Fate { GoneAbsent, Unmapped, LeftNever, LeftPartPending, LeftPending, Repaired, TitleMoved, Persisted, Moved, Vanished }
+const FATES: usize = 10;
+fn fate(before: &Before, now: &Now) -> Fate;
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Before {
-    pub id: u64, pub piece: u32, pub word: u32,
-    pub cell: Cell, pub sent: SentHow, pub take: u64,   // copied.pages[piece] at the older look
-    pub late: bool,
-}
+struct Run { word: u32, words: u32, cell: Cell, sent: SentHow, take: u64, late: bool }
+struct PieceCells { id: u64, piece: u32, runs: Vec<Run> }
+struct LookMap { frame: u64, pieces: Vec<PieceCells>, words: u64 }
+impl LookMap { fn add(&mut self, before: Before); fn len(&self) -> u64; fn is_empty(&self) -> bool;
+               fn iter(&self) -> impl Iterator<Item = Before> + '_; fn runs(&self) -> usize; }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Now {
-    pub carded: bool, pub mapped: bool, pub take: u64,
-    pub part_pending: bool, pub pending: Option<PendingCause>,
-    pub sent: bool,              // a send covered the piece between the looks
-    pub standing: Standing,      // this look's classifier for the word
-}
+struct MapStamp { frame: u64, words: u64 }
+enum Basis { Own, Drained }
+struct LookFacts { in_cell: u64, in_cell_late: u64, sent_mb: u64, sent_ranges: u64, pending_words: u64 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]     // discriminants ARE the fate order
-pub(crate) enum Fate {
-    GoneAbsent, Unmapped, LeftNever, LeftPartPending, LeftPending,
-    Repaired, TitleMoved, Persisted, Moved, Vanished,
-}
-pub(crate) const FATES: usize = 10;
-pub(crate) fn fate(before: &Before, now: &Now) -> Fate;
+struct Ledger { join, since_frame, w1, basis, fates: [u64; FATES], persisted_late, moved_late,
+                appeared, appeared_late, anchor_only, no_side, population_ok,
+                sent_mb, sent_ranges, pending_words }
+impl Ledger { fn scored(&self)->u64; fn closes(&self)->bool; fn fail_count(&self)->u64;
+              fn identity_ok(&self)->bool; fn line(&self)->String; }
 
-#[derive(Clone, Copy, Debug)] pub(crate) struct MapStamp { pub frame: u64, pub words: u64 }
-#[derive(Default, Clone)]      pub(crate) struct LookMap { pub frame: u64, pub words: Vec<Before> }
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Basis { Own, Drained }
-
-#[derive(Clone, Debug)]
-pub(crate) struct Ledger {
-    pub join: Join, pub since_frame: u64, pub w1: u64, pub basis: Basis,
-    pub fates: [u64; FATES],
-    pub persisted_late: u64, pub moved_late: u64,
-    pub appeared: u64, pub appeared_late: u64,
-    pub anchor_only: u64, pub no_side: u64,
-    pub sent_mb: u64, pub sent_ranges: u64,
-}
-
-impl Ledger {
-    pub fn scored(&self) -> u64;        // Σ fates
-    pub fn closes(&self) -> bool;       // basis == Own && scored == w1
-    pub fn fail_count(&self) -> u64;    // (persisted − late) + (moved − late)
-    pub fn identity_ok(&self) -> bool;  // closes && anchor_only == vanished
-    pub fn line(&self) -> String;
-}
-
-pub(crate) fn ledger(
-    join: Join, map: &LookMap, claimed: MapStamp,
-    now: impl Fn(&Before) -> Now,
-    now_in_cell: (u64, u64),            // (all copies, late copies) — for `appeared`
-) -> Ledger;
+fn ledger(join: Join, map: &LookMap, claimed: MapStamp, now: impl Fn(&Before) -> Now, facts: LookFacts) -> Ledger;
 ```
 
-`fate`, first match wins — the order is the disjointness proof:
+**`LookMap` is compact, not dense.** `Before` is 40 bytes a word, so a dense
+previous map at run102's last look (42 663 936 words) is ~1.7 GB against a game
+already near 12 GB RSS. The map stores `Run`s: words of a piece that share a
+cell, the send attribute, the take note and the late bit. A run is 24 bytes and
+covers every word the cell holds, so the anchor's 365 differing pieces are a few
+hundred runs (tens of KiB) and the last look's 2 604 pieces are a few hundred
+KiB. `add()` coalesces as words arrive in piece-then-word order, which is how
+`look()` enumerates a copy; `iter()` expands them back, so the join itself is
+still O(W1) but its memory is not.
 
-1. `!now.carded` **or** `now.standing == NoCardSide` → `GoneAbsent` (see §9 F-b)
-2. `!now.mapped` → `Unmapped`
-3. `before.take > 0 && now.take == 0` → `LeftNever` (expected 0: the take note
-   only ever rises — `shadow.rs:5058`, `:6682`, `:7606`)
-4. `now.part_pending` → `LeftPartPending` (no per-word pending test for a piece
-   that was never dispatched)
-5. `now.pending.is_some()` → `LeftPending` (the cause printed)
-6. `now.sent && now.standing == Same` → `Repaired`
-7. `now.standing == TitleMoved` → `TitleMoved` (still differs, but no cell)
-8. `now.standing == In(c)` and `c == before.cell` → `Persisted`
-9. `now.standing == In(c)` and `c != before.cell` → `Moved`
-10. otherwise (`Same`, no send) → `Vanished`
+`fate` is §4.5's list, first match wins (ten terms, order = disjointness). The
+`no_side` fold of §8 is a sub-count of `gone_absent` and is given to the verdict.
 
-`anchor_only` is **not** the fate table read backwards: `ledger()` counts it in
-the same pass with its own predicate — *no cell now and no explained exit*
-(§4.5's list: not gone, not unmapped, not `left_never`, not part-pending, not
-pending, no send, not title-moved) — and `identity_ok()` compares it with
-`fates[Vanished]`. That is what makes the equality a check on the implementation
-rather than a tautology.
-
-`appeared = now_in_cell.0 − (persisted + moved)`, `appeared_late` likewise with
-the late split: appeared is deliberately **outside** `W1`, and printing it as a
-derived number keeps the reader from subtracting.
+`appeared = in_cell − (persisted + moved)`, and it is only a number if the look
+counted at least what the join kept: `population_ok` is `in_cell ≥ kept`,
+`in_cell_late ≥ kept_late` and `in_cell_late ≤ in_cell`. Without it an
+under-count saturates to `appeared 0` and buys a PASS (test 15).
 
 ### 2.5 The verdict (§10)
 
 ```rust
-#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Verdict { Fail, Inconclusive, Pass }
-
-#[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct Terms {
-    pub gates_ok: bool,
-    pub persisted: u64, pub moved: u64,      // already late-excluded
-    pub appeared: u64, pub anchor_only: u64, pub late_cell: u64,
+enum Verdict { Fail, Inconclusive, Pass }
+struct Terms {
+    gates_ok: bool,
+    persisted: u64, moved: u64,          // late-excluded, built by Terms::of
+    appeared: u64, anchor_only: u64, late_cell: u64,
+    basis: Basis, closes: bool, identity_ok: bool, population_ok: bool,
+    no_side: u64, sent_ever_lost: u64,
 }
-pub(crate) fn verdict(t: &Terms) -> Verdict;
+impl Terms { fn of(ledger: &Ledger, gates_ok: bool, late_cell: u64, sent_ever_lost: u64) -> Terms; }
+fn verdict(t: &Terms) -> Verdict;
 ```
 
-Order, and nothing else:
+`Terms::of` is the only way the wiring should build it: every ledger fact is
+taken from the ledger, so a caller cannot forget the T036 basis, the identity,
+the population or the no-side count. `verdict` then refuses **itself**:
 
-1. `!gates_ok` → `Inconclusive` (V1–V7 first: a failed gate is no claim at all,
-   a FAIL included — V4's "a `closes no` is INCONCLUSIVE whatever else holds")
-2. `persisted + moved ≥ 1` → `Fail`
-3. `appeared > 0 || anchor_only > 0 || late_cell > 0` → `Inconclusive`
-4. otherwise → `Pass`
+1. `!gates_ok` → INCONCLUSIVE;
+2. `basis != Own || !closes || !identity_ok || !population_ok` → INCONCLUSIVE;
+3. `sent_ever_lost > 0 || no_side > 0` → INCONCLUSIVE;
+4. `persisted + moved ≥ 1` → FAIL;
+5. `appeared > 0 || anchor_only > 0 || late_cell > 0` → INCONCLUSIVE;
+6. otherwise → PASS.
 
-FAIL **first** is the third verdict's S2: on run102's own growth (1 678 875 words
-in a cell at frame 6743, 12 751 750 at 6758) an `appeared` veto would have made
-FAIL unreachable on the run the design is calibrated to.
+Line 2 is the T036 guard **in the instrument**, not in the caller (S1): a
+`Basis::Drained` ledger cannot reach a PASS even if a caller passes
+`gates_ok: true`. Test 13 asserts that through `verdict` itself, for the drained
+basis, a broken identity, a lost mark, a no-side word and an under-counted
+population.
 
 ---
 
@@ -310,7 +248,12 @@ next. So the basis travels **with the data**:
 
 That is the ledger's whole answer to "a five-second drain must not be read as a
 tick": the instrument cannot pass on a basis it did not measure, and the
-mismatch is printed rather than assumed away. It also carries the design's
+mismatch is printed rather than assumed away. Since the verifier's S1 it is the
+**verdict** that refuses, not the caller: `Terms::of` copies `basis`, `closes`,
+`identity_ok`, `population_ok`, `no_side` and `sent_ever_lost` out of the ledger,
+and `verdict` returns INCONCLUSIVE on any of them before it looks at
+`persisted`/`moved` (§2.5). A run cannot reach PASS by a caller passing
+`gates_ok: true` past a drained map. It also carries the design's
 `landings_during == 0` requirement for a usable look (§5.3) — a look a landing
 ran inside is not a basis either, and production must feed that gate from the
 monotonic `LANDINGS` (`host.rs:104`, bumped at `:6118-6119` and `:6573`), not
@@ -653,12 +596,12 @@ the trichotomy, the offset, the fate order).
 
 | test | one-line mutation | killed at |
 |---|---|---|
-| 3, the piece grid | `upcheck.rs:961`: `(start + at) / PIECE - start / PIECE` → `at / PIECE` | `upcheck.rs:2242` — `piece_index(span, 32768)` is 0, not 1 |
-| 5, the fates | `upcheck.rs:1186`: `cell == before.cell` → `cell != before.cell` | `upcheck.rs:2319` — a word still in CARD-ONLY reads `Moved`, not `Persisted` |
-| 6, the basis | `upcheck.rs:1337`: `basis: if claimed.frame == map.frame && claimed.words == w1 { Basis::Own } else { Basis::Drained }` → `basis: Basis::Own` | `upcheck.rs:2357` — `drained.basis` is `Own` |
-| 7, the identity | `upcheck.rs:1252`: drop `&& self.anchor_only == self.fates[Fate::Vanished as usize]` | `upcheck.rs:2390` — the drifted ledger reports `identity_ok` |
-| 8, FAIL first | `upcheck.rs:1376`: `if t.persisted + t.moved > 0` → `if t.persisted + t.moved > 0 && t.appeared == 0` | `upcheck.rs:2426` — the 88 %-appeared case reads INCONCLUSIVE |
-| 11, the offset | `faultbook.rs:192`: `Some((min - frame, tight.1 - tight.0))` → `Some((min, tight.1 - tight.0))` | `faultbook.rs:329` — 14.774 is one frame high |
+| 3, the piece grid | `upcheck.rs:1024`: `(start + at) / PIECE - start / PIECE` → `at / PIECE` | `upcheck.rs:2625` — `piece_index(span, 32768)` is 0, not 1 |
+| 5, the fates | `upcheck.rs:1319`: `cell == before.cell` → `cell != before.cell` | `upcheck.rs:2702` — a word still in CARD-ONLY reads `Moved`, not `Persisted` |
+| 6, the basis | `upcheck.rs:1628`: `basis: if … { Basis::Own } else { Basis::Drained }` → `basis: Basis::Own` | `upcheck.rs:2748` — `drained.basis` is `Own` |
+| 7, the identity | `upcheck.rs:1534`: drop `&& self.anchor_only == self.fates[Fate::Vanished as usize]` | `upcheck.rs:2781` — the drifted ledger reports `identity_ok` |
+| 8, FAIL first | `upcheck.rs:1720`: `if t.persisted + t.moved > 0` → `… && t.appeared == 0` | `upcheck.rs:2826` — the 88 %-appeared case reads INCONCLUSIVE |
+| 11, the offset | `faultbook.rs:195`: `Some((min - frame, …))` → `Some((min, …))` | `faultbook.rs:340` — 14.774 is one frame high |
 
 The `min - frame` mutation is the estimator's own correction; a median instead of
 a minimum (`let min = m[m.len() / 2];`) is killed by the same assertion.
@@ -715,13 +658,13 @@ use.
 ### 11.6 The MAXSPLIT boundary, and the fixture that got it wrong
 
 GREEN at `ab301d85` failed one test, `the_look_line_accounts_for_every_byte` at
-`upcheck.rs:2209` (`left: Some(4), right: Some(5)`), on the assertion that four
+`upcheck.rs:2209` (then; `:2545` is the test now) (`left: Some(4), right: Some(5)`), on the assertion that four
 pending runs leave five in-scope runs. **The fixture was wrong; production is
 right.** `MAXSPLIT` bounds *pending* runs, and the in-scope count is
 `pending + 1` only when no pending run touches either end of the piece: the
 fixture's four runs began at offset 0, so the first excluded run was adjacent to
 the piece's start and the split was four runs, not five. The fix is the fixture
-(`upcheck.rs:2211-2215` now uses four *interior* runs:
+(`upcheck.rs:2575-2579` now uses four *interior* runs:
 `(4096, 8192), (16384, 20480), (24576, 28672), (32768, 36864)`), and the
 assertion stays `Some(5)` — it was not weakened. Four runs at the ends of the
 piece leave fewer, and `MAXSPLIT + 1` remains an upper bound on the dispatch
@@ -730,32 +673,81 @@ ceiling, never an equality.
 The design's own parenthetical now says so (§4.1c: "provided none of them
 touches a piece's end").
 
-### 11.7 Test lines at this head
+### 11.7 Test lines and shapes at this head
 
-The filters are unchanged (§6). The tests moved down by the `instrument` module:
-`the_two_axes_cover_every_word_once` `:2118`, `the_look_line_accounts_for_every_byte`
-`:2190`, `sent_ever_sees_ranges_the_cap_dropped` `:2236`,
-`a_page_never_taken_is_scored_not_skipped` `:2276`,
-`the_ledger_gives_every_word_one_fate` `:2296`,
-`the_ledger_refuses_a_drained_basis` `:2343`, `anchor_only_is_vanished` `:2372`,
-`the_verdict_is_fail_first` `:2399`; `pending_is_dirty_union_sent`
-`shadow.rs:1543`; `the_first_record_of_a_book_is_not_its_first_frame`
-`faultbook.rs:295`, `the_offset_comes_from_the_calibration_books` `:324`,
-`the_onset_frame_lies_in_a_book_window` `:344`.
+The filters' *names* are unchanged; three new ones were added (S1, S4, S8 →
+§12), so there are **fifteen** ordinary tests in the lane, not twelve.
 
-**Expected shape per module filter — measured at `ab301d85`, not guessed:**
+`host::upcheck::tests`: `the_two_axes_cover_every_word_once` `:2466`,
+`the_look_line_accounts_for_every_byte` `:2545`,
+`sent_ever_sees_ranges_the_cap_dropped` `:2619`,
+`a_page_never_taken_is_scored_not_skipped` `:2659`,
+`the_ledger_gives_every_word_one_fate` `:2679`,
+`the_ledger_refuses_a_drained_basis` `:2733`,
+`anchor_only_is_vanished` `:2762`, `the_verdict_is_fail_first` `:2790`,
+`the_verdict_refuses_what_the_ledger_knows` `:2842`,
+`the_anchor_epoch_is_not_the_look_epoch` `:2879`,
+`appeared_cannot_be_bought_by_an_under_count` `:2910`.
+`shadow::relay_tests::pending_is_dirty_union_sent` `shadow.rs:1543` (unchanged).
+`faultbook::book_tests`: `the_first_record_of_a_book_is_not_its_first_frame`
+`:306`, `the_offset_comes_from_the_calibration_books` `:335`,
+`the_onset_frame_lies_in_a_book_window` `:363`.
 
 | filter | matched | run | ignored | shape |
 |---|---|---|---|---|
-| `host::upcheck::tests::the_` | 7 | 5 | 2 | `5 passed, 0 failed, 2 ignored` |
+| `host::upcheck::tests::the_` | 9 | 7 | 2 | `7 passed, 0 failed, 2 ignored` |
 | `shadow::relay_tests::pending_is` | 1 | 1 | 0 | `1 passed` |
 | `faultbook::book_tests::the_` | 3 | 3 | 0 | `3 passed` |
 
-The two `#[ignore]` matches under `the_` are **not** the ledger's:
-`the_tail_piece_of_an_odd_copy_is_fetched_whole` (`upcheck.rs:1561`) and
-`the_check_finds_an_undeclared_write_undone` (`:1597`) — process fixtures that
-want `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1` (the second also
-`VICTORY_FETCH_CHECK=1`) and a `--test-threads=1` process of their own, as §9's
-C1 row says. With `the_` as the filter they are *selected and skipped*, so the
-line reads `2 ignored`; a gate that expects `8 passed` there is wrong. The
-twelve filters of §6 match one test each and no ignore.
+The two `#[ignore]` matches under `the_` are **not** the lane's:
+`the_tail_piece_of_an_odd_copy_is_fetched_whole` and
+`the_check_finds_an_undeclared_write_undone` — process fixtures that want
+`VICTORY_RELAY=2 VICTORY_RELAY_COPY=1` (the second also `VICTORY_FETCH_CHECK=1`)
+and `--test-threads=1`, per design §9's C1 row. `the_` selects and skips them, so
+the line reads `2 ignored`; the fifteen per-test filters of §6 each match one
+test and no ignore.
+
+---
+
+## 12. The verifier's nine, and the cosmetics
+
+PASS WITH NOTES at `965eda60`; this round closes every note. The lane stays in
+the branch until a verifier sees it clean.
+
+| # | what was wrong | what changed | pinned by |
+|---|---|---|---|
+| **S1** | `verdict` could not see the basis, the identity or `sent_ever_lost`: a `Basis::Drained` ledger reached PASS unless the caller ANDed it in — so "cannot pass on a drained basis" was false | `Terms` carries `basis`/`closes`/`identity_ok`/`population_ok`/`no_side`/`sent_ever_lost`, built by `Terms::of(&Ledger, …)`; `verdict` returns INCONCLUSIVE on each, before FAIL | test 13 `the_verdict_refuses_what_the_ledger_knows` |
+| **S2** | `Ledger.no_side` was computed and never read: a nonzero F-b count was filed `gone_absent` and PASS-compatible | printed as `(N without a card side)` after `gone with their copies`; `verdict` refuses `no_side > 0` | tests 5, 13 |
+| **S3** | `Account` could not represent a skipped dispatch: `compared` counted every card-side piece even where `card_sides()` was `None` | `LookPiece.skipped`, `Account.dispatch_skipped`/`skipped_pieces`, `compared` excludes them, `balances()` as the five-term invariant; a nonzero skipped byte breaks `closes()` by design | test 2 |
+| **S4** | `Knowns` had no lifecycle: no prune to `CARDED`, no look-epoch clear, `anchor_*` written and never read | `clear_look`, `clear_anchor`, `anchor()`, `prune()`, `Default` from `KNOWN_CAP`; the anchor epoch is the window after the anchor look | test 14 `the_anchor_epoch_is_not_the_look_epoch` (vanished vs repaired) |
+| **S5** | `calibration_missing` named the slot after the last book, not the missing one | by presence: the first calibration slot with no book of that `slot` | test 12 (hole at 75) |
+| **S6** | `derive_offset` accepted more than eight books and took `min` over all of them | exactly `CALIBRATION_BOOKS` (8) and one trace time each, else `None` | test 11 (nine rejected) |
+| **S8** | `appeared` saturated: an under-counted `in_cell` printed `appeared 0` and bought PASS; the late split was unbounded | `LookFacts.in_cell`/`in_cell_late`, `Ledger.population_ok` (`in_cell ≥ kept`, `in_cell_late ≥ kept_late`, `in_cell_late ≤ in_cell`), printed `population ok|MISMATCH`, refused by `verdict` | test 15 `appeared_cannot_be_bought_by_an_under_count` |
+| **S9** | `Vec<Before>` was 40 B a word: ~1.7 GB at M3's last look, against a game already near 12 GB RSS | `LookMap` stores `Run`s (24 B, one cell's words): the anchor's 365 pieces are a few hundred runs, the last look's 2 604 pieces a few hundred KiB; `add()` coalesces, `iter()` expands | test 5 builds the map word by word and joins it |
+| **C1** | `onset_frame` called any gap between books `ArmingFrame`, including a lost book | `Onset::Hole` for a gap wider than one frame; only a single frame is the arming frame | test 12 |
+| **C2** | the dirty/sent split of a joined run counted a half-dirty run wholly dirty | the split is the intersection with the joined dirty list, at the byte | test 2 (the half-dirty piece: 4 096 dirty + 4 096 sent) |
+| **C3** | test 6 mismatched frame and words together | frame-different/words-equal, frame-equal/words-different and both, each `Drained` | test 6 |
+| **C4** | test 2 asserted `pending_sent` 0 everywhere | a sent-only piece — and, since C2, the half-dirty one | test 2 |
+| **C5** | the module-level `#[allow(dead_code)]` hid incompleteness | per-item `#[cfg_attr(not(test), allow(dead_code))]`; `KNOWN_CAP`, `no_side`, `sent_mb`/`sent_ranges`, `pending_words`, the anchor epoch and `population_ok` are all read now | the build |
+| **C6** | `line()` omitted `pd_words` | `left scope for pending ({pd} now pending)` | test 5 |
+| **C9** | docs: log header "tests only", §3.4's cut, the commit list, a killed-at line | all four corrected in the log | — |
+| **C10** | design §4.1a said the pass is "byte-identical" | amended: the bytes compared are the same, the piece cut is the copy's own (§5.2), so a piece-count diff against run102 reads the grid | design §4.1a |
+| **C5b** | `line()` did not print the `repaired by … MB … ranges` clause | printed from `LookFacts` | test 5 |
+
+### What the wiring order now is
+
+1. **The population line first.** `look()` must fill `Account` (split dispatch,
+   `part_pending`, `dispatch_skipped`) and print `closure … closes` **before**
+   anything reads a ledger: the ledger's `W1` and `appeared` are both counts of
+   a population, and a ledger over a population whose closure is not printed is
+   the failure this instrument exists to avoid. V2's `compared / carded` comes
+   from the same fill.
+2. Then `record()` → `Knowns::mark` (before the cap, both epochs) and `line()`'s
+   whole/part split.
+3. Then `LookMap` at the end of `look()`, `clear_look` at every look, and the
+   anchor map kept undrained with `clear_anchor` at the anchor.
+4. Then the two ledger prints, `Terms::of` and `verdict`.
+5. Then V7's engine over the preserved books (`decode`/`derive_offset`/
+   `onset_frame`/`calibration_missing`).
+6. Change 6's eight collector counters last — they are the collector's
+   denominator, not the ledger's.

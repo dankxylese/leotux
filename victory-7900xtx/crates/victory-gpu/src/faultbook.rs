@@ -120,6 +120,7 @@ pub(crate) const CALIBRATION_BOOKS: usize = 8;
 
 /// One preserved book, decoded: its slot, how many whole records it holds, and
 /// the frame numbers of its `What::Frame` records in file order.
+#[derive(Clone)]
 pub(crate) struct Decoded {
     pub slot: u64,
     pub records: usize,
@@ -173,11 +174,13 @@ pub(crate) fn decode(slot: u64, bytes: &[u8]) -> Option<Decoded> {
 /// the spread over the books within one frame of the minimum.
 ///
 /// `trace` holds each book's first-frame trace time, in the books' order.
-/// `None` unless there are the eight calibration books and one trace time each:
-/// V7 says INCONCLUSIVE and names the missing slot rather than deriving a
-/// looser offset.
+/// `None` unless there are **exactly** the eight calibration books and one trace
+/// time each. More is not better: the twenty preserved books include the onset
+/// slots, whose 40 frames span 1.7-34 s, and a `min` over those would be a
+/// different estimator wearing the calibration one's name. V7 says INCONCLUSIVE
+/// and names the missing slot rather than deriving a looser offset.
 pub(crate) fn derive_offset(books: &[Decoded], trace: &[f64], frame: f64) -> Option<(f64, f64)> {
-    if books.len() < CALIBRATION_BOOKS || trace.len() != books.len() {
+    if books.len() != CALIBRATION_BOOKS || trace.len() != books.len() {
         return None;
     }
     let mut m: Vec<f64> = books.iter().zip(trace).map(|(b, &t)| t - b.slot as f64).collect();
@@ -200,6 +203,10 @@ pub(crate) enum Onset {
     /// The one frame between two adjacent books: the tiling's arming frame,
     /// which is uncovered, and coverage is INCONCLUSIVE — not a silent pass.
     ArmingFrame,
+    /// A wider gap between two adjacent books: a book that was never written.
+    /// Also INCONCLUSIVE, and a different fault from the arming frame — the
+    /// printed diagnosis must not call a lost book the tiling's boundary (C1).
+    Hole,
     /// Outside every recorded range.
     Uncovered,
 }
@@ -224,20 +231,24 @@ pub(crate) fn onset_frame(onset: u64, books: &[Decoded]) -> Onset {
         let (_, _, last) = w[0];
         let (_, first, _) = w[1];
         if onset > last && onset < first {
-            return Onset::ArmingFrame;
+            // One missing frame is the arming frame; more is a lost book.
+            return if first == last + 2 { Onset::ArmingFrame } else { Onset::Hole };
         }
     }
     Onset::Uncovered
 }
 
 /// V7's other half: which calibration slot has no book. `None` when all eight
-/// are there; otherwise the first missing one, named rather than falling back
-/// to whatever books exist.
+/// are there; otherwise the first calibration slot with no book of that
+/// `slot` — by presence, not by count, so a hole in the middle (slot 75 of
+/// 60,70,73,75,80,90,120,150) names 75 rather than the slot after the last
+/// book (S5).
 pub(crate) fn calibration_missing(books: &[Decoded], slots: &[u64]) -> Option<u64> {
-    if books.len() >= CALIBRATION_BOOKS {
-        return None;
-    }
-    slots.get(books.len()).copied()
+    slots
+        .iter()
+        .take(CALIBRATION_BOOKS)
+        .find(|slot| !books.iter().any(|b| b.slot == **slot))
+        .copied()
 }
 
 #[cfg(test)]
@@ -334,6 +345,14 @@ mod book_tests {
         // Fewer than eight: no derivation at all, rather than a looser one.
         assert!(derive_offset(&books[..7], &trace[..7], 1.0 / 30.0).is_none());
         assert!(derive_offset(&books, &trace[..7], 1.0 / 30.0).is_none(), "one trace time a book");
+        // Exactly eight, as §7 says: the twenty preserved books include the
+        // onset slots, and a `min` over those is a different estimator (S6).
+        let mut nine = books.clone();
+        nine.push(one_book(237, 6700));
+        let mut trace_nine = trace.clone();
+        trace_nine.push(245.0);
+        assert!(derive_offset(&nine, &trace_nine, 1.0 / 30.0).is_none(), "nine books is not eight");
+        assert!(derive_offset(&books, &trace_nine, 1.0 / 30.0).is_none(), "one trace time too many");
     }
 
     /// V7(iii): the run's own onset frame must lie in one preserved book's
@@ -355,10 +374,26 @@ mod book_tests {
         assert_eq!(onset_frame(6860, &tail), Onset::Uncovered);
         // V7's other half: fewer than the eight calibration books names the
         // slot that is missing, and never falls back to whatever books exist.
+        // A gap of one frame is the arming frame; a wider gap is a book that
+        // was never written, and the diagnosis must name the right fault (C1).
+        let gap = vec![frames_book(237, 1001, 1040), frames_book(239, 1050, 1089)];
+        assert_eq!(onset_frame(1041, &gap), Onset::ArmingFrame);
+        assert_eq!(onset_frame(1045, &gap), Onset::Hole);
+        assert_eq!(onset_frame(900, &gap), Onset::Uncovered);
+        // V7's other half: fewer than the eight calibration books names the
+        // slot that is missing, and never falls back to whatever books exist.
         let slots: Vec<u64> = vec![60, 70, 73, 75, 80, 90, 120, 150, 237, 238];
         let eight: Vec<Decoded> = CALIBRATION.iter().map(|&(slot, first, _)| one_book(slot, first)).collect();
         assert_eq!(calibration_missing(&eight, &slots), None);
         assert_eq!(calibration_missing(&eight[..7], &slots), Some(150), "the eighth calibration slot");
         assert_eq!(calibration_missing(&eight[..3], &slots), Some(75), "the first one missing");
+        // A hole in the middle, not a truncation: slot 75 has no book, and a
+        // count of books would name 150 instead (S5).
+        let hole: Vec<Decoded> = CALIBRATION
+            .iter()
+            .filter(|&&(slot, _, _)| slot != 75)
+            .map(|&(slot, first, _)| one_book(slot, first))
+            .collect();
+        assert_eq!(calibration_missing(&hole, &slots), Some(75), "a hole names the hole");
     }
 }
