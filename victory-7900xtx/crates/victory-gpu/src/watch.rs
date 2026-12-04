@@ -644,9 +644,11 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         })
         .collect();
     let [off, off_blocks] = std::array::from_fn(|i| OFF_LOCK[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let covered = COVERED_FAULTS.swap(0, std::sync::atomic::Ordering::Relaxed);
     format!(
         "ranges held {}, journal read {}, journal noted in {}, guards {}; guards by shard (blocked ms and waits per frame) [{}]: {}; \
-         {:.0} protections with no shard's lock held ({:.0} blocks, VICTORY_PROTECT_OFFLOCK)",
+         {:.0} protections with no shard's lock held ({:.0} blocks, VICTORY_PROTECT_OFFLOCK); \
+         {:.0} covered faults given back (VICTORY_GUARD_BATCH)",
         of(0),
         of(1),
         of(2),
@@ -654,7 +656,8 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         if sharded() { "8 shards" } else { "1" },
         shards.join(", "),
         off as f64 / frames,
-        off_blocks as f64 / frames
+        off_blocks as f64 / frames,
+        covered as f64 / frames
     )
 }
 
@@ -663,6 +666,16 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// for: the calls the shards' blocked time above is spent no more on.
 #[cfg(feature = "diagnostics")]
 static OFF_LOCK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Since the last frame line, the write faults a batch's span left to answer
+/// and no copy of ours took: given back for their block alone and charged to
+/// nothing ([`covered_fault`], `VICTORY_GUARD_BATCH`). The other half of what
+/// the batch costs — the calls it saves are the protections line, and these
+/// are the faults its over-coverage drew. A frame whose covered faults are
+/// more than an eighteenth of the calls it saved lost on the trade (a
+/// fault-open is 18x a protect under Wine).
+#[cfg(feature = "diagnostics")]
+static COVERED_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The page ranges some thread is asking about: asking forgets what it
 /// answers, so until the answer is in the journal no other thread may ask
@@ -3990,6 +4003,14 @@ struct Guards {
     /// (`desynced_block`) only when the current protection and view ownership
     /// agree, and dropped wherever the block is guarded, opened, or forgotten.
     desynced: BTreeSet<usize>,
+    /// Blocks a batched span made read-only that no range of its asking's plan
+    /// covered: not `protected` (no asking's), not `clean` (no copy took their
+    /// bytes), and kept read-only by the span's one call. The batch's own until
+    /// a write gives one back ([`covered_fault`]), which notes nothing and
+    /// charges nothing: a fault there is foreign, not the title's write to a
+    /// copy. Excluded wherever the guards' sets are read as "a copy's"
+    /// ([`passed_over`], the plan's `theirs`) and never cleaned by a span.
+    covered: BTreeSet<usize>,
     /// Blocks whose write faults follow one another ([`hot_frames`]).
     heat: std::collections::HashMap<usize, Heat, std::hash::BuildHasherDefault<PageHash>>,
     /// Those of them that are hot, or were and have not been made read-only
@@ -4011,6 +4032,7 @@ impl Guards {
             protecting: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             desynced: BTreeSet::new(),
+            covered: BTreeSet::new(),
             heat: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             hot_blocks: 0,
         }
@@ -5108,7 +5130,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                         continue;
                     }
                     covers.push((block, block + 1));
-                } else if g.foreign.contains(&block) || g.left_alone(block) || g.rests(block, rest) {
+                } else if g.foreign.contains(&block)
+                    || g.left_alone(block)
+                    || g.rests(block, rest)
+                    // (A block a batch's span made read-only and no range of
+                    // the plan covers: the batch's, and no copy's. Left as it
+                    // is — never a run of this asking's, and never noted clean
+                    // by it.)
+                    || g.covered.contains(&block)
+                {
                     if watched(block) && (g.foreign.contains(&block) || g.left_alone(block)) {
                         // (The journal's block, which this pass cannot make
                         // read-only: said once, so that a journal with no
@@ -5433,6 +5463,136 @@ fn protect_coalesce() -> bool {
     crate::toggled!("VICTORY_PROTECT_COALESCE")
 }
 
+// ---- the batch (`VICTORY_GUARD_BATCH`) ------------------------------------
+//
+// A frame makes 445 protect calls over 827 blocks, 1.86 blocks a call
+// (`docs/kernel-watch-probe.md`), some 32 ms of a 67 ms prepare — and under
+// Wine a protect is 11x its native price and a fault-open 18x. The coalescing
+// above joins a plan's pieces only across blocks that are read-only by our
+// hand already, eight blocks a span (`MERGE_SPAN_MAX`): at 1.86 blocks a call
+// there is little left for it to join. The batch is the same selection with
+// the blocks between two pieces taken whatever is there, a bound on how far a
+// span reaches, and a budget of calls a frame.
+//
+// What is not given up: every block of every range of the plan is made
+// read-only and noted clean, exactly as without it; the frame's calls are
+// never more than today's; and a block a span covers that no range does is
+// `Guards::covered` — read-only by that one call, no copy's, and given back on
+// its first write with nothing noted ([`covered_fault`]).
+
+/// Whether one asking's protections are joined into spans over the blocks
+/// between its pieces (`VICTORY_GUARD_BATCH`; **off unless set and not `0`**,
+/// so the first measurement arm runs on today's path and the A/B is this one
+/// variable).
+///
+/// The switch is the whole difference: `=0` (or unset) is `apply_runs`' path
+/// as it was, the pieces coalesced or one call each.
+fn guard_batch() -> bool {
+    #[cfg(test)]
+    if let Some(on) = seams::guard_batch_in_test() {
+        return on;
+    }
+    crate::switch::on("VICTORY_GUARD_BATCH")
+}
+
+/// The most protect calls a frame's batched askings may make, all of them
+/// together. The frame makes 445 today and upstream's batch measured 60 a
+/// frame with theirs; 64 leaves that shape its room and is 7x below today, and
+/// an asking whose plan does not fit what is left protects as it does today —
+/// so the batch can never make a frame's calls more than today's.
+const BATCH_CALLS_MAX: usize = 64;
+
+/// The most blocks a batch's span may cover between two of its ranges: 16
+/// blocks, 1 MiB. Over-coverage trades protects for faults at 18 to one under
+/// Wine, so a span may not reach far past a range into blocks no asking of its
+/// plan watches; the ones it does reach are the batch's alone, and the first
+/// write to one gives it back ([`covered_fault`]).
+const BATCH_GAP_MAX: usize = 16;
+
+/// This frame's batched calls: the frame number in the high half, the calls it
+/// has spent in the low half, one atomic so that two askings of a frame cannot
+/// both spend the last of its allowance and no frame line has to reset it (a
+/// build without the diagnostics has no frame line).
+static BATCH_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The frame's allowance of batched calls ([`BATCH_CALLS_MAX`] unless a test
+/// armed one, `seams::arm_batch_cap`).
+fn batch_cap() -> usize {
+    #[cfg(test)]
+    if let Some(calls) = seams::batch_cap_in_test() {
+        return calls;
+    }
+    BATCH_CALLS_MAX
+}
+
+/// Whether this frame's allowance has `calls` calls left for the batch, and
+/// the frame's spend moved by them if it has: taken for a whole plan or not at
+/// all, so an asking never half-batches and a frame's calls stay under the cap
+/// in the frame they are taken in.
+fn batch_allowed(calls: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (The frame counter as the frame number, the low half of the word.)
+    let frame = crate::frame::current() & 0xffff_ffff;
+    let (cap, calls) = (batch_cap() as u64, calls as u64);
+    let mut now = BATCH_BUDGET.load(Relaxed);
+    loop {
+        let (of, spent) = (now >> 32, now & 0xffff_ffff);
+        let next = if of == frame {
+            if spent + calls > cap {
+                return false;
+            }
+            (frame << 32) | (spent + calls)
+        } else {
+            // (Another frame's: the spend starts again — and a plan that does
+            // not fit a fresh allowance is no batch at all.)
+            if calls > cap {
+                return false;
+            }
+            (frame << 32) | calls
+        };
+        match BATCH_BUDGET.compare_exchange_weak(now, next, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+/// A batched asking's plan: the calls Windows is asked for, and the ranges of
+/// ours they were joined from.
+#[derive(Debug, Default)]
+struct Batch {
+    /// One span a call, in address order, none touching another.
+    spans: Vec<(usize, usize)>,
+    /// The plan's own ranges, in address order, none overlapping: every block
+    /// of them is made read-only by the call and noted clean, as without the
+    /// batch. A block of a span that is no range's is [`Guards::covered`], and
+    /// is nobody's.
+    watched: Vec<(usize, usize)>,
+}
+
+/// `ranges` joined into spans, each covering the ranges it joins and at most
+/// `gap` blocks between two of them: `None` when that takes more than `cap`
+/// calls, the asking then protecting as it does today.
+///
+/// `ranges` in address order, none overlapping (what `apply_runs`' pieces
+/// are). Nothing is asked of Windows or of the guards' state here: a span
+/// reaches over whatever is between its ranges — that is what makes the cut in
+/// calls — and the blocks of it that no range covers are the batch's to answer
+/// for ([`covered_fault`]).
+fn batched(ranges: &[(usize, usize)], gap: usize, cap: usize) -> Option<Batch> {
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(from, to) in ranges {
+        match spans.last_mut() {
+            Some((_, end)) if *end <= from && from - *end <= gap => *end = to,
+            _ => spans.push((from, to)),
+        }
+    }
+    if spans.len() > cap {
+        return None;
+    }
+    Some(Batch { spans, watched: ranges.to_vec() })
+}
+
 /// Whether a call of the plan's may pass over `block`: read-only by our hand
 /// already and noted clean, with nothing of another asking's or of the
 /// handler's outstanding on it — no claim, no hole, no other's memory, not left
@@ -5457,6 +5617,7 @@ fn passed_over(g: &Guards, block: usize) -> bool {
         && !g.absent.contains(block)
         && !g.held.contains(block)
         && !g.foreign.contains(&block)
+        && !g.covered.contains(&block)
         && !g.left_alone(block)
         && !g.rests(block, rest())
         && !watched(block)
@@ -5540,6 +5701,10 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
     // ([`cover_here`]). Nothing is noted clean at one view before every view
     // of its page is read-only, and that step is where both halves happen.
     let mut viewed: Vec<usize> = Vec::new();
+    // The batch's plan, where the switch is on and the frame has the calls
+    // for it: read outside the lock, at the note after the calls
+    // ([`batched`]).
+    let mut batch: Option<Batch> = None;
     {
         let mut g = Guards::lock(shard);
         // The plan's pieces, in address order: the runs of blocks this asking
@@ -5587,7 +5752,8 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     // whose call is in flight is what the claim is for.)
                     let claimed = g.protecting.contains_key(&block);
                     let aliased = !claimed && shown.peek().is_some_and(|(page, _)| page / BLOCK == block);
-                    let theirs = !aliased && (claimed || g.protected.contains(block) || g.clean.contains(block));
+                    let theirs = !aliased
+                        && (claimed || g.protected.contains(block) || g.clean.contains(block) || g.covered.contains(block));
                     let class = if aliased {
                         2
                     } else if theirs {
@@ -5619,7 +5785,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
         // our hand already and passed over ([`passed_over_range`]).
         let mut spans: Vec<(usize, usize)> = Vec::new();
         if coalesce {
-            for (from, to) in pieces {
+            for &(from, to) in &pieces {
                 match spans.last_mut() {
                     Some((start, end))
                         if *end <= from
@@ -5632,7 +5798,20 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                 }
             }
         } else {
-            spans = pieces;
+            spans.clone_from(&pieces);
+        }
+        // (The batch, where it is on and the frame has the calls for its plan:
+        // the pieces joined over the blocks between them whatever is there —
+        // that is the cut in calls — and one call a span, the whole plan taken
+        // from the frame's allowance or not at all ([`batched`],
+        // [`batch_allowed`]). A plan above what is left of the allowance takes
+        // the path above, exactly, which is today's.)
+        if guard_batch() && !pieces.is_empty()
+            && let Some(joined) = batched(&pieces, BATCH_GAP_MAX, batch_cap())
+            && batch_allowed(joined.spans.len())
+        {
+            spans.clone_from(&joined.spans);
+            batch = Some(joined);
         }
         // (A test's candidate gap — "a call that reaches the block after the
         // span" — decided by the same selection as any other block a merge
@@ -5648,13 +5827,28 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
         // claimed is one no other asking protects, notes clean, or makes a call
         // over until this one has (`seen_elsewhere`, [`passed_over`]), which is
         // what makes `IN_FLIGHT`'s one-record-per-block exact for a merged span.
-        for (from, to) in spans {
+        for &(from, to) in &spans {
             for block in from..to {
                 PROTECTED.set(block);
                 g.protecting.insert(block, claim);
             }
-            g.protected.insert_all(from..to);
             plan.push((from, to));
+        }
+        // (The guards' own are the calls' blocks, unless the batch made the
+        // call: then only the ranges it joined are a copy's, and the rest of a
+        // span is the batch's until a write gives it back — not `protected`,
+        // not `clean`, never taken for a copy's ([`Guards::covered`]).)
+        match &batch {
+            Some(batch) => {
+                for &(from, to) in &batch.watched {
+                    g.protected.insert_all(from..to);
+                }
+            }
+            None => {
+                for &(from, to) in &plan {
+                    g.protected.insert_all(from..to);
+                }
+            }
         }
         // (Blocks of the plan read-only by our hand already and not clean:
         // guarded by way of another view of their page, or not clean because
@@ -5713,10 +5907,60 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
         }
         let mut g = Guards::lock(shard);
         let mut back: Vec<usize> = Vec::new();
+        // (Where the batch's ranges fall in this call, for the note below: a
+        // span's blocks between two of them are the batch's and no copy's, and
+        // the cursor walks the ranges as the blocks go.)
         for (i, &(from, to)) in plan.iter().enumerate() {
+            let mut cursor = 0usize;
             for block in from..to {
                 g.protecting.remove(&block);
-                if applied[i] && g.protected.contains(block) {
+                // (A span's block of no range: the batch's, unless the call
+                // did not land or something else has a claim on it.)
+                let in_range = match &batch {
+                    Some(batch) => {
+                        while batch.watched.get(cursor).is_some_and(|&(_, end)| end <= block) {
+                            cursor += 1;
+                        }
+                        batch.watched.get(cursor).is_some_and(|&(start, end)| start <= block && block < end)
+                    }
+                    // (No batch: every block of every call is a range's.)
+                    None => true,
+                };
+                if !in_range && (g.protected.contains(block) || g.clean.contains(block)) {
+                    // (A span's block that is no range's and that another asking
+                    // holds already — a cover of a page shown at more views, one
+                    // this plan's pieces had none of: read-only by that asking's
+                    // hand, and its `clean` note is `seen_elsewhere`'s, not this
+                    // span's. Left exactly as it is.)
+                    g.covered.remove(&block);
+                } else if !in_range {
+                    if applied[i]
+                        && !g.aliased.contains(block)
+                        && !g.left_alone(block)
+                        && !g.foreign.contains(&block)
+                    {
+                        // (A block of the span that is no range's, and that no
+                        // copy has taken: read-only by the call, kept for the
+                        // batch and nobody's — [`Guards::covered`], given back on
+                        // its first write with nothing noted ([`covered_fault`]).
+                        // Noted clean by nothing: only a cover over every view of
+                        // its page may ([`seen_elsewhere`]). A `desynced` record
+                        // the open left is superseded: the block has a bit and an
+                        // entry of ours again.)
+                        g.covered.insert(block);
+                        g.desynced.remove(&block);
+                    } else {
+                        // (The call did not land, or the block is one no span
+                        // may keep read-only with nothing of ours over it: given
+                        // back below, as any other.)
+                        g.protected.remove(block);
+                        g.clean.remove(block);
+                        g.covered.remove(&block);
+                        PROTECTED.clear(block);
+                        unpublish(block, Why::ApplyRuns);
+                        back.push(block);
+                    }
+                } else if applied[i] && g.protected.contains(block) {
                     // (Still the guards', and read-only by the call above:
                     // nothing has opened it since — every open of a block
                     // takes it out of `protected` under this lock before the
@@ -5742,6 +5986,7 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
                     // `desynced`.)
                     g.protected.remove(block);
                     g.clean.remove(block);
+                    g.covered.remove(&block);
                     PROTECTED.clear(block);
                     // (And nothing of it is the journal's to answer for: the
                     // write access is given back below, so what is there can
@@ -6655,6 +6900,9 @@ fn open_fault(
             for &block in &group {
                 g.protected.remove(block);
                 g.clean.remove(block);
+                // (Opened: whatever the batch had of it is gone with the
+                // write access — no span covers a writable block.)
+                g.covered.remove(&block);
                 alias_forgotten(&mut g, block);
                 unpublish(block, Why::FaultOpened);
                 // (A title's write opening a block a protection call is over:
@@ -7769,6 +8017,12 @@ fn title_memory_changed_with_census(at: usize, len: usize, forget_views: bool) {
         for block in foreign {
             g.foreign.remove(&block);
         }
+        // (Nor a block a batched span covered and no range did: the memory it
+        // was read-only over is gone or someone else's.)
+        let covered: Vec<usize> = g.covered.range(from..to).copied().collect();
+        for block in covered {
+            g.covered.remove(&block);
+        }
         let aliased: Vec<usize> = g.aliased.range(from..to).collect();
         for block in aliased {
             alias_forgotten(&mut g, block);
@@ -7777,6 +8031,37 @@ fn title_memory_changed_with_census(at: usize, len: usize, forget_views: bool) {
         forget_opened(&mut g, from..to);
         g.unheated(from, to);
     }
+}
+
+/// A write fault on a block a batch's span covered and no range of its plan
+/// does ([`Guards::covered`], `VICTORY_GUARD_BATCH`): the protection is the
+/// batch's, not a copy's, so the write access is given back for that block
+/// alone and **nothing is noted** — no copy is told its bytes were written, the
+/// journal keeps no line, `titlewrite` sees nothing, and no count of the
+/// title's writes moves. The span's ranges are untouched: their bits, their
+/// protection and their `clean` note stand, and not one byte of them is opened
+/// with the block that faulted.
+///
+/// `false` when the block is no batch's — including a record that a copy has
+/// taken since (`protected` or `clean` now), which is not to be acted on: only
+/// a block that is neither can be given back with nothing told. A give-back
+/// Windows refuses leaves the block read-only with the refusal recorded
+/// (`desynced`) and answers `false`, so the store is the handler's to decline,
+/// as it is for any page it cannot open.
+fn covered_fault(block: usize) -> bool {
+    let mut g = Guards::lock(shard_of(block));
+    if !g.covered.contains(&block) || g.protected.contains(block) || g.clean.contains(block) {
+        return false;
+    }
+    g.covered.remove(&block);
+    let done = make_writable(std::slice::from_ref(&block));
+    if done {
+        #[cfg(feature = "diagnostics")]
+        COVERED_FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        g.desynced.insert(block);
+    }
+    done
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -7859,6 +8144,15 @@ pub(crate) fn install() {
                 Some(exit) => fail(exit),
                 None => terminal_decline(at, block, Gate::UnderLock, 0, 0, false, Tail::NotRun, GiveBack::None, GiveBack::None),
             };
+        }
+        // (A block a batch's span covered and no watched range does
+        // (`VICTORY_GUARD_BATCH`): the protection is the batch's, not a
+        // copy's. Given back for that block alone with nothing noted — not
+        // the title's write to any copy, not `titlewrite`'s — while the
+        // span's ranges keep their bits and their clean note. Ahead of
+        // `titlewrite`, which would take the write for a copy's.)
+        if guard_batch() && covered_fault(block) {
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
@@ -9234,7 +9528,7 @@ mod seams {
     /// ([`super::batch_cap`]). The spend is the frame's, so a test that armed a
     /// cap would otherwise start from every call the tests before it made.
     pub(super) fn arm_batch_cap(calls: usize) {
-        super::BATCHED_SPENT.store(0, std::sync::atomic::Ordering::Relaxed);
+        super::BATCH_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
         BATCH_CAP.set(Some(calls));
     }
 
@@ -15270,18 +15564,21 @@ mod tests {
     /// access is given back for that block alone and nothing of it is charged,
     /// and no byte of either range of the span goes with it.
     ///
-    /// The block is one `guard` puts in `covers` — read-only by our hand, held
-    /// in `protected`, and **not clean**, so no copy of ours has taken its bytes
-    /// (the block of a page shown at another view, or one not cleaned because it
-    /// could not be made so). It lies between two ranges of the plan, so the
-    /// batch's span covers it: inside a protected span and a range of none.
+    /// The block is reached the way the frame reaches one: blocks 0 and 16
+    /// written (two pieces sixteen blocks apart, one span over 0..17), and a
+    /// title's write to block 4 **inside the span's window**, between the claim
+    /// and the call. At that moment block 4 is a copy's — clean, read-only — so
+    /// the handler opens it and charges it, as it must; the call then lands and
+    /// makes it read-only again with nothing of ours over it but the span. So
+    /// after the asking it is inside a protected span, outside every watched
+    /// range, and nobody's: `covered`, and not clean.
     ///
     /// Two things the span may not do with it, both asserted. It may not note it
-    /// clean (only `cover_here`/`seen_elsewhere` may, and only once every view
-    /// of its page is read-only), and a fault on it may not be charged as a
-    /// title write to a copy — none took it. What must not happen is the cheaper
-    /// give-back, the whole span's: that would leave the two ranges writable with
-    /// nothing of ours over them, the one state the handler declines.
+    /// clean (only a cover over every view of its page may), and a fault on it
+    /// may not be charged as a title write to a copy — none took it now. What
+    /// must not happen is the cheaper give-back, the whole span's: that would
+    /// leave the two ranges writable with nothing of ours over them, the one
+    /// state the handler declines.
     #[test]
     fn batch_fault_on_a_covered_block_is_foreign() {
         let _seams = seams::armed();
@@ -15290,35 +15587,33 @@ mod tests {
         batch_guard_whole(view);
         let first = view / BLOCK;
         let block = first + 4;
-        // The `covers` state of the block the span will cover: read-only and in
-        // `protected` already, and clean no longer — no copy of ours has it.
-        {
-            let mut g = Guards::lock(shard_of(block));
-            assert!(g.clean.remove(block), "the fixture's block was clean");
-        }
         seams::arm_guard_batch(true);
         batch_written_into(view, &[0, 16]);
+        // The title's write to the block between the two, in the one window the
+        // span is in flight (`seams::arm_interleaved_write`).
+        seams::arm_interleaved_write(block * BLOCK + 8);
         let _ = seams::take_calls();
         assert_eq!(
             guard(view, view + BATCH_BLOCKS * BLOCK).map(|pages| pages.len()),
-            Some(3),
-            "the two blocks written, and the covers block (not clean, so reported as written, as it is today)"
+            Some(2),
+            "the two blocks written before the plan; the third was written inside the window"
         );
         let calls = seams::take_calls();
         assert_eq!(calls.len(), 1, "one call over the span: {calls:#x?}");
         assert_eq!(batch_offsets(view, &calls), vec![(0, 17)], "the span, the block between the ranges inside it");
-        // Inside the span and no range's: marked apart, and clean by nothing.
+        // Inside the span and no range's: marked apart, clean by nothing, and
+        // the write that opened it in flight is the call's proof, not a copy's.
         let covered: Vec<usize> = (calls[0].0..calls[0].1)
             .filter(|&block| guarded(block, |g| g.covered.contains(&block)))
             .map(|block| block - first)
             .collect();
         assert_eq!(covered, vec![block - first], "the block between the ranges is the batch's, and only it");
         assert_eq!(protection_of(block * BLOCK), PAGE_READONLY, "the spanning call made it read-only");
-        assert!(
-            guarded(block, |g| !g.clean.contains(&block)),
-            "and the span's note did not clean it: only a cover over every view of its page may"
-        );
         assert!(PROTECTED.any(block, block + 1), "the bit of ours stands over it until its fault");
+        assert!(
+            guarded(block, |g| !g.clean.contains(&block) && !g.protected.contains(&block) && !g.desynced.contains(&block)),
+            "no copy of ours took it, and the open's refusal record is superseded: the bit and the batch's entry say it all"
+        );
         assert!(covered_fault(block), "a covered block's fault is foreign, not the title's");
         // The write is given back; nothing is noted; no bit of ours is left.
         assert_ne!(protection_of(block * BLOCK), PAGE_READONLY, "the store goes on");
