@@ -5364,11 +5364,14 @@ impl Host {
         for (shadow, ranges) in &declared {
             // Each declaration before the join, as the compare would take it:
             // the count the plan cannot see, and what the join takes out.
+            // (The copy's own extent, here because the loop below needs it as
+            // well as the join's `end`: the mask's offsets are from its start.)
+            let (copy_start, copy_len) = shadow.span();
             #[cfg(feature = "diagnostics")]
             let as_compared: Vec<Option<crate::shadow::CardSpan>> =
                 ranges.iter().map(|r| shadow.card_span(r.0, r.1)).collect();
             #[cfg(feature = "diagnostics")]
-            for ((_, _, class, compute), span) in ranges.iter().zip(&as_compared) {
+            for ((start, end, class, compute), span) in ranges.iter().zip(&as_compared) {
                 let stage = match compute {
                     Some(true) => crate::cardcensus::Stage::Compute,
                     Some(false) => crate::cardcensus::Stage::Graphics,
@@ -5376,6 +5379,22 @@ impl Host {
                 };
                 let pieces = span.map_or(0, |s| u64::from(s.pieces));
                 crate::cardcensus::declaration(shadow.span(), *class, stage, pieces);
+                // The mask takes the declaration's own bytes, as offsets from
+                // the copy's start — never the compare's clamped span, which
+                // would move pieces between the pair's two halves — and only
+                // when they lie in the copy: a refusal would void the copy's
+                // pair for a declaration that names none of its pieces. The
+                // test for that is `in_copy`'s, so its arithmetic is pinned on
+                // numbers rather than read as the text of a condition here.
+                if crate::cardcensus::in_copy(*start as u64, *end as u64, shadow.span()) {
+                    crate::cardcensus::mask(
+                        shadow.span(),
+                        (*start - copy_start as usize) as u64,
+                        (*end - copy_start as usize) as u64,
+                        *class,
+                        stage,
+                    );
+                }
             }
             // Overlapping declarations are one range; its class is the union
             // of theirs (a journal must write what any of them stores), and
@@ -5384,7 +5403,6 @@ impl Host {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             // A declaration that runs to the copy's end: what a root view (no
             // size at all) or a whole-buffer view of it declares.
-            let (copy_start, copy_len) = shadow.span();
             let end = (copy_start + copy_len) as usize;
             // (The class and the stage are the census's: a build without it
             // carries them unread.)
