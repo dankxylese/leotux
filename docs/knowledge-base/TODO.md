@@ -684,7 +684,25 @@ The arm is slow by construction: every submission takes the waited path, the
 GPU is idle behind the CPU (median 4% busy), and the only sub-1-FPS samples are
 the at-rest looks themselves (each holds the submission lock ~12 s). Next
 instrument is run107's per-cell ledger, which can name the producer; the census
-that would have helped is merged but this binary predates it. The instrument/population design is
+that would have helped is merged but this binary predates it.
+
+**run109-t008-census (2026-12-04) and the ledger.** The census arm ran on master
+`83a98c9b` and the gate STOPs (D 0.0002, U 0.9998). The cause is not the
+translator and not the cache: no production path can mint a classless view, and
+the multiplier is the NONE-absorbing join — `D ≈ p_dword^k` with k 3.7-6 and
+p_dword 0.21, which reproduces the 2 % exactly. The lever is the join's
+granularity (declaration ranges vs joined spans), not coverage, and the ceiling
+is computable from run109's own pre-join lines. `P/T` also fails by population
+(T is the median over all 17 CARD_STATS samples, 10 of them menu zeros; the
+world median is 44,698), a T008d patch. Records:
+`docs/knowledge-base/logs/2026-12-04-run109-census-stop-coverage.md` and
+`run-dirs/fleet/t008-coverage-diagnosis.md`.
+**T017's per-cell ledger is merged as logic-only at `3ac76b32`** (15 tests, 14
+mutation controls all lethal; merged-master serial 614/2/43, the two established
+descriptor failures). It is not wired: the wiring round must populate
+`LookFacts.in_cell`/`in_cell_late` in the pass that fills the `LookMap`, refuse a
+zero-word ledger (`w1 > 0`), build `Terms` only via `Terms::of`, label the anchor
+`Join::Anchor`, and read the epoch before `clear_look`. The instrument/population design is
 `run-dirs/fleet/run102-instrument-design.md`; its arm is run107, not yet built
 or queued.
 
