@@ -958,8 +958,15 @@ second estimator.
 **One contract change, §5's step:** `Terms` gains `w1` (from the ledger) and
 `verdict` refuses `w1 == 0` with the other instrument witnesses, before FAIL — a
 ledger that scored no words is not a PASS. `gates_ok` is still the only
-caller-supplied term; the wiring's intent is a flag the arm sets, default off, so
-an unasserted gate prints INCONCLUSIVE.
+caller-supplied term: `VICTORY_UPCOPY_GATES=1` is the arm's word, default off.
+
+**And the verdict is printed.** `Look::end` builds each join's `Terms` and
+`verdict`, and `look()` prints `verdict_line` beside that join's ledger line, with
+the `frame` field. The line prints with **every** ledger; `gates_ok` decides what
+it may say, never whether it says anything — so an unasserted run reads
+`Inconclusive` (which is the point), `VICTORY_UPCOPY_GATES=1` lets it read
+`Pass`/`Fail`, and a quiet join (`W1 == 0`) reads `Inconclusive` even with the
+gates on.
 
 ### What landed
 
@@ -970,8 +977,9 @@ an unasserted gate prints INCONCLUSIVE.
 | `JoinTally` | §4.5's decision list, streamed; `ledger()` is now this, driven over a whole map |
 | `Dirty`, `Marked`, `mark_sent` | the whole dirty list, marked before the cap, pruned to `CARDED` |
 | `SendTally`, `send_line` | §4.3's at-send line: whole/part, the cap's drop, the full list's mark |
+| `verdict_line` | `up-copy verdict: {verdict:?} ({join} join)`, printed beside each ledger line with the look's `frame` |
 | `ANCHOR_JUMP` | 90 copies (design §5.1) |
-| `faultbook::{V7, v7}` | V7's harness answer, composing the three seams |
+| `faultbook::{V7, v7}` | V7's harness answer, composing the three seams (`Covered` / `Missing` / `Uncalibrated` / `NotCovered`) |
 
 Three things the tests pinned that the production round had to state in code:
 
@@ -989,3 +997,12 @@ The one test-side correction: `marks_are_made…` and `lost_marks_are_never_rese
 now use the clipped `0x8000` span for their 8 MiB sends (129 pieces, as test 3
 pins), not `(0, 8 MiB)` (128). The fixture was wrong; nothing in the marking
 moved.
+
+### The verifier's round
+
+PASS WITH NOTES at `a779b62d`; S1 (the verdict was computed and never printed) and
+seven notes are closed — the line above is S1, and N1-N7 are in the log's §7.2.
+Two of the notes changed behaviour rather than prose: a word with no reading is
+`unmapped` and no longer `vanished` (N1), and a ninth book is `Uncalibrated` and
+no longer an onset fault (N4). N2 is stated, not changed: an abandoned look is
+coherent because the epoch is cleared only by a completed look.

@@ -264,36 +264,46 @@ pub(crate) fn calibration_missing(books: &[Decoded], slots: &[u64]) -> Option<u6
 /// a recorded range, and a missing calibration book is [`calibration_missing`]'s
 /// slot. V1-V7's word is what `Terms::of` takes as `gates_ok`; anything but
 /// `Covered` is INCONCLUSIVE.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum V7 {
-    /// Eight calibration books and an onset inside one of them: the offset, its
-    /// spread, and the book the onset lies in.
+    /// The eight calibration books and an onset inside one of them: the offset,
+    /// its spread, and the book the onset lies in.
     Covered { offset: f64, spread: f64, book: usize },
     /// A calibration slot with no book: INCONCLUSIVE, and the slot is named.
     Missing(u64),
+    /// Not the eight calibration books with one trace time each — `derive_offset`
+    /// refuses a superset (a `min` over the onset slots is a different estimator,
+    /// S6). Named rather than reported as an onset fault: a ninth book is not a
+    /// gap in the tiling (N4).
+    Uncalibrated { books: usize, trace: usize },
     /// The onset is not inside any recorded book: the arming frame, a gap between
     /// two books that are both present, or outside the tiling.
     NotCovered(Onset),
 }
 
 impl V7 {
-    /// Whether V7 is satisfied: only a covered onset beside eight books is.
+    /// Whether V7 is satisfied: only a covered onset beside **exactly** the
+    /// eight calibration books is.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ok(&self) -> bool {
         matches!(self, V7::Covered { .. })
     }
 }
 
 /// V7 over the books a run preserved. `slots` is the run's calibration slot map,
-/// `trace` each book's first-frame trace time (book order), `onset` the run's own
+/// `trace` each book's first-frame trace time (book order) — **exactly**
+/// `CALIBRATION_BOOKS` of each, or `Uncalibrated` — `onset` the run's own
 /// first-nonzero frame and `frame` one frame in the trace's seconds.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn v7(books: &[Decoded], slots: &[u64], trace: &[f64], onset: u64, frame: f64) -> V7 {
     if let Some(slot) = calibration_missing(books, slots) {
         return V7::Missing(slot);
     }
     let Some((offset, spread)) = derive_offset(books, trace, frame) else {
-        // Eight books with fewer than eight trace times: no derivation, and no
-        // coverage claim either — the calibration is what V7 is about.
-        return V7::NotCovered(Onset::Uncovered);
+        // Exactly eight books and one trace time each, or no derivation and no
+        // coverage claim: the calibration is what V7 is about.
+        return V7::Uncalibrated { books: books.len(), trace: trace.len() };
     };
     match onset_frame(onset, books) {
         Onset::Covered { book } => V7::Covered { offset, spread, book },
@@ -482,5 +492,12 @@ mod book_tests {
         // onset outside every recorded range.
         assert_eq!(v7(&books, &slots, &trace, 1700, frame), V7::NotCovered(Onset::Gap));
         assert_eq!(v7(&books, &slots, &trace, 900, frame), V7::NotCovered(Onset::Uncovered));
+        // More than the eight calibration books: `derive_offset` refuses the
+        // superset, and V7 names that rather than an onset fault (N4).
+        let mut nine = books.clone();
+        nine.push(one_book(237, 6700));
+        let mut trace_nine = trace.clone();
+        trace_nine.push(245.0);
+        assert_eq!(v7(&nine, &slots, &trace_nine, 2500, frame), V7::Uncalibrated { books: 9, trace: 9 });
     }
 }

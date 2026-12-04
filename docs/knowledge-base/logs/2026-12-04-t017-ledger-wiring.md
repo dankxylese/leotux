@@ -17,9 +17,11 @@ Commits, pushed to `origin`:
 
 - `cb6a0b24` — the nine tests, `tests-ready`.
 - `d4215a62` — this log and note §14 (docs only).
-- the wiring commit on top — `JoinTally`, `Ledgers`/`Look`, `Looked`, the three
+- `a779b62d` — the wiring: `JoinTally`, `Ledgers`/`Look`, `Looked`, the three
   printers, `Terms.w1`'s refusal, `record()`'s marking and `line()`'s print,
   `look()`'s split dispatch and its pass, `faultbook::v7`; `production-ready`.
+- the verifier's round (§7) — the verdict line prints, and N1-N7; still
+  `production-ready`.
 
 ---
 
@@ -269,8 +271,10 @@ Stated because it is the one edit to a `tests-ready` head.
    `onset_frame` and answers `Covered { offset, spread, book }` / `Missing(slot)` /
    `NotCovered(onset)`; `ok()` is the harness's half of `gates_ok`.
 6. **`gates_ok()`** is `VICTORY_UPCOPY_GATES=1` — the arm's word, read once,
-   **default off**, so a run whose gates were never asserted prints INCONCLUSIVE
-   on every ledger instead of a PASS nobody earned.
+   **default off**. Every ledger's **verdict line** prints beside it
+   (`up-copy verdict: {verdict:?} ({join} join)`, with the `frame` field), so an
+   unasserted run reads `Inconclusive` — it says so rather than saying nothing
+   (S1, §7.1).
 7. **`Terms.w1`** (note §14): `verdict` refuses `w1 == 0` after the other
    instrument witnesses and before FAIL.
 8. `LookMap` gained `pieces()` and `piece_runs(id, piece)`; `Sample` is unchanged.
@@ -335,3 +339,84 @@ not reach the gate; the harness was **not run** — the numbers are the
 orchestrator's to measure. `look()` and `record()` are the parts no scratch can
 cover: their types come from `Host`, `Shadow` and `windows`, and they are checked
 by the gate's compile and by the run.
+
+---
+
+## 7. The verifier's round: PASS WITH NOTES, and the one substantive
+
+Verdict at `a779b62d`: **PASS WITH NOTES, merge**. Ordering, the single-walk
+joins, `record()`'s placement, `gates_ok`'s fail-closed default, the zero-word
+refusal and the `on()` containment were verified; the zero-word control killed its
+test. Seven notes, one of them substantive, and all seven are closed here.
+
+### 7.1 S1 — the verdict was computed and thrown away
+
+`Look::end` built `verdicts.push((join, verdict(&Terms::of(…))))` and no run ever
+printed it: `look()` printed `report.lines` only, and `Verdict` had no reader
+outside the tests. So §14's and §6.2's claim that an unasserted run "prints
+INCONCLUSIVE" was false — it printed nothing, and `VICTORY_UPCOPY_GATES` was
+inert.
+
+Closed by printing, not by plumbing: `verdict_line(join, verdict)` is the one
+token, and `look()` prints it **beside** each ledger line, with the `frame` field
+every other upcheck line carries:
+
+```
+up-copy population at rest, frame 7021: 102 copies (0 late); compared …  closes yes; …
+up-copy ledger at rest, since frame 7005 (previous join): … fails … closes yes; …
+up-copy verdict: Fail (previous join)                 ← frame = 7021
+up-copy ledger at rest, since frame 6990 (anchor join): … closes yes; …
+up-copy verdict: Inconclusive (anchor join)           ← frame = 7021
+```
+
+The line prints with **every** ledger; `gates_ok` decides what the verdict may
+say, never whether it says anything. That is the point the note was making: an
+unwired run must *say* `Inconclusive`, and only `VICTORY_UPCOPY_GATES=1` lets a
+run say `Pass` or `Fail`. The token is `Pass`/`Fail`/`Inconclusive` (`{:?}`, the
+verifier's example), and `{join} join` is `previous`/`anchor` — the same words the
+ledger lines use, so a gate can pair each ledger with its verdict by eye or by
+`since frame`.
+
+### 7.2 The small ones
+
+| # | what was wrong | what changed |
+|---|---|---|
+| **N1** | the no-reading arm set `mapped: l.mapped` over the `lost_unmapped()` template, so a word with no reading in a mapped, non-part piece fell through to `Vanished` (with `anchor_only` in lockstep) — the one place a word could be scored without being read | the arm splits: a piece excluded whole is `mapped: true, part_pending: true` (fate `left_part_pending`, the exclusion is its words' fate); any other word with no reading is `lost_unmapped()` — `mapped: false` → `Fate::Unmapped`, never `Vanished` |
+| **N2** | `?` inside the `LEDGERS` block abandons the look without `end()`, so `clear_look` never runs | stated at the `?`s and here: it is coherent, not merely safe — `begin` changes nothing, the epoch is cleared only by a **completed** look, and the next join's interval is the previous completed look's frame, so the window still matches the interval it is read against. The aborted look prints nothing, having measured nothing |
+| **N3** | `Marked.pieces` summed a cumulative `any.count()` once a send, so a copy listed twice in one dirty list over-counted the line | the marks are made first, then the pieces are counted once a **copy** (a `BTreeSet` of ids); display-only, and now exact |
+| **N4** | `v7` with more than eight books returned `NotCovered(Uncovered)`, relabelling a calendar fault as an onset fault | `V7::Uncalibrated { books, trace }`: `derive_offset` refuses a superset (S6), and V7 now says so. Pinned in `v7_names_the_book_the_onset_lies_in` with a ninth book |
+| **N5** | `V7`, `ok` and `v7` carried no per-item `cfg_attr` | each carries `#[cfg_attr(not(test), allow(dead_code))]`, as the rest of the instrument does |
+| **N6** | the verdict print must carry the frame every other upcheck line carries | `tracing::info!(frame, …)`, as `line()` and `look()`'s summary do |
+| **N7** | nothing said `LEDGERS` is held across the look's two submits and the copy-backs | said on the static: a `record()` on another thread (there is none — both are on the submission thread) would **stall** for the look, not deadlock; nothing takes this lock and then the submission lock |
+
+### 7.3 The re-gate's expected shape
+
+No test was added, so the counts stand at §6.3's: **24 ordinary tests**, fifteen
+runs, `host::upcheck::tests::the_` still 9 matched / 7 run / 2 ignored. The
+diagnostics suite is the same **709 passed, 3 failed** — the two descriptor
+failures and the pre-existing `host::stamps` failure (not this lane's, not
+touched).
+
+What is new to look for is a **line**, not a count, and it is checked in two
+cases and one shape of output:
+
+- **gates off** (default): every ledger is followed by
+  `up-copy verdict: Inconclusive (<join> join)` with the frame field — the
+  unasserted run says so.
+- **gates on** (`VICTORY_UPCOPY_GATES=1`): the same lines read `Fail` where
+  `persisted + moved` outside late copies is nonzero, and `Pass` only when the
+  join has words and nothing refuses it. On a quiet run (`W1 == 0`) it still
+  reads `Inconclusive` — the zero-word refusal, not a PASS.
+- The population line still comes first and the ledger/verdict pairs are printed
+  in join order (previous, then anchor).
+
+The formatter and the gating were type-checked in the scratch harness with the
+rest of `instrument`; neither harness was run.
+
+### 7.4 What the mutation list still owes
+
+§6.4's controls are unchanged, and the two that the S1 work makes measurable at a
+run are the verdict's own: `gates_ok` hard-wired `true` must make an unasserted
+run print `Pass`/`Fail` (killed by the no-gates run above), and `verdict_line`
+printing only with `gates_ok` must leave the no-gates run silent (killed by the
+same). Both are run-level; the unit controls stand.

@@ -173,6 +173,11 @@ static SENDING: Mutex<Sending> = Mutex::new(Sending { dropped: 0, dropped_bytes:
 /// The ledger's state for the run (§4.5, the note's §12 order): the maps, the
 /// send marks and the at-send totals. Made on the first look or send under
 /// `on()`; never rebuilt, so `lost` stays cumulative.
+///
+/// `look()` holds it across its compute submits and the copy-backs (the passes
+/// need the marks to answer `sent`), so a `record()` on another thread — there is
+/// none today; both are on the submission thread — would stall for the look, not
+/// deadlock: nothing takes this lock and then the submission lock.
 static LEDGERS: Mutex<Option<Ledgers>> = Mutex::new(None);
 
 /// Whether the arm's gates (V1-V7) passed: the one term a look cannot supply
@@ -735,6 +740,11 @@ fn look(host: &Host) -> Option<u64> {
         let mut guard = LEDGERS.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.get_or_insert_with(Ledgers::new);
         let mut look = state.begin(frame, copies.len() as u64);
+        // (A `?` below abandons this look without `Look::end`. What it leaves is
+        // coherent: `begin` changes nothing, the epoch is cleared only by a
+        // completed look, and the next join's interval is the previous completed
+        // look's frame — so the window still matches the interval it is read
+        // against. The look prints nothing, as it did nothing.)
         let counted: Vec<usize> = (0..planned.len())
             .filter(|&index| planned[index].card_side && !planned[index].skipped && planned[index].runs.is_some())
             .collect();
@@ -825,9 +835,17 @@ fn look(host: &Host) -> Option<u64> {
         drop(guard);
         report
     };
-    // The population line and the ledgers, in §12's order.
-    for line in &report.lines {
+    // The population line, then each ledger with the verdict its gates allow
+    // beside it (§12's order, S1). The verdict is printed with every ledger: with
+    // `VICTORY_UPCOPY_GATES` unset it reads `Inconclusive` — an unwired run says
+    // so rather than saying nothing.
+    let mut lines = report.lines.iter();
+    if let Some(population) = lines.next() {
+        tracing::info!("{population}");
+    }
+    for (line, &(join, v)) in lines.zip(&report.verdicts) {
         tracing::info!("{line}");
+        tracing::info!(frame, "{}", verdict_line(join, v));
     }
 
     let differs: Vec<Differs> = planned
@@ -1881,6 +1899,16 @@ pub(crate) mod instrument {
         tally.finish(claimed, facts)
     }
 
+    /// The one line a run prints for a join's verdict, beside that join's ledger
+    /// line: what the gates allow and which join it is about. It carries no frame
+    /// of its own — the print's `frame` field is the look's, as every other
+    /// upcheck line's is. With `VICTORY_UPCOPY_GATES` unset this reads
+    /// `Inconclusive`, never a PASS nobody asserted (note §14, S1).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn verdict_line(join: Join, v: Verdict) -> String {
+        format!("up-copy verdict: {v:?} ({} join)", join.name())
+    }
+
     /// §10's verdict.
     #[cfg_attr(not(test), allow(dead_code))]
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2216,16 +2244,23 @@ pub(crate) mod instrument {
     pub(crate) fn mark_sent(knowns: &mut Knowns, sends: &[Dirty], live: impl Fn(u64) -> bool) -> Marked {
         knowns.prune(&live);
         let mut marked = Marked::default();
+        let mut ids: BTreeSet<u64> = BTreeSet::new();
         for send in sends {
             if !live(send.id) {
                 continue;
             }
             knowns.mark(send.id, send.span, &send.ranges);
-            marked.pieces += knowns.map.get(&send.id).map_or(0, |k| k.any.count()) as u64;
+            ids.insert(send.id);
             let len = send.span.1.saturating_sub(send.span.0) as usize;
             for &(a, b) in &send.ranges {
                 marked.words += (b.min(len).saturating_sub(a) / 4) as u64;
             }
+        }
+        // Per copy, not per send: a copy listed twice in one dirty list has one
+        // set of pieces marked, and `any.count()` is cumulative, so summing it
+        // once a send would over-count the line (N3).
+        for id in &ids {
+            marked.pieces += knowns.map.get(id).map_or(0, |k| k.any.count()) as u64;
         }
         marked
     }
@@ -2540,10 +2575,13 @@ pub(crate) mod instrument {
                                     s.pending = cause_at(&pending, &joined_dirty, word as usize * 4);
                                     Now { carded: true, mapped: l.mapped, take: l.take, part_pending: part, pending: s.pending, sent, standing: standing(s) }
                                 }
-                                // No reading for the word: no reference. The
-                                // part flag still decides it, so a piece
-                                // excluded whole is `left_part_pending`.
-                                None => Now { carded: true, mapped: l.mapped, take: l.take, part_pending: part, sent, ..lost_unmapped() },
+                                // No reading for the word. A piece excluded
+                                // whole was never dispatched, so the exclusion is
+                                // its words' fate (`left_part_pending`); any other
+                                // word with no reading has no reference and must
+                                // not be scored as a difference (N1).
+                                None if part => Now { carded: true, mapped: true, take: l.take, part_pending: true, pending: None, sent, standing: Standing::Unmapped },
+                                None => lost_unmapped(),
                             },
                         };
                         let before = Before { id: l.id, piece: l.piece, word, cell: run.cell, sent: run.sent, take: run.take, late: run.late };
