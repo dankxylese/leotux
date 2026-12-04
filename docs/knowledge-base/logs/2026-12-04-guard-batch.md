@@ -139,11 +139,12 @@ Apply one at a time, run `batch_`, revert.
 | --- | --- | --- | --- |
 | 1 | 5586 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
 | 2 | 5586 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
-| 3 | 8057 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
-| 4 | 5950 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(&block)` false: the span made a non-range block a copy's) |
+| 3 | 8070 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
+| 4 | 5963 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(&block)` false: the span made a non-range block a copy's) |
 | 5 | 5541 | in `batch_allowed`, `spent + calls > cap` → `false` (the allowance ignored) | `batch_above_the_cap_falls_back_to_the_ranges` (cap-1 arm makes two calls) |
 | 6 | 5495 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (5 calls become 1) |
 | 7 | 5683 | `apply_runs`' `if runs.is_empty() && covers.is_empty() { return; }` → no early return, and a one-block span protected for it | `batch_of_nothing_protects_nothing` |
+| 8 | 5818 | in the span's validation, `!g.protecting.contains_key(&block)` → `true` (a span may claim another asking's block) | none of the six: it is the one-claim-per-block invariant, which a single-threaded fixture cannot see. The orchestrator's review item, not a mutation. |
 
 Mutations 3 and 4 are the two halves of (b): the give-back must be the block's, and the span
 must not clean what is not a range's.

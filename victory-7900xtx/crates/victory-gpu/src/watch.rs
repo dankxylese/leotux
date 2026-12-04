@@ -5808,6 +5808,19 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
         // the path above, exactly, which is today's.)
         if guard_batch() && !pieces.is_empty()
             && let Some(joined) = batched(&pieces, BATCH_GAP_MAX, batch_cap())
+            // (A span claims every block of itself, so it may not reach over one
+            // another asking has claimed — `IN_FLIGHT`'s one-record-per-block
+            // rests on the claim being one asking's — nor over a page the title
+            // shows at another address, nor the kernel's memory: a page made
+            // read-only at one view without its others is a write lost.)
+            && joined.spans.iter().all(|&(from, to)| {
+                (from..to).all(|block| {
+                    !g.protecting.contains_key(&block)
+                        && !g.aliased.contains(block)
+                        && !g.left_alone(block)
+                        && !g.foreign.contains(&block)
+                })
+            })
             && batch_allowed(joined.spans.len())
         {
             spans.clone_from(&joined.spans);
