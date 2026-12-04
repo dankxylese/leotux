@@ -106,14 +106,17 @@
 //!
 //! Neither number is divided by the interval's frames, unlike every count
 //! beside it: they are a set of the copy's pieces, and a copy does not grow
-//! with the frame rate. `B` is at most the copy's own piece count
-//! (`len / 64 KiB`). The mask costs two bits a piece, four to a byte — 696 B
-//! for the widest copy run109 printed (2 784 pieces), 2 KiB at [`MASK_PIECES`],
-//! the cap — allocated once per copy by the first declaration that touches it.
-//! A copy wider than the cap allocates nothing, and its line prints
-//! `dword-only ? / N declared` with the refusal named, `N` being the copy's
-//! piece count rather than a share over bytes nothing measured. One tick holds
-//! at most [`MAX_SPANS`] copies, so its masks are at most 8 MiB in all.
+//! with the frame rate. `B` is at most the copy's own piece count — its bytes
+//! cut at multiples of 64 KiB of title memory and clipped to the copy, the
+//! same grid `host::upcheck::piece_index` and `shadow::pieces_of` use, which is
+//! `len / 64 KiB` only for an aligned copy. The mask costs two bits a piece,
+//! four to a byte — 696 B for the widest copy run109 printed (2 784 pieces),
+//! 2 KiB at [`MASK_PIECES`], the cap — allocated once per copy by the first
+//! declaration that touches it. A copy wider than the cap allocates nothing,
+//! and its line prints `dword-only ? / N declared` with the refusal named, `N`
+//! being the copy's piece count rather than a share over bytes nothing
+//! measured. One tick holds at most [`MAX_SPANS`] copies, so its masks are at
+//! most 8 MiB in all.
 //!
 //! Against §2.3's sketch this adds the fields the counters really have —
 //! `picked`, the covered split, the pre-join count with what it declared and of
@@ -196,6 +199,14 @@ const MAX_SPANS: usize = 4096;
 /// named ([`Refused::Cap`]), so one tick's masks are at most
 /// `MAX_SPANS × MASK_PIECES / 4` = 8 MiB — two bits a piece, four to a byte.
 const MASK_PIECES: usize = 8192;
+
+/// The mask's three states, two bits a piece. Only one move is possible —
+/// [`UNDECLARED`] to [`DWORD_ONLY`] or [`OTHER`], and [`DWORD_ONLY`] to
+/// [`OTHER`] — because a piece a non-dword declaration touched may never be
+/// journaled on the strength of a later dword one.
+const UNDECLARED: u8 = 0;
+const DWORD_ONLY: u8 = 1;
+const OTHER: u8 = 2;
 
 /// The stage of the pipeline whose declarations a copy's pieces come from:
 /// what decides whether a marks ceiling can be computed at all. A draw's
@@ -309,12 +320,12 @@ struct Copy {
 /// and it stays other). The two declared states are counted as they change,
 /// so the pair is read without a popcount over the bits.
 ///
-/// Memory: two bits a piece, four to a byte — `len / 64 KiB` of them, 696 B
-/// for run109's widest copy (2 784 pieces) and 2 KiB at [`MASK_PIECES`], the
-/// cap. They are allocated once per copy, by the first declaration that
-/// touches it, and never above the cap: a wider copy holds no bits at all and
-/// the line prints `dword-only ? / N declared` with the refusal named
-/// ([`Refused`]), never a number nothing measured. A tick holds at most
+/// Memory: two bits a piece, four to a byte — one cell per piece of the copy's
+/// own grid, 696 B for run109's widest copy (2 784 pieces) and 2 KiB at
+/// [`MASK_PIECES`], the cap. They are allocated once per copy, by the first
+/// declaration that touches it, and never above the cap: a wider copy holds no
+/// bits at all and the line prints `dword-only ? / N declared` with the refusal
+/// named ([`Refused`]), never a number nothing measured. A tick holds at most
 /// [`MAX_SPANS`] copies, so its masks are at most 8 MiB, and only the copies
 /// a declaration named hold any.
 #[derive(Default)]
@@ -350,12 +361,15 @@ impl Mask {
                 "dword-only ? / {pieces} declared (mask refused: a declaration lies outside the \
                  copy)"
             ),
+            Some(Refused::Alloc) => format!(
+                "dword-only ? / {pieces} declared (mask refused: the mask's allocation failed)"
+            ),
         }
     }
 }
 
-/// Why a copy has no mask: both are refusals, not guesses, and the line names
-/// the one that happened.
+/// Why a copy has no mask: all three are refusals, not guesses, and the line
+/// names the one that happened.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Refused {
     /// The copy is wider than [`MASK_PIECES`]: nothing is allocated.
@@ -363,6 +377,8 @@ enum Refused {
     /// A declaration's extent is not inside the copy, so the grid it indexes
     /// is not the copy's: nothing may be counted over it.
     Beyond,
+    /// The mask's own allocation could not be made.
+    Alloc,
 }
 
 /// What the tick's draws and dispatches would cost a journal of this copy.
@@ -524,23 +540,116 @@ pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: S
 /// Called once per declaration before the join, beside [`declaration`] — which
 /// keeps the count and the class histogram — because the plan cannot see which
 /// pieces a declaration touched once the join has merged them, and the gate's
-/// safe share is a per-piece question (`journal-granularity.md` §8). A piece
-/// a dword declaration touches is dword-only until a non-dword, union or
-/// unnameable declaration touches it, and then it is other for good; `to <=
-/// from` touches nothing.
+/// safe share is a per-piece question (`journal-granularity.md` §8).
 ///
-/// A copy wider than [`MASK_PIECES`] or a declaration outside it sets
-/// [`Refused`] instead of allocating: the pair is then `?` with the reason
-/// named, never a share over a grid the mask did not hold.
+/// A piece is [`DWORD_ONLY`] while every declaration touching it is exactly
+/// [`StoreClass::DWORD`] through a stage that is not [`Stage::Unknown`] — the
+/// same veto [`why`] puts on coverage, so the mask cannot be less conservative
+/// than the gate it feeds — and [`OTHER`] once any other declaration (a
+/// non-dword class, a union, or an unnameable stage) touches it, for good. The
+/// two counters move with the states, so the pair is read without a popcount.
+///
+/// The bits are allocated by the first declaration that touches the copy, two
+/// a piece and four to a byte, and never above [`MASK_PIECES`]. Nothing is
+/// allocated and the pair becomes `?` with the reason named if the copy is
+/// wider than the cap, if a declaration's extent is not inside the copy, or if
+/// the allocation itself cannot be made — three refusals, never a share over a
+/// grid the mask did not hold. `to == from` touches no piece and declares none;
+/// a reversed extent (`to < from`) is refused like one outside the copy.
 pub(crate) fn mask(span: (u64, u64), from: u64, to: u64, class: StoreClass, stage: Stage) {
-    let _ = (span, from, to, class, stage);
-    todo!("the per-copy piece mask: the production round")
+    let mut all = spans().lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    if all.len() >= MAX_SPANS && !all.contains_key(&span) {
+        return;
+    }
+    let (start, len) = span;
+    let pieces = pieces_of(span);
+    let mask = &mut all.entry(span).or_default().copy.mask;
+    // A refusal is the copy's answer for the tick: the first one stands, and
+    // the line names it rather than mixing a count with a grid that is not
+    // the copy's.
+    if mask.refused.is_some() {
+        return;
+    }
+    if pieces > MASK_PIECES as u64 {
+        mask.refused = Some(Refused::Cap);
+        return;
+    }
+    if from > len || to > len || to < from {
+        // Not the copy's grid: whatever these offsets index, it is not the
+        // pieces the compare cuts, so nothing may be counted over it.
+        mask.refused = Some(Refused::Beyond);
+        mask.bits = Vec::new();
+        mask.dword_only = 0;
+        mask.declared = 0;
+        return;
+    }
+    if to == from {
+        // A declaration that touches no byte touches no piece.
+        return;
+    }
+    if mask.bits.is_empty() {
+        let cells = pieces.div_ceil(4) as usize;
+        let mut bits: Vec<u8> = Vec::new();
+        // Refused, not retried: an allocation that cannot be made leaves the
+        // pair unknown, which is a printed `?`, not a number read from an
+        // empty grid.
+        if bits.try_reserve_exact(cells).is_err() {
+            mask.refused = Some(Refused::Alloc);
+            return;
+        }
+        bits.resize(cells, 0);
+        mask.bits = bits;
+    }
+    let wanted = if class.covered() && stage != Stage::Unknown {
+        DWORD_ONLY
+    } else {
+        OTHER
+    };
+    // The copy's own grid, cut where the compare cuts it: piece 0 is the piece
+    // holding offset 0, and the count is `pieces_of` — the ledger's
+    // `piece_index` arithmetic, on a copy-relative offset.
+    let base = start / PIECE_BYTES;
+    let first = (start + from) / PIECE_BYTES - base;
+    let last = (start + to - 1) / PIECE_BYTES - base;
+    for index in first..=last {
+        let at = index as usize;
+        let shift = (at % 4) as u32 * 2;
+        let state = (mask.bits[at / 4] >> shift) & 3;
+        if state == OTHER {
+            // Final: nothing a later declaration says buys the piece back.
+            continue;
+        }
+        if state == DWORD_ONLY {
+            if wanted == OTHER {
+                mask.dword_only = mask.dword_only.saturating_sub(1);
+                mask.bits[at / 4] = (mask.bits[at / 4] & !(3u8 << shift)) | (OTHER << shift);
+            }
+            continue;
+        }
+        debug_assert_eq!(state, UNDECLARED, "the third state is the undeclared one");
+        // The first declaration to touch the piece declares it, and only a
+        // dword one makes it dword-only.
+        mask.declared = mask.declared.saturating_add(1);
+        if wanted == DWORD_ONLY {
+            mask.dword_only = mask.dword_only.saturating_add(1);
+        }
+        mask.bits[at / 4] = (mask.bits[at / 4] & !(3u8 << shift)) | (wanted << shift);
+    }
 }
 
-/// How many 64 KiB pieces a copy of `(start, len)` has: the mask's grid, and
-/// the unit `traffic` reports fetched pieces in.
-fn pieces_of((_, len): (u64, u64)) -> u64 {
-    len.div_ceil(PIECE_BYTES)
+/// How many pieces a copy of `(start, len)` has in the compare's grid: the
+/// pieces cut at multiples of 64 KiB of title memory, clipped to the copy, so
+/// piece 0 holds offset 0 whatever the copy's alignment — the count
+/// `host::upcheck`'s `piece_index` indexes, and the one `shadow`'s `pieces_of`
+/// yields. Not `len / 64 KiB` for a copy that does not begin on a boundary.
+fn pieces_of((start, len): (u64, u64)) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let piece = PIECE_BYTES as usize;
+    let (start, len) = (start as usize, len as usize);
+    ((start + len - 1) / piece - start / piece) as u64 + 1
 }
 
 /// The one drain and the one printer: what the meter interval since the last
