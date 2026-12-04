@@ -257,6 +257,60 @@ pub(crate) fn calibration_missing(books: &[Decoded], slots: &[u64]) -> Option<u6
         .copied()
 }
 
+/// V7 as one answer, for the harness that runs it over the preserved books after
+/// a run (design §7, note §12's last step). It **composes** the three seams and
+/// derives nothing of its own: the offset is [`derive_offset`]'s (`min(m) − one
+/// frame`, not a second estimator), the book is [`onset_frame`]'s containment in
+/// a recorded range, and a missing calibration book is [`calibration_missing`]'s
+/// slot. V1-V7's word is what `Terms::of` takes as `gates_ok`; anything but
+/// `Covered` is INCONCLUSIVE.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum V7 {
+    /// The eight calibration books and an onset inside one of them: the offset,
+    /// its spread, and the book the onset lies in.
+    Covered { offset: f64, spread: f64, book: usize },
+    /// A calibration slot with no book: INCONCLUSIVE, and the slot is named.
+    Missing(u64),
+    /// Not the eight calibration books with one trace time each — `derive_offset`
+    /// refuses a superset (a `min` over the onset slots is a different estimator,
+    /// S6). Named rather than reported as an onset fault: a ninth book is not a
+    /// gap in the tiling (N4).
+    Uncalibrated { books: usize, trace: usize },
+    /// The onset is not inside any recorded book: the arming frame, a gap between
+    /// two books that are both present, or outside the tiling.
+    NotCovered(Onset),
+}
+
+impl V7 {
+    /// Whether V7 is satisfied: only a covered onset beside **exactly** the
+    /// eight calibration books is.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn ok(&self) -> bool {
+        matches!(self, V7::Covered { .. })
+    }
+}
+
+/// V7 over the books a run preserved. `slots` is the run's calibration slot map,
+/// `trace` each book's first-frame trace time (book order) — **exactly**
+/// `CALIBRATION_BOOKS` of each, or `Uncalibrated` — `onset` the run's own
+/// first-nonzero frame and `frame` one frame in the trace's seconds.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn v7(books: &[Decoded], slots: &[u64], trace: &[f64], onset: u64, frame: f64) -> V7 {
+    if let Some(slot) = calibration_missing(books, slots) {
+        return V7::Missing(slot);
+    }
+    let Some((offset, spread)) = derive_offset(books, trace, frame) else {
+        // Exactly eight books and one trace time each, or no derivation and no
+        // coverage claim: the calibration is what V7 is about.
+        return V7::Uncalibrated { books: books.len(), trace: trace.len() };
+    };
+    match onset_frame(onset, books) {
+        Onset::Covered { book } => V7::Covered { offset, spread, book },
+        other => V7::NotCovered(other),
+    }
+}
+
 #[cfg(test)]
 mod book_tests {
     use super::*;
@@ -408,5 +462,42 @@ mod book_tests {
             .map(|&(slot, first, _)| one_book(slot, first))
             .collect();
         assert_eq!(calibration_missing(&hole, &slots), Some(75), "a hole names the hole");
+    }
+
+    /// The harness call the wiring adds (note §12 step 6): V7's engine over the
+    /// preserved books, as one answer — the missing calibration slot first, then
+    /// the offset, then the onset's book. It **composes** the three seams and
+    /// derives nothing of its own: the estimator the arm reads is
+    /// [`derive_offset`]'s, and coverage is containment in a recorded range.
+    #[test]
+    fn v7_names_the_book_the_onset_lies_in() {
+        let books: Vec<Decoded> = CALIBRATION.iter().map(|&(slot, first, _)| one_book(slot, first)).collect();
+        let slots: Vec<u64> = vec![60, 70, 73, 75, 80, 90, 120, 150];
+        let trace: Vec<f64> = CALIBRATION.iter().map(|&(_, _, t)| t).collect();
+        let frame = 1.0 / 30.0;
+        // Inside the sixth book: slot 90 records frames 2488..=2527.
+        let out = v7(&books, &slots, &trace, 2500, frame);
+        let V7::Covered { offset, spread, book } = out else { panic!("{out:?}") };
+        assert_eq!(book, 5, "the onset's book, by containment");
+        let (want, want_spread) = derive_offset(&books, &trace, frame).expect("eight calibration books");
+        assert_eq!((offset, spread), (want, want_spread), "the calibration books' offset, not a second estimator");
+        assert!((offset - 14.7407).abs() < 0.005, "{offset}");
+        assert!(out.ok());
+        // Fewer than the eight calibration books: the missing slot is named, and
+        // no offset is derived from whatever books exist.
+        let short = v7(&books[..7], &slots, &trace[..7], 2500, frame);
+        assert_eq!(short, V7::Missing(150), "{short:?}");
+        assert!(!short.ok(), "a book that was never written is INCONCLUSIVE");
+        // A gap between two adjacent books is not coverage, and neither is an
+        // onset outside every recorded range.
+        assert_eq!(v7(&books, &slots, &trace, 1700, frame), V7::NotCovered(Onset::Gap));
+        assert_eq!(v7(&books, &slots, &trace, 900, frame), V7::NotCovered(Onset::Uncovered));
+        // More than the eight calibration books: `derive_offset` refuses the
+        // superset, and V7 names that rather than an onset fault (N4).
+        let mut nine = books.clone();
+        nine.push(one_book(237, 6700));
+        let mut trace_nine = trace.clone();
+        trace_nine.push(245.0);
+        assert_eq!(v7(&nine, &slots, &trace_nine, 2500, frame), V7::Uncalibrated { books: 9, trace: 9 });
     }
 }

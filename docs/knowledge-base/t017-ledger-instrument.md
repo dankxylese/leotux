@@ -916,3 +916,97 @@ means (`LookFacts` 5 fields, `Terms` 15, `Ledger` 16), so **a fixture that fills
 some of them ends in `..Default::default()`** and never enumerates the fields it
 does not care about. The fix and the scripted sweep of all eleven literals of
 the four types this round touched (none other short) are in the log, §8.
+
+---
+
+## 14. The wiring round: the seams the sequence needs
+
+Lane `leotux-t017-ledger-wiring` (`worktrees/t017-ledger-wiring`, from master
+`750ff518`), log
+[`2026-12-04-t017-ledger-wiring.md`](logs/2026-12-04-t017-ledger-wiring.md).
+State: **`production-ready`** — nine tests, then the seams and the wiring.
+**§11.2's "what is deliberately not wired yet" is superseded by this section**: the
+population line, `record()`'s marking, the maps and both prints, `Terms`/`verdict`
+and the V7 harness call are in the tree; Change 6's `watch.rs` counters and
+estimator 2 remain out.
+
+§9 and §12 are the order; this section is what the order needs that §2 did not
+have. Two of its items are *sequence*, which §2's pure seams cannot express:
+
+- **`JoinTally`** — the decision list of `ledger()`, met word by word, because the
+  join must be answered as the pass walks the pieces: this look's answers for the
+  previous map's words cannot be kept (that is S9's 1.7 GB one look later).
+  `ledger()` is re-expressed through it, so the streamed join and the tested one
+  are one implementation, and a word met twice fails `closes()`.
+- **`Ledgers` / `Look`** — the state across looks (the previous map, the anchor's,
+  the anchor's ids, the `Knowns`, the at-send totals) and the look driven on it:
+  `begin` decides the anchor (§5.1: the first look whose copies exceed the last
+  look's by `ANCHOR_JUMP`), `piece` fills the population and meets the older
+  maps, `end` prints the population line, then each ledger, then builds `Terms`
+  with the same `Knowns`, then `clear_look` — **after** the joins, never before.
+
+The ingress is `Looked` (a piece: id, piece, len, card side, mapped, skipped,
+piece-relative pending ranges, take) plus the piece's word reads; `Now.sent`,
+`Before.sent`, `card_side`, `mapped` and `pending` are filled from those, never
+from a caller's `Sample`, so no caller can declare a repair or a scope. The three
+printers are `population_line` (V2's `compared/carded` and the closure),
+`send_line` (§4.3's whole/part split, the cap's drop, the full list's mark) and
+the existing `Ledger::line`; the harness's V7 call is `faultbook::v7`, composing
+`calibration_missing` → `derive_offset` → `onset_frame` rather than deriving a
+second estimator.
+
+**One contract change, §5's step:** `Terms` gains `w1` (from the ledger) and
+`verdict` refuses `w1 == 0` with the other instrument witnesses, before FAIL — a
+ledger that scored no words is not a PASS. `gates_ok` is still the only
+caller-supplied term: `VICTORY_UPCOPY_GATES=1` is the arm's word, default off.
+
+**And the verdict is printed.** `Look::end` builds each join's `Terms` and
+`verdict`; `printed(&report)` is the lines, in order — the population line, then
+each ledger's with its verdict's beside it — and `look()` prints those with the
+look's `frame` field. The line prints with **every** ledger; `gates_ok` decides
+what it may say, never whether it says anything — so an unasserted run reads
+`Inconclusive` (which is the point), `VICTORY_UPCOPY_GATES=1` lets it read
+`Pass`/`Fail`, and a quiet join (`W1 == 0`) reads `Inconclusive` even with the
+gates on. `the_verdict_line_is_printed_beside_its_ledger` pins the six texts and
+the print's shape (one verdict a ledger, gates off and on); the call site needs a
+`Host`, and its evidence is the first live run.
+
+### What landed
+
+| item | what it does |
+|---|---|
+| `Looked`, `Ledgers`, `Look<'a>` | the population's ingress and the state across looks: `begin` decides the anchor, `piece` fills the account/map/facts and meets both joins, `end` prints and closes the look |
+| `LookReport`, `Population`, `population_line` | the population line first (V2's `compared/carded`, `closure … closes`, `balances`, `hist`), then one line per join |
+| `JoinTally` | §4.5's decision list, streamed; `ledger()` is now this, driven over a whole map |
+| `Dirty`, `Marked`, `mark_sent` | the whole dirty list, marked before the cap, pruned to `CARDED` |
+| `SendTally`, `send_line` | §4.3's at-send line: whole/part, the cap's drop, the full list's mark |
+| `verdict_line` | `up-copy verdict: {verdict:?} ({join} join)` |
+| `printed` | the lines a look prints, in order: population, then each ledger with its verdict beside it — one verdict a ledger; `look()` prints these with the look's `frame` |
+| `ANCHOR_JUMP` | 90 copies (design §5.1) |
+| `faultbook::{V7, v7}` | V7's harness answer, composing the three seams (`Covered` / `Missing` / `Uncalibrated` / `NotCovered`) |
+
+Three things the tests pinned that the production round had to state in code:
+
+- **`look()`'s dispatch is now the split** (`in_scope_runs`, one dispatch a run):
+  a piece with one pending byte is compared in parts instead of dropped whole.
+  That is the design's §4.1a and the only behaviour change on the diagnostics
+  path; `Account::closes` is its witness and `population_line` prints it.
+- **The pass reads every word of a dispatched piece** (card, CPU side, and two
+  reads of title memory for the guard), 64 MiB of card bytes at a time; that is
+  the cost the design prices, and the reason the join is met during the pass.
+- **`gates_ok`** is `VICTORY_UPCOPY_GATES=1`, default off: an arm that has not
+  asserted V1-V7 gets INCONCLUSIVE, never a PASS.
+
+The one test-side correction: `marks_are_made…` and `lost_marks_are_never_reset`
+now use the clipped `0x8000` span for their 8 MiB sends (129 pieces, as test 3
+pins), not `(0, 8 MiB)` (128). The fixture was wrong; nothing in the marking
+moved.
+
+### The verifier's round
+
+PASS WITH NOTES at `a779b62d`; S1 (the verdict was computed and never printed) and
+seven notes are closed — the line above is S1, and N1-N7 are in the log's §7.2.
+Two of the notes changed behaviour rather than prose: a word with no reading is
+`unmapped` and no longer `vanished` (N1), and a ninth book is `Uncalibrated` and
+no longer an onset fault (N4). N2 is stated, not changed: an abandoned look is
+coherent because the epoch is cleared only by a completed look.
