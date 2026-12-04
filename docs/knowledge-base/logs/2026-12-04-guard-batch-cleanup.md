@@ -1,9 +1,11 @@
 # GUARD_BATCH cleanup — the verifier's four non-blocking items
 
-State: **tests-ready** (tests and docs committed; the two production items wait for the
-orchestrator's measurement of this head, per the tests-first handoff). Branch
-`leotux-guard-batch-cleanup`, worktree `worktrees/guard-batch-cleanup`, based on master
-`f58f2b65` (the merge `6477fe88` and the lane's head `7db851a4` are both in it).
+State: **production-ready** — the tests head `792f6744` measured GREEN by the orchestrator
+(`batch_`: 17 passed, 0 failed, 1 ignored), and the production round is `de598fca`; awaiting
+the orchestrator's rerun of the `batch_` filter and the full serial gate, which is what moves
+this to GREEN. Branch `leotux-guard-batch-cleanup`, worktree
+`worktrees/guard-batch-cleanup`, based on master `f58f2b65` (the merge `6477fe88` and the
+lane's head `7db851a4` are both in it).
 
 The feature is `VICTORY_GUARD_BATCH`, default **off** (`crate::switch::on`,
 `crates/victory-gpu/src/watch.rs:5491`). Nothing here changes the batch's policy, cap,
@@ -11,18 +13,18 @@ gap, span rule, covered-block handling, the decline decision or the default.
 
 ## The four items, and where each stands
 
-| # | item | kind | this round |
+| # | item | kind | standing |
 | --- | --- | --- | --- |
-| 1 | prime `guard_batch()`'s `OnceLock` in `install()` | production hygiene | **prepared, not applied** (production round) |
-| 2 | build the `views` Vec only when the batch is on | production hygiene | **prepared, not applied** (production round) |
-| 3 | `Gate::EveryViewRefused`'s doc describes the covered-block give-back refusal | docs | **done** (`watch.rs`, the variant's doc) |
-| 4 | a block `held` alone: no span, both ranges keep their own calls | test | **done** (two places, below) |
+| 1 | prime `guard_batch()`'s `OnceLock` in `install()` | production hygiene | **applied** (production commit) |
+| 2 | build the `views` Vec only when the batch is on | production hygiene | **applied** (production commit) |
+| 3 | `Gate::EveryViewRefused`'s doc describes the covered-block give-back refusal | docs | **applied** (tests/docs commit) |
+| 4 | a block `held` alone: no span, both ranges keep their own calls | test | **applied** (tests/docs commit) |
 
-Items 1 and 2 are **not** committed here, and deliberately so: they are production changes
-in `watch.rs`, and the tests-first handoff commits the test and doc-only wording alone and
-returns at the test boundary (`parallel-development.md` §"Test and implementation
-handoff"; the same rule the lane followed at `b60d9c97`). They are written out below so the
-production round is mechanical.
+Commits: `792f6744` the held-alone test, the gate doc and this log; then `de598fca`
+`watch: guard-batch cleanup — the switch is primed and the views are not built when off`
+(items 1-2). Items 1 and 2 are production changes in `watch.rs` and were kept out of the
+tests-only commit, as the handoff requires; they were committed after the orchestrator
+measured the tests head GREEN.
 
 ### 1. Prime the switch in `install()` — unobservable, no test
 
@@ -31,8 +33,10 @@ reads the journal's range there for the same reason: the environment is an alloc
 lock, and the write handler may hold any of ours. The `OnceLock` in `guard_batch()` makes
 every read after the first one atomic load, but the **first** fault of a process can still be
 the one that pays for the environment read — the merge review's finding, left half-fixed.
+The handler is registered under `install()`'s `ONCE`, so this line runs on each asking and
+costs what the journal's line above it costs: one atomic load once the cell is set.
 
-Prepared edit, in `install()` beside the journal's line:
+Applied edit, in `install()` beside the journal's line:
 
 ```rust
 pub(crate) fn install() {
@@ -65,13 +69,13 @@ two named pre-existing failures unchanged).
 
 ### 2. Gate the `views` Vec on the switch — unobservable, no test
 
-`apply_runs` builds the survey's view runs into a `Vec` before the batch is consulted
-(`watch.rs:5851-5854`), and the Vec is consumed by exactly one call: the `span_callable`
-sweep inside the batch's `if` (`watch.rs:5864`). With the switch off it is built and
-dropped for nothing — an allocation and an iteration per asking, on the path the first
-measurement arm runs.
+`apply_runs` built the survey's view runs into a `Vec` before the batch was consulted
+(`watch.rs:5847-5854` before this commit), and the Vec is consumed by exactly one call: the
+`span_callable` sweep inside the batch's `if`. With the switch off it was built and dropped
+for nothing — an allocation and an iteration per asking, on the path the first measurement
+arm runs. It is now built inside the batch's `if` (`watch.rs:5860`).
 
-Prepared edit, replacing the current `views` build and the one `if`:
+Applied edit, replacing the current `views` build and the one `if`:
 
 ```rust
         // (The batch, where it is on and the frame has the calls for its plan:
@@ -172,10 +176,40 @@ pre-existing tests the substring also selects (`host::pending::notes_batch_into_
 `indirect::tests::warp_batch_clamps_as_the_clamp_of_one_does`), and the ignored
 `indirect::tests::batch_costs`. Do not export `VICTORY_GUARD_BATCH` around the full gate.
 
-## What is left for the production round
+## Why the switch-off path is observably identical — same calls, same order, same set
 
-Items 1 and 2 above, both in `watch.rs`, no test, no expected change to any `batch_` test or
-to the serial gate (the argument is in each item). Items 3 and 4 are in this round.
+Both production edits are on the path the first measurement arm runs, and neither may move
+anything it can see. The argument, by the three things a run can observe:
+
+- **Same calls.** With `VICTORY_GUARD_BATCH` unset, `guard_batch()` answers false at the first
+  condition of the batch's `if`, so `batched` is never called, no span replaces a piece, no
+  allowance is spent (`batch_allowed` is behind the same `&&`), and `plan` is `spans`, which
+  is the coalesced pieces exactly as before the batch existed. The `views` Vec (item 2) feeds
+  only `span_callable`, which is inside the same `if`; unbuilt, it can change no call. Item 1
+  changes *when* a `bool` is read, not its value: `OnceLock::get_or_init` answers the same
+  `crate::switch::on("VICTORY_GUARD_BATCH")` whether primed by `install()` or by the first
+  fault, and the switch is read once in either ordering.
+- **Same order.** The order of the batch's conditions is unchanged
+  (`guard_batch` → `!pieces.is_empty()` → `batched` → `span_callable` → `batch_allowed`);
+  with the switch off the first answers false and the rest are not evaluated, before and
+  after. The claims (`protecting`), the `protected`/`clean` notes, `covers` and the
+  off-lock calls run in the code order untouched — the edited `if` sits between the
+  coalescing selection above it and the claim loop below it, and neither moved.
+- **Same set.** Nothing is added to or removed from any guard set: a `None` `batch` takes
+  the `None` arm wherever the code reads it (the `protected` insert, the note's per-block
+  classification), and the switch-off branch itself touches no set at all.
+
+The two edits are therefore hygiene in the strict sense — one environment read moved to
+install, one allocation skipped when the switch is off — and the evidence that they moved
+nothing is the `batch_` filter and the full serial gate, run at this head by the
+orchestrator.
+
+## What is left
+
+The orchestrator's rerun of the `batch_` filter (expected `17 passed; 0 failed; 1 ignored`,
+as at `792f6744`) and of the full serial gate with `VICTORY_GUARD_BATCH` unset (626/2/43 at
+the merge; the two named pre-existing failures are not this lane's). No new test, no new
+mutation row: items 1-2 are unobservable by construction and their argument is above.
 
 Lane rules kept: no cargo, no rustc, no test binary, no Wine, no game, no units; TODO,
 strategy and closed-paths untouched.

@@ -5844,14 +5844,6 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
         } else {
             spans.clone_from(&pieces);
         }
-        // (The runs the survey found to be committed view memory, in address
-        // order: a batched span may only be made inside one of them, so that no
-        // call of the batch's reaches over a hole, a placeholder with nothing
-        // in it, another's memory, or a view's end ([`span_callable`]).)
-        let mut views: Vec<(usize, usize)> = Vec::new();
-        for said in &surveyed {
-            views.extend_from_slice(&said.view);
-        }
         // (The batch, where it is on and the frame has the calls for its plan:
         // the pieces joined over the blocks between them whatever is there —
         // that is the cut in calls — and one call a span, the whole plan taken
@@ -5859,13 +5851,23 @@ fn apply_runs(shard: usize, runs: &[(usize, usize)], covers: &[(usize, usize)]) 
         // [`batch_allowed`]). A plan above what is left of the allowance, or one
         // whose span cannot be one call, takes the path above, exactly, which is
         // today's.)
-        if guard_batch() && !pieces.is_empty()
-            && let Some(joined) = batched(&pieces, BATCH_GAP_MAX, batch_cap())
-            && joined.spans.iter().all(|&(from, to)| span_callable(&views, &g, from, to))
-            && batch_allowed(joined.spans.len())
-        {
-            spans.clone_from(&joined.spans);
-            batch = Some(joined);
+        if guard_batch() && !pieces.is_empty() {
+            // (The runs the survey found to be committed view memory, in address
+            // order: a batched span may only be made inside one of them, so that
+            // no call of the batch's reaches over a hole, a placeholder with
+            // nothing in it, another's memory, or a view's end
+            // ([`span_callable`]). Only the batch reads it.)
+            let mut views: Vec<(usize, usize)> = Vec::new();
+            for said in &surveyed {
+                views.extend_from_slice(&said.view);
+            }
+            if let Some(joined) = batched(&pieces, BATCH_GAP_MAX, batch_cap())
+                && joined.spans.iter().all(|&(from, to)| span_callable(&views, &g, from, to))
+                && batch_allowed(joined.spans.len())
+            {
+                spans.clone_from(&joined.spans);
+                batch = Some(joined);
+            }
         }
         // (A test's candidate gap — "a call that reaches the block after the
         // span" — decided by the same selection as any other block a merge
@@ -8167,6 +8169,10 @@ pub(crate) fn install() {
     // faulting thread may hold any lock, and this reads the environment and
     // logs once.)
     let _ = watched_range();
+    // (The batch's switch, read here and not on the first fault: the same
+    // rule, and after this the handler's read is one atomic load
+    // ([`guard_batch`]).)
+    let _ = guard_batch();
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_POINTERS,
