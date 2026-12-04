@@ -166,8 +166,23 @@ with the terms of run-dirs/fleet/t008-findings.md section 5:
   30 appearances (a copy that left the top eight for a while has fewer), and T
   and F take their own last 30 samples. `samples.ticks` says how many the
   answered key had.
+  T is the one population that drops samples before it windows. A CARD_STATS
+  sample of 0 pieces compared on the card is not a measurement of the compare
+  rate: it is the menu or a load, where the card is not comparing yet (run109:
+  ten such samples before the world and seven world values 4,938-47,495 with a
+  median of 44,698 against P = 44,563 -- the all-sample median was 0, so P/T
+  failed on the population and never on the game). So T = the median of the
+  last 30 **nonzero** samples; the count discarded is carried as
+  `samples.t_dropped` and printed beside the value
+  (`t=44698 (nonzero median, 10 zero samples dropped)`). A trace in which every
+  sample is 0 refuses (exit 2, naming `pieces compared on the card`): no
+  nonzero sample exists, and T is not 0. The report's own
+  `card.pieces_compared[...]` series is untouched -- it still medians every
+  sample it holds, zeros included, and prints the same record -- because this
+  is one term's population, not the series'.
   P = median key compared pieces/frame (card.census.compared, the key's scope),
-  T = median card.pieces_compared, M = the key's marks ceiling/frame,
+  T = median of the nonzero card.pieces_compared samples, M = the key's marks
+  ceiling/frame,
   D = median per-tick covered/declared, d_p10 = sorted[int(0.1*(n-1))] of the
   same per-tick values, and F = the key's fetched pieces/frame from the traffic
   line of the same key ("X MB up in A different pieces, Y MB fetched in B, C of
@@ -183,10 +198,11 @@ with the terms of run-dirs/fleet/t008-findings.md section 5:
   {"verdict": "GO" | "STOP", "key", "failed": [...], "samples": {...},
    "terms": {"<id>": {"term", "value", "threshold", "ok"}}}. Verdict GO only
   when every term holds. The gate refuses (exit 2, naming the input) instead of
-  defaulting: no accepted census sample, no card.pieces_compared, no traffic
-  line for the key (the traffic block names only its eight heaviest, so the
-  key may not be there), or fetched pieces with 0.00 fetched MB (the text then
-  cannot settle the per-frame count).
+  defaulting: no accepted census sample, no card.pieces_compared at all, no
+  nonzero card.pieces_compared sample (every one says 0 pieces compared on the
+  card), no traffic line for the key (the traffic block names only its eight
+  heaviest, so the key may not be there), or fetched pieces with 0.00 fetched
+  MB (the text then cannot settle the per-frame count).
 
 Statistics (pinned): median = statistics.median; p90 = sorted[int(0.9*(n-1))].
 
@@ -382,6 +398,15 @@ GATE_TICK = {
 GATE_T_PIECES = 100000
 GATE_FETCHED_MB = "0.66"
 GATE_FETCHED_PIECES = 10
+
+# run109's T population (T008d): ten CARD_STATS samples from the menu, where
+# "pieces compared on the card" is 0 because the card is not comparing yet,
+# then seven world values spanning 4,938..47,495 with a median of 44,698. Its
+# all-sample median is 0, so P/T is null; the gate's T is the median of the
+# nonzero samples, which is 44,698 and holds P/T against P = 79,700.
+RUN109_MENU_ZEROS = 10
+RUN109_WORLD_T = (4938, 21000, 30000, 44698, 45000, 47000, 47495)
+RUN109_T_MEDIAN = 44698
 
 
 def gate_tick(**overrides):
@@ -1672,7 +1697,7 @@ class FrameBudgetTests(unittest.TestCase):
     def journal_trace(self, name, ticks=None, t_pieces=GATE_T_PIECES,
                       fetched_mb=GATE_FETCHED_MB,
                       fetched_pieces=GATE_FETCHED_PIECES, traffic=True,
-                      label="not compared", stats_every=None):
+                      label="not compared", stats_every=None, t_series=None):
         """A trace carrying the gate's inputs for ``CENSUS_KEY``.
 
         ``ticks`` is one dict per meter tick of the key's census numbers (see
@@ -1680,6 +1705,10 @@ class FrameBudgetTests(unittest.TestCase):
         CARD_STATS line on every ``stats_every``-th tick (the host prints one
         every five seconds) and otherwise a single one at the end, which is what
         supplies ``T`` -- and, at thirty samples, the un-suffixed metric key.
+        ``t_series`` replaces that with one CARD_STATS line per value, in the
+        order given: the menu's zeros then the world's values, which is the
+        shape ``T``'s population is read from and what ``stats_every`` cannot
+        express.
         """
         if ticks is None:
             ticks = [dict(GATE_TICK) for _ in range(3)]
@@ -1712,9 +1741,12 @@ class FrameBudgetTests(unittest.TestCase):
                 tick["unknown_stage"], tick["other_class"],
                 tick["not_compared"], unbounded=tick["marks_unbounded"],
                 marker=True, index=i, label=label))
-            if stats_every and i % stats_every == 0:
+            if t_series is None and stats_every and i % stats_every == 0:
                 lines.append(card_stats_line(t_pieces, index=100 + i))
-        if stats_every is None:
+        if t_series is not None:
+            for offset, pieces in enumerate(t_series):
+                lines.append(card_stats_line(pieces, index=200 + offset))
+        elif stats_every is None:
             lines.append(card_stats_line(t_pieces, index=90))
         if traffic:
             lines.append(traffic_head(index=91))
@@ -2187,6 +2219,131 @@ class FrameBudgetTests(unittest.TestCase):
         self.assertIn("no copy",
                       ((gate.stderr or "") + (gate.stdout or "")).lower(),
                       "the refusal must say what it could not find")
+
+    # --------------------- 22-25: T's population is the nonzero samples
+
+    def test_22_the_menu_zeros_are_not_part_of_t(self):
+        """run109's shape: ten zeros, then seven world values, and P/T holds.
+
+        `T` is the denominator of `P/T`, and a CARD_STATS sample that says 0
+        pieces compared on the card is not a measurement of the compare rate:
+        it is the menu (or a load), where the card is not comparing yet.
+        run109's seventeen samples were ten such zeros and seven world values
+        of 4,938-47,495; an all-sample median gave T = 0, so P/T was null and
+        failed whatever the game did. The gate reads the last 30 *nonzero*
+        samples as its population, so T is the world's median here and `p_t`
+        holds. The report's own series is not re-populated: it still medians
+        all seventeen, zeros included, which is the line the text report
+        prints and what track_run.py reads. The count discarded is carried in
+        the gate's samples and printed beside the value, so a STOP can be
+        traced to the window T was taken from and the zeros left out of it.
+        """
+        series = (0,) * RUN109_MENU_ZEROS + RUN109_WORLD_T
+        path = self.journal_trace("gate-t-run109.log", t_series=series)
+        report = self.report(path, "--json", "--journal-gate")
+
+        gate = report["journal_gate"]
+        samples = gate["samples"]
+        self.assertEqual(samples["t"], RUN109_T_MEDIAN,
+                         "T is the world values' median, not the zeros'")
+        self.assertEqual(samples["t_dropped"], RUN109_MENU_ZEROS,
+                         "every zero sample is dropped, and counted")
+        self.assertAlmostEqual(gate["terms"]["p_t"]["value"],
+                               79700 / float(RUN109_T_MEDIAN), places=6)
+        self.assertIs(gate["terms"]["p_t"]["ok"], True, gate["terms"]["p_t"])
+        self.assertEqual(gate["verdict"], "GO", gate)
+        self.assertEqual(gate["failed"], [], gate)
+
+        # The series is not the term's population: seventeen samples, a zero
+        # median, exactly what it was before this rule.
+        series_record = metric(report, "card.pieces_compared", PER_FRAME_SCOPE)
+        self.assertEqual(series_record["n"], len(series))
+        self.assertEqual(series_record["median"], 0,
+                         "the report's series still medians the zeros in")
+
+        text = self.run_tool(path, "--journal-gate")
+        self.assertEqual(text.returncode, 0, text.stderr or text.stdout)
+        self.assertIn("t=%d" % RUN109_T_MEDIAN, text.stdout,
+                      "the printed T is the value the term judged")
+        self.assertIn("nonzero median", text.stdout,
+                      "the line must say the population is the nonzero "
+                      "samples")
+        self.assertIn("%d zero samples dropped" % RUN109_MENU_ZEROS,
+                      text.stdout,
+                      "the line must name the samples it discarded")
+
+    def test_23_an_all_zero_card_compare_refuses_the_gate(self):
+        """Every sample says 0 pieces compared: T has no population, exit 2.
+
+        The zero rule must not become a zero default. A trace whose every
+        CARD_STATS sample is 0 -- a menu-only capture, or a card that never
+        compared -- has no nonzero sample to median, and T = 0 would make P/T
+        null: a STOP that reads like the game's fault. The gate refuses
+        instead, naming the input, as it does for any other uncomputable.
+        """
+        path = self.journal_trace("gate-t-all-zero.log", t_series=[0] * 12)
+        proc = self.run_tool(path, "--journal-gate")
+        self.assertEqual(proc.returncode, 2, proc.stderr or proc.stdout)
+        message = (proc.stderr or "") + (proc.stdout or "")
+        self.assertIn("pieces compared on the card", message,
+                      "the refusal must name the line it could not read: %r"
+                      % message)
+        self.assertIn("nonzero", message.lower(),
+                      "the refusal must say what it needed: %r" % message)
+
+    def test_24_scattered_zeros_are_dropped_before_the_window(self):
+        """Zeros anywhere in the trace are not samples of the compare rate.
+
+        Thirty world values (1,000..1,029) with thirty menu zeros scattered
+        among them, the last twenty in the run's tail. T is the median of the
+        last 30 *nonzero* samples -- 1,000..1,029, so 1,014.5 -- and not of the
+        last 30 lines, which are twenty zeros and the values 1,020..1,029 and
+        median 0. The window is thirty observations of the quantity, so a menu
+        that eats the tail of the run cannot pull the denominator down; a rule
+        that windowed first and dropped after would answer 0 here and leave
+        run109's defect in place for any menu-heavy tail.
+        """
+        series = [1000 + i for i in range(10)]    # 1,000..1,009, world
+        for i in range(10):                       # 1,010..1,019, one zero each
+            series.extend((0, 1010 + i))
+        for i in range(10):                       # 1,020..1,029, two zeros
+            series.extend((0, 0, 1020 + i))
+        path = self.journal_trace("gate-t-scattered.log", t_series=series)
+        gate = self.report(path, "--json", "--journal-gate")["journal_gate"]
+        samples = gate["samples"]
+        self.assertEqual(samples["t"], 1014.5,
+                         "the last 30 nonzero samples are 1,000..1,029")
+        self.assertEqual(samples["t_dropped"], 30,
+                         "every zero the window passes is dropped and counted")
+        self.assertIs(gate["terms"]["p_t"]["ok"], True, gate["terms"]["p_t"])
+        self.assertEqual(gate["verdict"], "GO", gate)
+        text = self.run_tool(path, "--journal-gate")
+        self.assertIn("30 zero samples dropped", text.stdout,
+                      "the printed line names the count for this window")
+
+    def test_25_the_nonzero_rule_keeps_the_recorded_verdicts(self):
+        """The GO fixture and the P/T control answer what they answered.
+
+        The rule is a population change, not a bound change: a trace with no
+        zeros in it -- every gate fixture in this file but 22-24 -- must give
+        the same T and the same verdict as before. The GO fixture still holds,
+        the 400,000-sample control still stops on `p_t` alone, and both report
+        that they dropped nothing.
+        """
+        path = self.journal_trace("gate-t-go-control.log")
+        gate = self.report(path, "--json", "--journal-gate")["journal_gate"]
+        self.assertEqual(gate["verdict"], "GO", gate)
+        self.assertEqual(gate["failed"], [], gate)
+        self.assertEqual(gate["samples"]["t"], GATE_T_PIECES)
+        self.assertEqual(gate["samples"].get("t_dropped"), 0,
+                         "a nonzero-only trace drops nothing")
+
+        path = self.journal_trace("gate-t-pt-control.log", t_pieces=400000)
+        gate = self.report(path, "--json", "--journal-gate")["journal_gate"]
+        self.assertEqual(gate["verdict"], "STOP", gate)
+        self.assertEqual(gate["failed"], ["p_t"], gate)
+        self.assertEqual(gate["samples"]["t"], 400000)
+        self.assertEqual(gate["samples"].get("t_dropped"), 0)
 
 
 if __name__ == "__main__":
