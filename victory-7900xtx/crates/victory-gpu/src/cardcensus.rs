@@ -3189,20 +3189,35 @@ mod tests {
             copy.contains("(mask refused: a declaration lies outside the copy)"),
             "{copy}"
         );
-        // The guard: the call stands under a condition on the copy's length.
+        // The guard: the call stands inside a condition that bounds the
+        // declaration's own extent by the copy's. Without it an extent past the
+        // copy reaches `mask`, which refuses the copy whole (`?`) for a
+        // declaration that names none of its pieces.
         const HOST: &str = include_str!("host.rs");
         let site = check_pre_join_mask(HOST)
             .unwrap_or_else(|why| panic!("an extent outside the copy is not guarded: {why}"));
-        let window = &HOST[site.loop_body.0..site.at];
+        let pairs = braces(&code(HOST));
+        let (open, _) = innermost(&pairs, site.at).expect("the mask call stands in a block");
+        let header = &HOST[site.loop_body.0..open];
+        let at_if = *occurrences(header, "if ").last().unwrap_or_else(|| {
+            panic!(
+                "host.rs:{}: the mask is called unconditionally: an extent outside the copy would refuse the copy's whole pair",
+                line_of(HOST, site.at)
+            )
+        });
+        let condition = &header[at_if..];
+        let (start, end) = &site.extent;
         assert!(
-            !occurrences(window, "if ").is_empty(),
-            "host.rs:{}: the mask is called unconditionally: an extent outside the copy refuses the copy's whole pair",
-            line_of(HOST, site.at)
+            mentions(condition, start) && mentions(condition, end),
+            "host.rs:{}: the guard's condition is {:?}: it must bound the declaration's own extent (`{start}`, `{end}`), not something else",
+            line_of(HOST, site.at),
+            condition.trim()
         );
         assert!(
-            !occurrences(window, "copy_len").is_empty(),
-            "host.rs:{}: the guard does not bound the extent by the copy's length (`copy_len`), so `Refused::Beyond` can void the pair for a declaration that names none of its pieces",
-            line_of(HOST, site.at)
+            condition.contains("copy_start") && condition.contains("copy_len"),
+            "host.rs:{}: the guard's condition is {:?}: it must bound the extent by the copy's end (`copy_start + copy_len`), so an extent past the copy is skipped rather than refused",
+            line_of(HOST, site.at),
+            condition.trim()
         );
     }
 
@@ -3257,6 +3272,48 @@ mod tests {
             "host.rs:{}: the mask is not keyed by the copy the declaration is on: {:?}",
             line_of(HOST, site.at),
             site.args[0]
+        );
+    }
+
+    #[test]
+    fn a_classless_declaration_counts_in_the_denominator() {
+        let _turn = fresh();
+        // A view whose class the translation could not name: `StoreClass::NONE`,
+        // bits 0. It is not covered, so `A` loses the piece — but the
+        // declaration still *named* it, and `B` is the set a journal could
+        // cover. Skipping classless declarations would shrink the denominator
+        // and raise the share, the one direction the pair must never move.
+        // One piece, `NONE` alone: 0 / 1, at the copy and at the head.
+        const SPAN: (u64, u64) = (0xc_0000, 0x1_0000);
+        mask(SPAN, 0, 0x1_0000, Class::NONE, Stage::Compute);
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, SPAN);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("0", "1")),
+            "a classless declaration names its piece and is not dword-only: {copy}"
+        );
+        assert_eq!(mask_pair(&lines[0]), Some(("0", "1")), "{}", lines[0]);
+        // And one-way: a dword declaration after it cannot take the piece back.
+        mask(SPAN, 0, 0x1_0000, Class::NONE, Stage::Compute);
+        mask(SPAN, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        let copy = copy_line(&drained(1.0), SPAN);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("0", "1")),
+            "a dword store after the classless one leaves the piece other: {copy}"
+        );
+        // The host hands the mask the declaration's own class: a caller that
+        // substituted `DWORD` for a classless declaration would print 1 / 1.
+        const HOST: &str = include_str!("host.rs");
+        let site = check_pre_join_mask(HOST).unwrap_or_else(|why| {
+            panic!("a classless declaration is not handed to the mask: {why}")
+        });
+        assert!(
+            mentions(&site.args[3], "class"),
+            "host.rs:{}: mask's fourth argument is {:?}, not the declaration's own class — substituting DWORD for a classless one would read 1 / 1",
+            line_of(HOST, site.at),
+            site.args[3]
         );
     }
 }
