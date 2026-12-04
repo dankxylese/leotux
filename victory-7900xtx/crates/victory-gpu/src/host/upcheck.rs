@@ -2204,12 +2204,15 @@ mod tests {
             "a run is a smaller piece, and the shader takes it as one"
         );
         assert_eq!(in_scope_runs((0, PIECE), &many.dirty), None, "more pending runs than MAXSPLIT: excluded whole");
-        // Four excluded runs leave five in scope — the case the dispatch
-        // ceiling (MAXSPLIT + 1) is sized for, and the boundary of V3.
+        // Four excluded *interior* runs leave five in scope — the case the
+        // dispatch ceiling (MAXSPLIT + 1) is sized for, and the boundary of
+        // V3. A run at the piece's own start leaves four: the ceiling counts
+        // in-scope runs, and a pending run touching an end collapses one.
+        let interior = [(4096, 8192), (16384, 20480), (24576, 28672), (32768, 36864)];
         assert_eq!(
-            in_scope_runs((0, PIECE), &[(0, 4096), (8192, 12288), (16384, 20480), (24576, 28672)]).map(|r| r.len()),
+            in_scope_runs((0, PIECE), &interior).map(|r| r.len()),
             Some(5),
-            "MAXSPLIT runs are allowed; five are not"
+            "four pending runs are allowed; five are not"
         );
         let a = account(vec![whole, split, many, no_card]);
         assert_eq!(a.carded, 3 * PIECE as u64 + (PIECE / 2) as u64);

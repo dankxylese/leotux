@@ -712,7 +712,25 @@ this leaves beside the type one: **a type rename is not a token rename** — the
 variants inside the enum body are bare identifiers, and only `Type::Variant` is a
 use.
 
-### 11.6 Test lines at this head
+### 11.6 The MAXSPLIT boundary, and the fixture that got it wrong
+
+GREEN at `ab301d85` failed one test, `the_look_line_accounts_for_every_byte` at
+`upcheck.rs:2209` (`left: Some(4), right: Some(5)`), on the assertion that four
+pending runs leave five in-scope runs. **The fixture was wrong; production is
+right.** `MAXSPLIT` bounds *pending* runs, and the in-scope count is
+`pending + 1` only when no pending run touches either end of the piece: the
+fixture's four runs began at offset 0, so the first excluded run was adjacent to
+the piece's start and the split was four runs, not five. The fix is the fixture
+(`upcheck.rs:2207-2210` now uses four *interior* runs:
+`(4096, 8192), (16384, 20480), (24576, 28672), (32768, 36864)`), and the
+assertion stays `Some(5)` — it was not weakened. Four runs at the ends of the
+piece leave fewer, and `MAXSPLIT + 1` remains an upper bound on the dispatch
+ceiling, never an equality.
+
+The design's own parenthetical now says so (§4.1c: "provided none of them
+touches a piece's end").
+
+### 11.7 Test lines at this head
 
 The filters are unchanged (§6). The tests moved down by the `instrument` module:
 `the_two_axes_cover_every_word_once` `:2118`, `the_look_line_accounts_for_every_byte`
@@ -724,3 +742,20 @@ The filters are unchanged (§6). The tests moved down by the `instrument` module
 `shadow.rs:1543`; `the_first_record_of_a_book_is_not_its_first_frame`
 `faultbook.rs:295`, `the_offset_comes_from_the_calibration_books` `:324`,
 `the_onset_frame_lies_in_a_book_window` `:344`.
+
+**Expected shape per module filter — measured at `ab301d85`, not guessed:**
+
+| filter | matched | run | ignored | shape |
+|---|---|---|---|---|
+| `host::upcheck::tests::the_` | 7 | 5 | 2 | `5 passed, 0 failed, 2 ignored` |
+| `shadow::relay_tests::pending_is` | 1 | 1 | 0 | `1 passed` |
+| `faultbook::book_tests::the_` | 3 | 3 | 0 | `3 passed` |
+
+The two `#[ignore]` matches under `the_` are **not** the ledger's:
+`the_tail_piece_of_an_odd_copy_is_fetched_whole` (`upcheck.rs:1561`) and
+`the_check_finds_an_undeclared_write_undone` (`:1597`) — process fixtures that
+want `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1` (the second also
+`VICTORY_FETCH_CHECK=1`) and a `--test-threads=1` process of their own, as §9's
+C1 row says. With `the_` as the filter they are *selected and skipped*, so the
+line reads `2 ignored`; a gate that expects `8 passed` there is wrong. The
+twelve filters of §6 match one test each and no ignore.
