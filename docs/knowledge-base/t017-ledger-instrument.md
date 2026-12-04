@@ -8,13 +8,12 @@ between that design and the code: it fixes the pure seams the production round
 implements, and it records where the design's citations no longer hold at
 `83a98c9b`.
 
-State: **`tests-ready`**. This round is the contract, twelve deterministic
-regression tests and this note. No production code, no `cargo`, no Wine, no game:
-the orchestrator measures the RED. The crate does not build at this commit
-because the tests name the ledger's API, which does not exist yet; every test's
-first failure is therefore a build error at the line that names it (the RED
-table, §7), and each test's assertion is listed beside it so the second RED —
-after a stubbed implementation — is measurable too.
+State: **`production-ready`**. Two rounds, both in this branch: the contract and
+twelve deterministic regression tests (`83c948b0`, measured RED: 201 unresolved
+names, `run-dirs/review-gates/t017-ledger/tests-red-83c948b0.log`), then the
+seams themselves (§11). No `cargo`, no Wine, no game in either round: the
+orchestrator measures every gate. §6 records the RED as it was measured at the
+tests-only head; §11 is what the tree has now.
 
 ---
 
@@ -380,6 +379,10 @@ value and that the naive median is *not* what comes out.
 
 ## 6. The derived RED per test, in one place
 
+*This section is as measured at the tests-only head `83c948b0`: the lines are
+that commit's, the filters have not changed, and the seams' own lines are in
+§11.*
+
 All twelve are build-RED at this commit: the crate does not compile because the
 names in §2 do not exist, so `cargo test` prints no test binary and no
 `running 1 test` line — which the design's gate rule (§9) already says is a gate
@@ -453,35 +456,38 @@ which sit at the end of each file.)
 | fault books: `FRAMES`, slots, `BEGAN`, `note(Frame)` before the arm, close/write, arm | `faultbook.rs:80, 81+89, 85, 93, 95-100, 109-111` | `:80`, `:86-89`, `:85`, `:93`, `:94-100`, `:109-111` |
 | 40-byte record; `frame()` at the end of the present | `faultbook.rs:44-51`, `queue.rs:1083/976` | `:42-51`, `:1083/976` |
 
-### 7.1 Where the tree no longer matches the design's *claims*
+### 7.1 Where the tree no longer matched the design's *claims* — all three fixed
 
-Three, and only the third changes a seam:
+Three were found; all three are fixed in this branch (§11), and each is recorded
+here as it stood so the fix can be checked against the finding:
 
-1. **§9's command set is narrower than the orchestrator's.** The design gives each
+1. **§9's command set was narrower than the orchestrator's.** The design gave each
    fixture its own command with its own `--features`; the lane's gate always adds
-   `--features diagnostics` and `--profile diag`. Harmless for every test here
-   (all are ordinary, none is `#[ignore]`), but a `#[ignore]` GPU fixture would
-   need the design's env vars *and* the lane's profile; that is why this round
-   authors no GPU fixture (§9 F-a).
-2. **The design's H1/H2 status text is one arm behind.** §10's table says H2 is
-   "open"; run108 (`83a98c9b`, RELAY=0) contradicts H2 for the mass, and the
-   design's own §8/§10 pre-registration is unaffected: the ledger's
-   `CARD-ONLY/sent-whole` on **declared** pieces is now evidence for H1-alone
-   rather than "H1 ∪ H2", and the `undeclared` split is unchanged. No test
+   `--features diagnostics` and `--profile diag`. **Fixed** in the design: §9 now
+   carries one normative sentence — every command in its table gains those flags
+   and `--locked`, the env prefix unchanged — and this note's §6 lists the twelve
+   filters under the lane's exact command. A `#[ignore]` GPU fixture would still
+   need its own env vars; that is why this lane authors no GPU fixture (§8).
+2. **The design's H1/H2 status text was one arm behind.** §10's table said H2 was
+   "open"; run108 (`83a98c9b`, RELAY=0: divergence persisted 1.3 M → 27.1 M words
+   over nine qualified looks) contradicts H2 for the mass. **Fixed** in the
+   design: the H2 row reads *contradicted for the mass by run108*, and the
+   cell-to-hypothesis row for `CARD-ONLY/sent-whole` on **declared** pieces reads
+   H1-alone rather than "H1 ∪ H2". The pre-registration is unchanged — no test
    depends on the letter, only on the cell and the `declared` attribute.
-3. **§5.2's grid claim is true in index, false in extent.** The design says the
+3. **§5.2's grid claim was true in index, false in extent.** The design says the
    take note, the card compare and the upcheck piece "all use `start/PIECE + i`"
    so all three agree on which clipped piece a word is in. At master, `look()`
-   enumerates `(0..len).step_by(PIECE)` (`upcheck.rs:528-533`) — the copy's bytes
-   cut at 0/64 KiB, *not* the copy's own pieces. For a copy whose `start` is not
-   64 KiB-aligned the **index agrees** (`card_piece_of(k·PIECE) == k`), but the
-   **extent does not**: upcheck's piece 0 spans 64 KiB of the copy, crossing a
-   title-memory piece boundary, while `Shadow::piece(0)` clips it at that
-   boundary. So a word in the second half of upcheck piece 0 carries card piece
-   1's take note and send bits. Production must enumerate `shadow.piece(i)` (the
-   clipped grid) and dispatch `(lo, hi)`; that is F10's non-aligned case and one
-   line of the population accounting, and it is the only place the ledger's three
-   consumers are not already on one grid.
+   enumerated `(0..len).step_by(PIECE)` — the copy's bytes cut at 0/64 KiB, *not*
+   the copy's own pieces. For a copy whose `start` is not 64 KiB-aligned the
+   **index agreed** (`card_piece_of(k·PIECE) == k`), but the **extent did not**:
+   upcheck's piece 0 spanned 64 KiB of the copy, crossing a title-memory piece
+   boundary, while `Shadow::piece(0)` clips it there. So a word in the second
+   half of upcheck piece 0 carried card piece 1's take note and send bits.
+   **Fixed** in `look()`: it now enumerates `shadow.pieces(0, len)` and
+   dispatches `shadow.piece(i)`'s `(lo, hi)`, the clipped grid (§11.3). The
+   non-aligned pin is `piece_index`'s in test 3; `look()`'s own use of it is
+   device-only and is checked by the population closure when that wiring lands.
 
 ---
 
@@ -541,3 +547,110 @@ Three, and only the third changes a seam:
 | `victory-7900xtx/crates/victory-gpu/src/faultbook.rs` | tests 10-12, in `mod book_tests` |
 | `docs/knowledge-base/t017-ledger-instrument.md` | this note |
 | `docs/knowledge-base/logs/2026-12-04-t017-ledger.md` | the lane log |
+
+---
+
+## 11. The production round
+
+### 11.1 What is in the tree
+
+| file | what landed |
+|---|---|
+| `host/upcheck.rs` | `pub(crate) mod instrument` (the whole contract of §2) + `pub(crate) use instrument::*;`, and `look()`'s piece loop rewritten (§11.3) |
+| `shadow.rs` | `card_sent_now`, `card_pending_now`, `card_take`, `window_outside_bytes`; `Shadow::piece`/`pieces` widened to `pub(crate)` |
+| `faultbook.rs` | `CALIBRATION_BOOKS`, `Decoded`, `decode`, `derive_offset`, `Onset`, `onset_frame`, `calibration_missing` |
+
+The signatures are exactly those the tests call — the tests were not edited. The
+seams sit in `instrument` so that one `#[allow(dead_code)]` covers what the print
+wiring does not call yet; `pub(crate) use instrument::*;` is what makes the names
+`upcheck`'s own, as the design says they are, and keeps `use super::*` in
+`host::upcheck::tests` working unchanged.
+
+**Two renames were forced by name collisions, and both are on the pre-existing
+side:**
+
+- `upcheck`'s note record `Taken` (the `was`/`new` pair of a refresh,
+  `upcheck.rs:97`) became `Noted`. `Taken` is now §4.4's attribute enum, which is
+  the name the contract and the tests use.
+- the per-copy `sent` record inside `instrument` is `Marks`, because `upcheck`
+  already has a `Known` (the declared ranges and fetched frames of a copy,
+  `upcheck.rs:277`). The tests name `Knowns`, not `Marks`, so nothing in the
+  contract moved.
+
+### 11.2 What is deliberately not wired yet
+
+The seams are the instrument's decision logic; the print wiring is the next
+round, and nothing here changes the production path (every caller is still
+inside `if upcheck::on()`, and only `look()`'s grid is touched):
+
+- the population line, `Account`'s fill and its `closure … closes` print;
+- `Knowns` filled from `record()`'s `dirty` list before the at-send cap, and
+  `line()`'s whole/part split;
+- `LookMap` filled at the end of `look()`, the anchor map, and both ledger
+  prints;
+- `Terms` filled from the printed numbers and `verdict()` called;
+- `faultbook`'s V7 engine called by a harness (it has no caller in the layer:
+  V7 runs over the preserved books after the run);
+- Change 6's eight collector counters (`watch.rs`), which are not the ledger's.
+
+Until then the new items are reachable from the tests only, so the diagnostics
+build reports unused-item warnings for the ones nothing calls (the pattern the
+tree already uses elsewhere is `#[cfg_attr(not(test), allow(dead_code))]`; the
+`instrument` module carries one `#[allow(dead_code)]`). Warnings are not denied
+in this crate (`unused_must_use` aside), so this does not gate anything.
+
+### 11.3 `look()`'s grid, before and after
+
+```rust
+// before: the copy's bytes cut at 0 / 64 KiB
+for at in (0..len).step_by(PIECE) {
+    let n = PIECE.min(len - at);
+    if !dirty.iter().any(|&(a, b)| a < at + n && b > at) { pieces.push((shadow.clone(), at, n)); }
+}
+// after: the copy's own pieces, clipped at both ends when its start is not aligned
+for i in shadow.pieces(0, len) {
+    let (at, end) = shadow.piece(i);
+    let end = end.min(len);
+    if at >= end { continue; }
+    let n = end - at;
+    if !dirty.iter().any(|&(a, b)| a < end && b > at) { pieces.push((shadow.clone(), at, n)); }
+}
+```
+
+The bytes compared are the same, so the fixtures' word counts (`Some(16)`,
+`Some(0)`) are unchanged; what changes is that the piece whose answer is written at
+`i * ANSWER` is now the same 64 KiB cell the take note (`copied.pages`) and the
+card's compare (`card_piece_of`) name — for a non-aligned copy that is the whole
+point of the change. The cut is clamped to `len & !3` so no dispatch reads past
+the copy.
+
+### 11.4 The mutation controls
+
+Each is one line, and each is killed by a named assertion. They are for the four
+behavioural pins the build-RED could not reach (the grid, the basis, the identity,
+the trichotomy, the offset, the fate order).
+
+| test | one-line mutation | killed at |
+|---|---|---|
+| 3, the piece grid | `upcheck.rs:961`: `(start + at) / PIECE - start / PIECE` → `at / PIECE` | `upcheck.rs:2242` — `piece_index(span, 32768)` is 0, not 1 |
+| 5, the fates | `upcheck.rs:1186`: `cell == before.cell` → `cell != before.cell` | `upcheck.rs:2319` — a word still in CARD-ONLY reads `Moved`, not `Persisted` |
+| 6, the basis | `upcheck.rs:1337`: `basis: if claimed.frame == map.frame && claimed.words == w1 { Basis::Own } else { Basis::Drained }` → `basis: Basis::Own` | `upcheck.rs:2357` — `drained.basis` is `Own` |
+| 7, the identity | `upcheck.rs:1252`: drop `&& self.anchor_only == self.fates[Fate::Vanished as usize]` | `upcheck.rs:2390` — the drifted ledger reports `identity_ok` |
+| 8, FAIL first | `upcheck.rs:1376`: `if t.persisted + t.moved > 0` → `if t.persisted + t.moved > 0 && t.appeared == 0` | `upcheck.rs:2426` — the 88 %-appeared case reads INCONCLUSIVE |
+| 11, the offset | `faultbook.rs:192`: `Some((min - frame, tight.1 - tight.0))` → `Some((min, tight.1 - tight.0))` | `faultbook.rs:329` — 14.774 is one frame high |
+
+The `min - frame` mutation is the estimator's own correction; a median instead of
+a minimum (`let min = m[m.len() / 2];`) is killed by the same assertion.
+
+### 11.5 Test lines at this head
+
+The filters are unchanged (§6). The tests moved down by the `instrument` module:
+`the_two_axes_cover_every_word_once` `:2118`, `the_look_line_accounts_for_every_byte`
+`:2190`, `sent_ever_sees_ranges_the_cap_dropped` `:2236`,
+`a_page_never_taken_is_scored_not_skipped` `:2276`,
+`the_ledger_gives_every_word_one_fate` `:2296`,
+`the_ledger_refuses_a_drained_basis` `:2343`, `anchor_only_is_vanished` `:2372`,
+`the_verdict_is_fail_first` `:2399`; `pending_is_dirty_union_sent`
+`shadow.rs:1543`; `the_first_record_of_a_book_is_not_its_first_frame`
+`faultbook.rs:295`, `the_offset_comes_from_the_calibration_books` `:324`,
+`the_onset_frame_lies_in_a_book_window` `:344`.

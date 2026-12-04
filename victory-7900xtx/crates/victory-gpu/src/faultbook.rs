@@ -7,6 +7,7 @@
 //! performance counter, two words, thread, what.
 #![cfg(feature = "diagnostics")]
 
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -110,6 +111,133 @@ pub(crate) fn frame() {
         LEFT.store(FRAMES, Relaxed);
         ON.store(true, Relaxed);
     }
+}
+
+/// The calibration books V7 derives the arm's clock from (design §7): run102's
+/// first eight slots, the only books whose `m` is tight (30 fps, one frame is
+/// 0.033 s). The onset slots are the coverage, not the measurement.
+pub(crate) const CALIBRATION_BOOKS: usize = 8;
+
+/// One preserved book, decoded: its slot, how many whole records it holds, and
+/// the frame numbers of its `What::Frame` records in file order.
+pub(crate) struct Decoded {
+    pub slot: u64,
+    pub records: usize,
+    pub frames: Vec<u64>,
+}
+
+impl Decoded {
+    pub(crate) fn first(&self) -> Option<u64> {
+        self.frames.first().copied()
+    }
+
+    pub(crate) fn last(&self) -> Option<u64> {
+        self.frames.last().copied()
+    }
+}
+
+/// Decodes `bytes` as the book of `slot` (design §7): 40-byte records
+/// ([`Record`]), the frame number in the `a` word of each `What::Frame` record.
+///
+/// **The first *record* of a book is not a `Frame`**: the watch thread's
+/// `Known`/`Fault` notes of the same frame take the lock first, so a decoder
+/// that reads record 0 calls every book frame 0. A trailing partial record is
+/// not a record; a book with no `Frame` record is no book at all (`None`),
+/// never frame 0.
+pub(crate) fn decode(slot: u64, bytes: &[u8]) -> Option<Decoded> {
+    let size = size_of::<Record>();
+    let records = bytes.len() / size;
+    if records == 0 {
+        return None;
+    }
+    let mut frames = Vec::new();
+    for i in 0..records {
+        let at = i * size;
+        let what = u32::from_le_bytes([bytes[at + 36], bytes[at + 37], bytes[at + 38], bytes[at + 39]]);
+        if what != What::Frame as u32 {
+            continue;
+        }
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&bytes[at + 8..at + 16]);
+        frames.push(u64::from_le_bytes(a));
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    Some(Decoded { slot, records, frames })
+}
+
+/// The offset the calibration books measure, and their spread (design §7):
+/// `mₙ = trace time of book n's first Frame − its slot`, `offset = min(m) −
+/// one frame` (the book's arming frame is dropped, §7's `note`-before-arm), and
+/// the spread over the books within one frame of the minimum.
+///
+/// `trace` holds each book's first-frame trace time, in the books' order.
+/// `None` unless there are the eight calibration books and one trace time each:
+/// V7 says INCONCLUSIVE and names the missing slot rather than deriving a
+/// looser offset.
+pub(crate) fn derive_offset(books: &[Decoded], trace: &[f64], frame: f64) -> Option<(f64, f64)> {
+    if books.len() < CALIBRATION_BOOKS || trace.len() != books.len() {
+        return None;
+    }
+    let mut m: Vec<f64> = books.iter().zip(trace).map(|(b, &t)| t - b.slot as f64).collect();
+    m.sort_by(f64::total_cmp);
+    let min = *m.first()?;
+    if !min.is_finite() {
+        return None;
+    }
+    let tight = m.iter().copied().filter(|&v| v - min <= frame).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+        (lo.min(v), hi.max(v))
+    });
+    Some((min - frame, tight.1 - tight.0))
+}
+
+/// Where the run's own onset frame lies, over the preserved books (V7(iii)).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Onset {
+    /// Inside this book's recorded `[first, last]` range.
+    Covered { book: usize },
+    /// The one frame between two adjacent books: the tiling's arming frame,
+    /// which is uncovered, and coverage is INCONCLUSIVE — not a silent pass.
+    ArmingFrame,
+    /// Outside every recorded range.
+    Uncovered,
+}
+
+/// V7(iii): containment in a book's **recorded** range, never slot
+/// arithmetic. The recorded last frame is what counts — book 12 of §14.1 arms
+/// at 6835 and records 6836-6859, so `arm + 40` would claim frames the run
+/// never reached.
+pub(crate) fn onset_frame(onset: u64, books: &[Decoded]) -> Onset {
+    let mut ranges: Vec<(usize, u64, u64)> = books
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| Some((i, b.first()?, b.last()?)))
+        .collect();
+    ranges.sort_by_key(|&(_, first, _)| first);
+    for &(book, first, last) in &ranges {
+        if first <= onset && onset <= last {
+            return Onset::Covered { book };
+        }
+    }
+    for w in ranges.windows(2) {
+        let (_, _, last) = w[0];
+        let (_, first, _) = w[1];
+        if onset > last && onset < first {
+            return Onset::ArmingFrame;
+        }
+    }
+    Onset::Uncovered
+}
+
+/// V7's other half: which calibration slot has no book. `None` when all eight
+/// are there; otherwise the first missing one, named rather than falling back
+/// to whatever books exist.
+pub(crate) fn calibration_missing(books: &[Decoded], slots: &[u64]) -> Option<u64> {
+    if books.len() >= CALIBRATION_BOOKS {
+        return None;
+    }
+    slots.get(books.len()).copied()
 }
 
 #[cfg(test)]
