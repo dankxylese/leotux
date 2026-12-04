@@ -8591,8 +8591,13 @@ pub(crate) enum Gate {
     /// The tail: the last look opened nothing, and `came_back` found no
     /// mapping change to wait for either.
     Tail = 0,
-    /// A give-back of the open was refused and `open_every_view` could not open
-    /// every view of the page.
+    /// A give-back the guards asked for was refused, and the page could not be
+    /// made writable another way: `open_every_view` could not open every view of
+    /// a copy's block whose open was refused, or — with `VICTORY_GUARD_BATCH` —
+    /// the one-block give-back of a block a batch's span covered was refused
+    /// ([`covered_fault`]'s `Cover::Refused`), which has no other view to open
+    /// and is declined here rather than fallen through to the paths that would
+    /// charge the write to a copy.
     EveryViewRefused = 1,
     /// The `desynced` fallback's all-view open could not open every view.
     FallbackRefused = 2,
@@ -16004,6 +16009,11 @@ mod tests {
     /// The state this reads is set here and cleared at the end
     /// ([`forget_guard_state`]): the blocks are the low ones, which no view of
     /// the suite is mapped at.
+    ///
+    /// Each refusal is shown with the state it names alone — an `absent` block,
+    /// a `foreign` one, a claim, and a `held` one with nothing absent beside it
+    /// — so no case rests on another clause of the same test happening to
+    /// refuse first.
     #[test]
     fn batch_a_span_never_reaches_over_a_hole_or_anothers_memory() {
         let _seams = seams::armed();
@@ -16045,6 +16055,14 @@ mod tests {
         assert!(!span_callable(&plan_runs, &g, 0, 17), "a span over another asking's claim");
         g.protecting.remove(&1);
         assert!(span_callable(&plan_runs, &g, 0, 17), "and it is a span again when the claim is gone");
+
+        // (A placeholder's block is refused on its own too, with nothing of it
+        // absent: `held` is consulted, not left to the invariant that a `held`
+        // block is an `absent` one as well.)
+        g.held.insert(9);
+        assert!(!span_callable(&plan_runs, &g, 0, 17), "a span over a block that is only held");
+        g.held.remove(9);
+        assert!(span_callable(&plan_runs, &g, 0, 17), "and a span again once it is not");
         drop(g);
         forget_guard_state(0, 17);
     }
@@ -16097,6 +16115,63 @@ mod tests {
                 "still a copy's, and nothing of the batch's over it"
             );
         }
+    }
+
+    /// A block the guards hold as a placeholder's — `held` **alone**, with
+    /// nothing of it `absent`, `foreign` or claimed — is no span's: the span is
+    /// refused, and both ranges of the plan are protected by their own calls,
+    /// as they are with the switch off.
+    ///
+    /// The block is one of the gap's, which the whole-view guard left a copy's
+    /// (clean, read-only), and the `held` note is set on it alone: the fixture is
+    /// the guard's own state and not a survey's answer, because no path today
+    /// clears `absent` while leaving `held` — the clause is consulted
+    /// explicitly (`span_callable`) so that the rule does not rest on that
+    /// invariant, and this is the clause read on its own. The state is cleared
+    /// with the view ([`Views`], [`forget_guard_state`]).
+    #[test]
+    fn batch_a_held_block_alone_is_no_span_and_both_ranges_keep_their_calls() {
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BATCH_BLOCKS * BLOCK);
+        let _views = Views::take(section, &[(view, BATCH_BLOCKS * BLOCK)]);
+        batch_guard_whole(view);
+        let first = view / BLOCK;
+        let held = first + 4;
+        {
+            let mut g = Guards::lock(shard_of(held));
+            g.held.insert(held);
+        }
+        seams::arm_guard_batch(true);
+        batch_written_into(view, &[0, 16]);
+        let _ = seams::take_calls();
+        assert_eq!(
+            guard(view, view + BATCH_BLOCKS * BLOCK).map(|pages| pages.len()),
+            Some(2),
+            "the two blocks written"
+        );
+        assert!(
+            guarded(held, |g| g.held.contains(held)
+                && !g.absent.contains(held)
+                && !g.foreign.contains(&held)
+                && !g.protecting.contains_key(&held)),
+            "the premise: the block is held and nothing else"
+        );
+        assert_eq!(
+            batch_offsets(view, &seams::take_calls()),
+            vec![(0, 1), (16, 17)],
+            "the span over 0..17 refused: one call a range, not one over the span"
+        );
+        assert_eq!(batch_covered(view), Vec::<usize>::new(), "nothing passed over, so nothing is the batch's");
+        // (Both ranges are watched as they were before the asking: the refused
+        // span cost them neither a call nor a bit.)
+        for &range in &[first, first + 16] {
+            assert_eq!(protection_of(range * BLOCK), PAGE_READONLY, "the range's block {range:#x} is read-only");
+            assert!(
+                guarded(range, |g| g.protected.contains(range) && g.clean.contains(range)),
+                "and still a copy's: its own call protected it"
+            );
+        }
+        assert_eq!(protection_of(held * BLOCK), PAGE_READONLY, "the held block is the copy's it was, untouched");
     }
 
     /// A covered block Windows would not give back is **declined** by the handler,
