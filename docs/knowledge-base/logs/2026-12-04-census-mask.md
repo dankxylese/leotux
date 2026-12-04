@@ -291,8 +291,9 @@ of two, and `0 / 1` is one declared-but-other piece.
   state constants, the docs (`production-ready`).
 - `5d9a252e` — this log's production section, the mutation list and the
   unpinned list (green: 24 passed, measured by the orchestrator).
-- `48694902` — tests g–i, their section, and mutation rows #10–#12
-  (`tests-ready`, expected 27).
+- `9a7b2aea` — tests g–i, their section, and mutation rows #10–#12
+  (`tests-ready`, expected 27); the commit after it corrects this line's own
+  hash, which an amend had changed.
 
 ## Open questions carried
 
