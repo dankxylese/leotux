@@ -59,9 +59,10 @@ Commits, pushed to `origin`:
   ahead of it. The tree is what this log describes; re-splitting the commit would
   mean a force-push, which this lane will not do without the owner's word.
 - `b803fff0` — tests: the anchor→confirm send epoch (the second verdict's F1) and
-  the span grid's clip and crossing (F3). **GREEN at that head, not a build RED**:
-  no API was missing; the two fixtures assert behaviour the production round
-  already has, and their RED is the mutation table's (§3, rows 16-20).
+  the span grid's clip and crossing (F3). **Not a build RED**: no API was missing;
+  the two fixtures assert behaviour the production round already has, so they are
+  expected GREEN at that head, and their RED is the mutation table's (§3, rows
+  16-20).
 - the docs commit after it — this entry, §7, and the corrected call-site sentence
   (§4, §6 B).
 
@@ -584,9 +585,9 @@ A second independent verdict at `eb462590` returned **PASS WITH NOTES** with two
 substantive findings — both gaps in what the tests pin, not in what the code does
 — and one cosmetic. This round adds two tests and corrects one sentence; **no
 production code changed**, because the code was already right. The two fixtures
-are therefore **GREEN at the amended head**, not a build RED: their RED is the
-mutation table's (§3, rows 16-20), which is the form a coverage test's failure
-takes.
+are therefore **expected GREEN at the amended head**, not a build RED: their RED
+is the mutation table's (§3, rows 16-20), which is the form a coverage test's
+failure takes.
 
 ### G — the anchor→confirm epoch had no fixture (F1)
 
@@ -632,6 +633,7 @@ last word of piece 0 and first word of piece 1 meet across `0x1_0001_0000`
 (`0x10000fffc+8B 2w 2pc`). Rows 19-20 of §3 are the mutations that now die.
 
 The module now holds **41 `#[test]`s**, 11 of them `#[ignore]`d: 30 ordinary. The
-focused gate is 30 passed / 0 failed / 11 ignored; the prefixed full serial is
-635 + 9 = 644 passed / 2 failed / 43 ignored, the two the established
-descriptor-exposure pair.
+focused gate expected is 30 passed / 0 failed / 11 ignored; the prefixed full
+serial 635 + 9 = 644 passed / 2 failed / 43 ignored, the two the established
+descriptor-exposure pair. Both figures are the arithmetic of the suite, not a
+measurement — the orchestrator runs them.
