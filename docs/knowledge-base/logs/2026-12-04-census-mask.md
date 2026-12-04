@@ -6,10 +6,14 @@ Branch `leotux-census-mask`, worktree `worktrees/census-mask`, from `a607ce8d`
 no `host.rs`, no `draw.rs`, no translator, no `TODO.md`, no `strategy.md`, no
 `closed-paths.md`.
 
-Lane state: **`tests-ready`**. The state machine is `todo!()`
-(`cardcensus.rs:537`), the printer and the cap are real, and the six tests are
-RED by construction. No `cargo`, no `rustc`, no test binary, no game, no
-systemd unit was run: the orchestrator compiles and runs every gate.
+Lane state: **`production-ready`**. The RED was measured at `ce368f42`
+(orchestrator: **18 passed, 6 failed**, the six new tests panicking at
+`cardcensus.rs:537` `todo!("the per-copy piece mask: the production round")`;
+log `run-dirs/review-gates/census-mask/red-ce368f42.log`). The state machine,
+the allocation and the three refusals landed in the round after it; expected at
+this head is **24 passed, 0 failed, 0 ignored**. No `cargo`, no `rustc`, no test
+binary, no game, no systemd unit was run: the orchestrator compiles and runs
+every gate.
 
 ## Why this pair, and what it replaces
 
@@ -68,14 +72,18 @@ still pass because the insertion is upstream of their anchors.
 
 ### The mask, and its bound
 
-`Mask` (`cardcensus.rs:303`) holds two bits a piece, packed four to a byte —
-`len.div_ceil(64 KiB)` cells, allocated once per copy by the first declaration
-that touches it, empty otherwise (`bits: Vec<u8>`).
+`Mask` holds two bits a piece, packed four to a byte, one cell per piece of the
+**copy's own grid** — the bytes cut at multiples of 64 KiB of title memory and
+clipped to the copy, so piece 0 holds offset 0 whatever the copy's alignment.
+That is `host::upcheck::piece_index`'s arithmetic and `shadow::pieces_of`'s
+count, not `len / 64 KiB`: for a copy that does not begin on a boundary those
+differ at the first and last pieces (T017 F10). `pieces_of(span)` is the same
+expression, and `mask()` indexes the same grid.
 
 | | value |
 |---|---|
 | per piece | 2 bits |
-| per copy | `ceil(len / 64 KiB) / 4` bytes |
+| per copy | `ceil(pieces / 4)` bytes, `pieces` = the clipped grid's count |
 | gate key, run109 (2 784 pieces) | **696 B** |
 | observed copies (under ~1 000 pieces) | ≤ 250 B |
 | cap (`MASK_PIECES`) | **8 192 pieces** = 2 KiB of mask, a 512 MiB copy |
@@ -89,34 +97,48 @@ dword-only ? / 9000 declared (mask refused: copy 9000 pieces over the 8192-piece
 ```
 
 `N` is the copy's piece count — the most it could have declared — not a share
-over bytes nothing measured, and the refusal is named rather than guessed. Two
-refusal reasons exist: `Refused::Cap` (above) and `Refused::Beyond` (a
-declaration whose extent is not inside the copy, which would index a grid that
-is not the copy's; that path is production's, and is pinned by no test this
-round beyond the type existing).
+over bytes nothing measured, and the refusal is named rather than guessed.
+Three refusal reasons exist, all fail-closed and all printed:
+`Refused::Cap` (above), `Refused::Beyond` (a declaration whose extent is not
+inside the copy, or a reversed one — it would index a grid that is not the
+copy's), and `Refused::Alloc` (the `try_reserve_exact` itself failed; the mask
+is refused, not retried, and the pair is a printed `?`). The first refusal a
+copy takes stands for the tick.
 
-### The entry point
+### The entry point and the transition
 
 ```rust
 pub(crate) fn mask(span: (u64, u64), from: u64, to: u64, class: StoreClass, stage: Stage)
 ```
 
-`from`/`to` are byte offsets from the copy's start; `to <= from` touches
-nothing. It is a **separate call from `declaration()`**, deliberately: T008b's
-test `the_pre_join_side_is_declared_before_the_join` pins `declaration` at four
+`from`/`to` are byte offsets from the copy's start. It is a **separate call
+from `declaration()`**, deliberately: T008b's test
+`the_pre_join_side_is_declared_before_the_join` pins `declaration` at four
 arguments and §"must not change the T008b tests' expectations" holds, so the
 extent arrives on a second call rather than in a changed signature. In
 production the two are made side by side, once per declaration before the join
 (extents are only knowable there — after the join the plan has merged them).
 
-`mask()` is `todo!()` at this head: this round is the tests, the printer and the
-bound, not the state machine.
+The state machine, in full:
+
+| state before | `wanted` = dword-only | `wanted` = other |
+|---|---|---|
+| undeclared | dword-only, `declared += 1`, `dword_only += 1` | other, `declared += 1` |
+| dword-only | unchanged | other, `dword_only -= 1` |
+| other | unchanged (final) | unchanged (final) |
+
+`wanted` is dword-only iff `class.covered()` (exactly `StoreClass::DWORD`) and
+`stage != Stage::Unknown` — the same pair of conditions `why()` requires before
+it will call a piece covered, so the mask can never be more optimistic than the
+gate it feeds. Nothing moves a piece back: a later dword declaration cannot
+re-declare a piece another declaration already made other, which is the whole
+reason the pair is the safe share. `to == from` touches no piece.
 
 ## The six tests
 
-All in `cardcensus::tests`, and each fails at its own first `mask(...)` call —
-the panic is `todo!("the per-copy piece mask: the production round")` at
-`cardcensus.rs:537`, and rustc reports the caller's line:
+All in `cardcensus::tests`. At `ce368f42` each failed at its own first
+`mask(...)` call — the panic was `todo!("the per-copy piece mask: the production
+round")` at `cardcensus.rs:537`, and rustc reported the caller's line:
 
 | # | test (`cardcensus::tests::…`) | first call | what it pins |
 |---|---|---|---|
@@ -127,13 +149,12 @@ the panic is `todo!("the per-copy piece mask: the production round")` at
 | e | `the_copy_line_prints_the_pair_and_the_head_aggregates_it` | `:2533` | two copies at `drained(3.0)` → copies `1 / 2` and `2 / 2`, head `3 / 4`; **not** divided by frames |
 | f | `a_copy_above_the_mask_cap_prints_the_named_unknown` | `:2558` | 8 193-piece copy → `dword-only ? / 8193 declared (mask refused: copy 8193 pieces over the 8192-piece cap)`, no `dword-only 0`, head `?` with `(mask refused on 1 copy)` |
 
-Predicted shapes, per test, at this head: **1 failed, 0 passed** each; the whole
-module **18 passed, 6 failed, 0 ignored** (24 tests; the 18 pre-existing are
-untouched by an assertion-breaking change — the printer only appends a group,
-and every existing assertion on these lines is `contains` or an anchor that
-sits after the insertion point). At `todo!()` the failure message is the panic,
-not an assertion, so the numbers in (a)-(f) are unverified until production —
-this round pins *what* they must be, not that they already are.
+Measured shapes at `ce368f42`: **1 failed, 0 passed** each; the whole module
+**18 passed, 6 failed, 0 ignored** (24 tests). The eighteen were expected to
+survive untouched and did — the printer only appends a group, and every
+existing assertion on these lines is `contains` or an anchor that sits after
+the insertion point. Each of the six now has to go green on the numbers in the
+table; the RED proved the names, not the numbers.
 
 ## The exact focused gate
 
@@ -144,27 +165,83 @@ cargo test -p victory-gpu --lib cardcensus --features diagnostics \
 
 from a shell whose cwd is `victory-7900xtx/` (the pinned 1.98.1 toolchain puts
 the Windows std in scope there; see `2026-12-03-t008b-cardcensus.md`). Expected
-at this head: **18 passed, 6 failed**, the six names above.
+at this head: **24 passed, 0 failed, 0 ignored**.
 
 `rustfmt --check --edition 2024` on the file reports the same 8 diffs master
 does (all pre-existing, in the T008b/T008c test block); this lane adds none, in
 either direction. Under the pinned 1.98.1 rustfmt and the default one.
 
-## The production commits, planned
+## The production round
 
-1. **`census-mask: the mask's state machine`** — `mask()` real: the grid from
-   `span`, lazy `bits` sized `pieces_of(span)`, the two refusals, and the
-   one-way transitions with the two counters moved as states change. No printer
-   change (it is already the shape the tests pin). GREEN for all six; 18
-   pre-existing unchanged.
-2. **`census-mask: the log names the numbers`** — this log's measured section
-   filled from the orchestrator's run.
-3. *(separate lane, needs a `host.rs` hunk)* **`host: the declaration's extent
-   reaches the census`** — the pre-join call site passes `from`/`to` of the
-   declaration's extent beside `declaration()`. Not taken here: `host.rs` is
-   T008c/T008d's file, and this round may not touch it. Until it lands, the
-   pair prints `0 / 0` in a live run — the instrument exists, the extents do
-   not reach it.
+`mask()` is real at this head. What landed, against the four points of the
+brief:
+
+1. **The grid** from the span, in `pieces_of(span)` — the compare's cut, clipped
+   to the copy, `piece_index`'s arithmetic — two bits a piece, allocated by the
+   first declaration that touches the copy, `MASK_PIECES = 8192` with the
+   refusals named (`Cap`, `Beyond`, `Alloc`). Allocation is
+   `try_reserve_exact` + `resize`, so a failure is a printed `?`, not a panic.
+2. **The one-way transitions**, per the table above; the two counters move with
+   the state, so no popcount is needed and `declared` counts a piece once.
+3. **The printer** unchanged from the tests round: copy line between marks and
+   stages, head aggregate, `?` plus `(mask refused on N copies)`, never divided
+   by frames.
+4. Nothing else touched — `covered`, `why()`, the partition, the drain contract,
+   the pre-join group and every existing assertion are as they were.
+
+**A live run prints `0 / 0` until the host passes the extent.** `mask()` has no
+caller: `host.rs` is T008c/T008d's file and this lane takes no hunk in it, so
+the pair is `0 / 0` on every copy of a real run — the instrument exists, the
+declarations' `from`/`to` do not reach it. The mask's first real numbers come
+after the separate wiring lane adds `cardcensus::mask(span, from, to, class,
+stage)` beside `declaration()` in the pre-join loop. Read the pair as
+"unwired", not as "no dword-only pieces", until then.
+
+### The mutations to run (one at a time, expected GREEN first)
+
+| # | mutation (`cardcensus.rs`) | killed by |
+|---|---|---|
+| 1 | `pieces > MASK_PIECES as u64` → `false` (never refuse the cap) | `a_copy_above_the_mask_cap_prints_the_named_unknown` — allocates, prints `1 / 8193` |
+| 2 | the `state == DWORD_ONLY && wanted == OTHER` arm dropped (a dword piece is never cleared) | `a_typed_declaration_clears_the_dword_piece_it_touches` — reads `1 / 1` |
+| 3 | the `if state == OTHER { continue }` guard dropped (an other piece can be re-declared) | `a_dword_after_a_typed_declaration_still_leaves_the_piece_other` — `TYPED_FIRST` reads `1 / 2` |
+| 4 | `declared += 1` moved out of the undeclared branch (once per piece *visit*) | `two_dword_declarations_over_an_overlapping_piece_count_it_once` — reads `3 / 4` |
+| 5 | `last = (start + to - 1) / PIECE` → `(start + to) / PIECE` | `a_dword_declaration_over_a_copy_gives_dword_only_equal_to_declared` — the short piece's neighbour is read, `3 / 3` |
+| 6 | `first = (start + from) / PIECE - base` → `0` (every declaration starts at the copy) | `the_copy_line_prints_the_pair_and_the_head_aggregates_it` — `FIRST` reads `0 / 1` |
+| 7 | the copy printer's `printed()` run through `shown()` (divided by `frames`) | `the_copy_line_prints_the_pair_and_the_head_aggregates_it` — `FIRST` reads `0 / 1` and the head `1 / 1` at 3 frames |
+| 8 | the head's `mask_refused > 0` branch → `false` | `a_copy_above_the_mask_cap_prints_the_named_unknown` — the head reads `0 / 0` instead of `? / 8193` |
+| 9 | the pair's `{mask_text}` moved after `stages` | `a_dword_declaration_over_a_copy_gives_dword_only_equal_to_declared` — the placement assertion |
+
+#2 and #4 are the two halves of "a share, not a count of declarations": one
+stops a piece from escaping a later non-dword declaration, the other stops a
+piece being counted once per declaration that touches it. Either alone leaves
+`A / B` readable as a number and wrong as the gate's share.
+
+### Unpinned, and named as such
+
+- **The `Stage::Unknown` veto is not pinned by any of the six.** A mutation
+  dropping `&& stage != Stage::Unknown` survives the whole module today. It is
+  the same veto `why()` applies and the brief asks for it, so the code has it,
+  but no test reads it: the seventh test should be *a dword declaration through
+  an unknown stage leaves the piece other* (`0 / 1` over one piece). It was not
+  added in this round because the orchestrator's expected count is 24 and the
+  RED was measured against exactly six new names.
+- **The clipped grid is not pinned** either: every test span starts on a 64 KiB
+  boundary, where the clipped grid and `at / 64 KiB` agree. A test on a
+  non-aligned copy (`start = PIECE - 1`, `len = 2` → two pieces) would pin it —
+  that is the F10 shape, and the seventh/eighth tests' natural home.
+- **`Refused::Beyond` and `Refused::Alloc`** have no test; both are reachable
+  only by a caller bug or by OOM, and both print a named `?`. Deliberate: a
+  fixture for OOM is not worth a test, and `Beyond`'s print is one line.
+
+## The commits
+
+- `7d57e151` — the pair, the printer, the cap, the six tests (state machine
+  `todo!()`, `tests-ready`).
+- `ce368f42` — the lane log (RED measured by the orchestrator at this head).
+- `3a9b9471` — this round: `mask()` and `pieces_of` real, `Refused::Alloc`, the
+  state constants, the docs (`production-ready`).
+- the commit after it — this log's production section, the mutation list and
+  the unpinned list.
 
 ## Open questions carried
 
@@ -175,7 +252,7 @@ either direction. Under the pinned 1.98.1 rustfmt and the default one.
 - **Unknown-stage dwords count against the piece**, matching `why()`'s veto.
   That is the conservative direction and the one the journal would need; if the
   gate ever wants dword-share-with-unknown-stage separately, it is a second
-  mask, not a change to this one.
+  mask, not a change to this one — and it needs the test named above first.
 - **The declaration's extent must be exact** for the pair to be exact: a
   caller that clamps or rounds it moves pieces between `A` and `B`, and the
   mask cannot tell. The wiring commit's test should pin `to - from` against the
