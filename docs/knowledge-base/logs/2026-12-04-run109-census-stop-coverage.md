@@ -74,10 +74,15 @@ of the gap, but does not settle it.
 ## Two gate-term defects this run exposed (T008d follow-ups)
 
 - **`P/T` is structurally zero.** `T` is the last-30 median of CARD_STATS
-  "pieces compared on the card"; the run has 17 samples, 7 nonzero (the world
-  phase), so the median is 0 and the term fails regardless of the game. run106
+  "pieces compared on the card"; the run has 17 samples, 10 of them the menu's
+  zeros, so the median is 0 and the term fails regardless of the game. The seven
+  world values are 4,938-47,495 pieces compared on the card. run106
   has the same shape (9/17 nonzero). The term needs a population scoped to the
   world phase (or a nonzero-median rule), not the whole run.
+- **Coverage is not flat.** The 31 census prints' `journal-covered` run
+  4.8 % -> 1.0 % -> ... -> 0.0 % (max 4.8 %), so the share falls as the scene
+  fills — evidence that the join is meeting more unclassified declarations,
+  not a uniform cache failure.
 - **`M` is implausible.** 33-74 M marks a frame against a P/4 bar of ~11 k; at
   that scale the marks ceiling is not a usable bound. Check the site ×
   invocation arithmetic before anyone reads M as a verdict.
