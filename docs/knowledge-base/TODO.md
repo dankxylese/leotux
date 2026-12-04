@@ -867,12 +867,18 @@ trusted while one region stayed read-only (`regions_of`'s `all && any`,
 trigger; coalescing is ruled out (crash 13 s into the OFF phase) and
 remap/despawn are ruled out by the mapping log.
 
-Fix (lane `leotux-t043-guard-giveback`): (1) the give-back must prove the page
-before it clears the record (default on, fail-closed); (2) a switch-gated tail
-door for Δ-without-record (default off) that opens the owned read-only block
-through the existing all-view open; (3) a per-region print in the terminal
-record. Confirming run `run111-t043-guard` with the fault book at 96-118 s, and
-the control `run112-t043-control` with off-lock and coalescing both off.
+Fix **merged at `2e7cc13e`** (lane `leotux-t043-guard-giveback`, four verdicts
+clean): (1) the give-back must prove the page before it clears the record, at
+four sites — `apply_runs`, `open_fault`, the all-view open, and the off-lock
+rescue (which the triage named as the likely trigger) — default on, fail-closed;
+(2) `VICTORY_GUARD_DELTA_DOOR` (default off) opens the owned read-only block
+through the existing all-view open and **re-checks `writable(at)` after it**, the
+one resume path that did not; (3) `regions_at=` in the terminal record gives the
+per-region `base+size/protect/allocation`. 8 tests pin the four sites, the door's
+two sides and the record; gates 8/0 focused, merged-master 660/2/43. The door
+stays off until the confirming run. Confirming run `run111-t043-guard` (candidate
+`2e7cc13e`, fault book at 96-118 s, door off) and the control
+`run112-t043-control` (off-lock and coalescing both off).
 
 Evidence: `run110-protect-coalesce.log:209-240`, `trace:15425`, the two triage
 reports of 2026-12-04.
