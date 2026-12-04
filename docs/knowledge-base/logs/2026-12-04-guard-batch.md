@@ -284,6 +284,29 @@ Cosmetics, also here: `Marks` gained `covered` (both record lines print it), the
 is hoisted out of the per-span loop (spans and ranges are both in address order), and the
 stray blank line and drifted line numbers in this file are corrected.
 
+## Gate failure at 527f81e8: the span rule was one run too tight
+
+**8 passed, 7 failed** — the batch stopped forming at all, every failing assertion showing
+per-range calls where a span was expected. `span_callable` demanded that every block of a span
+lie in **one** surveyed run, but the survey is taken over the plan's *runs*
+(`runs.iter().map(|&(from, to)| survey(from, to))`), not over the blocks between them: the gap
+between two runs has no run at all, so every span over a gap was refused — including the two
+blocked tests that need a span to be attempted at all.
+
+The rule is membership now, in two shapes, because a gap comes in two. Blocks inside a
+surveyed run are view memory the survey looked at. Blocks *between* two of the plan's runs
+were never surveyed, and are passable only where they are a copy's already (`clean` **and**
+`protected`) — a hole, a placeholder with nothing in it and another's memory are none of
+those, so no span reaches over one. `absent`/`held` are consulted explicitly now rather than
+left to the invariant that an absent block is never clean; the claim, alias, left-alone and
+guard-record exclusions are unchanged. The over-tight variant is itself a control (row 9b
+below), so this cannot regress quietly.
+
+The hole test was rebuilt for the rule: three shapes — a hole between two runs (no span), two
+views mapped side by side (a join, which is what the one-run rule wrongly refused), and the
+plan's-runs gap (passable as a copy's; refused once a block of it is absent or foreign, or
+another asking's claim) — with the state it sets cleared by `forget_guard_state`.
+
 ## Mutations, one per behavioural test (after GREEN; each must kill exactly its test)
 
 Line numbers are this head's `crates/victory-gpu/src/watch.rs` (tests at 15524-16120).
@@ -291,58 +314,24 @@ Apply one at a time, run `batch_`, revert.
 
 | # | line | the one-line change | must kill |
 | --- | --- | --- | --- |
-| 1 | 5618 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
-| 2 | 5618 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
-| 3 | 8142 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
-| 4 | 6021 | in the note, drop `PROTECTED.set(block)` from the covered branch | `batch_fault_on_a_covered_block_is_foreign` (`PROTECTED.any(block)` false) |
-| 4b | 6022 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(block)` false) |
+| 1 | 5630 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
+| 2 | 5630 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
+| 3 | 8154 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
+| 4 | 6033 | in the note, drop `PROTECTED.set(block)` from the covered branch | `batch_fault_on_a_covered_block_is_foreign` (`PROTECTED.any(block)` false) |
+| 4b | 6034 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(block)` false) |
 | 5 | 5547 | in `batch_allowed`, `spent + calls > cap` → `false` (the frame's comparison ignored) | `batch_the_frame_allowance_stops_after_its_calls` (the second asking batches) |
-| 6 | 5501 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (it reads the switch, not a seam: 5 calls become 1) |
-| 7 | 8138 | in `covered_fault`, drop `|| g.protected.contains(block)` | `batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on` (the block is opened and charged to nothing) |
-| 8 | 5598 | in `span_callable`, `!g.protecting.contains_key(&block)` → `true` | `batch_a_span_never_reaches_over_a_hole_or_anothers_memory` (a span over another asking's claim is taken) |
-| 9 | 5596 | in `span_callable`, the view-run test (`views.get(view)…`) → `true` | `batch_a_span_never_reaches_over_a_hole_or_anothers_memory` (a span across the hole is taken) |
-| 10 | 5967 | drop the retry pass (a refused span's ranges are not re-protected) | `batch_a_refused_span_keeps_its_ranges` (both ranges lose `PAGE_READONLY`) |
-| 11 | 8244 | the `Cover::Refused` arm → `Cover::Given` (fall through to the store) | `batch_a_covered_blocks_refused_give_back_is_a_decline` |
-| — | 5715 | `apply_runs`' empty-plan `return` → `if false` | **retired: no test can kill it.** It is a fast path, not a behaviour — with an empty plan `surveyed`/`pieces`/`spans` are empty, `if !plan.is_empty()` is false and `cover_here` with nothing `viewed` makes no call, so the mutation changes nothing observable. `batch_of_nothing_protects_nothing` stays as the regression pin the brief asked for, not as evidence of a guard. |
+| 6 | 5501 | in `guard_batch`, the cached `crate::switch::on(…)` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (it reads the switch, not a seam: 5 calls become 1) |
+| 7 | 8150 | in `covered_fault`, drop `|| g.protected.contains(block)` | `batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on` (the block is opened and charged to nothing) |
+| 8 | 5606 | in `span_callable`, `!g.protecting.contains_key(&block)` → `true` | `batch_a_span_never_reaches_over_a_hole_or_anothers_memory` (the claim case) |
+| 9 | 5601 | in `span_callable`, `if !surveyed && !(clean && protected)` → `if false` (every block passable) | `batch_a_span_never_reaches_over_a_hole_or_anothers_memory` (a span over the hole is taken) |
+| 9b | 5601 | `!(clean && protected)` → `true` (every block must be *surveyed*: the over-tight rule that failed the gate at `527f81e8`) | same test — "a span from one run to the next over a copy's blocks" |
+| 10 | 5604 | drop `g.absent.contains(block) \|\| g.held.contains(block)` | same test (an absent block is passed over) |
+| 11 | 5979 | drop the retry pass (a refused span's ranges are not re-protected) | `batch_a_refused_span_keeps_its_ranges` (both ranges lose `PAGE_READONLY`) |
+| 12 | 8256 | the `Cover::Refused` arm → `Cover::Given` (fall through to the store) | `batch_a_covered_blocks_refused_give_back_is_a_decline` |
+| — | 5727 | `apply_runs`' empty-plan `return` → `if false` | **retired: no test can kill it.** It is a fast path, not a behaviour — with an empty plan `surveyed`/`pieces`/`spans` are empty, `if !plan.is_empty()` is false and `cover_here` with nothing `viewed` makes no call, so the mutation changes nothing observable. `batch_of_nothing_protects_nothing` stays as the regression pin the brief asked for, not as evidence of a guard. |
 
-(Tests: `watch.rs:15524-16120`. Lines move whenever the file grows by one; they are this
+(Tests: `watch.rs:15524-16150`. Lines move whenever the file grows by one; they are this
 head's.)
-
-Mutations 3 and 4 are the two halves of (b): the give-back must be the block's, and the span
-must not clean what is not a range's.
-
-## Production (landed)
-
-Steps 1-3 of the plan are **one commit**, not three: a head that has the covered record but
-not its fault path (or the merge without the record) either regresses a cover of a page shown
-at two views or leaves a record nothing reads, and every pushed head is meant to be one the
-gate can build. What landed:
-
-1. **Switch and merge.** `guard_batch()` (`crate::switch::on`, off unless set and not `0`),
-   `BATCH_CALLS_MAX` 64, `BATCH_GAP_MAX` 16, `BATCH_BUDGET` (frame and spend in one atomic),
-   `batch_cap()`, `batch_allowed()`, `Batch`, `batched()`. In `apply_runs`: the batch is
-   taken when the switch is on, the plan is non-empty, the pieces join into no more spans
-   than the allowance has left — and the whole plan is charged or none of it. Otherwise the
-   selection above runs unchanged, which is today's path exactly.
-2. **Covered blocks.** `Guards::covered`; the claim marks `PROTECTED` for a whole span but
-   `g.protected` only for the ranges; the note cleans a range's block, leaves a span block
-   that is another asking's (`protected`/`clean`) exactly as it is, records a span block that
-   is nobody's and no copy's as `covered` (never cleaning it, superseding any `desynced`
-   record), and gives back anything else. Excluded from `passed_over`, from the plan's
-   `theirs`, and from `guard`'s runs; cleared where the guards forget a block (open, a
-   mapping change, the suite's forget).
-3. **The foreign fault.** `covered_fault()`: block-alone give-back, nothing noted, refusal
-   recorded as `desynced`; the branch in `on_write` ahead of `titlewrite::store`, gated on
-   the switch. `COVERED_FAULTS` counted for the arm.
-
-One test changed with the production: (b)'s block was first built by hand out of the
-`covers` state (read-only, `protected`, not clean) — a state this planner reaches only for a
-block the title left resting, which no fixture can arm without `VICTORY_GUARD_REST`. The
-block is now reached the way the frame reaches one: a title write inside the span's window
-(`seams::arm_interleaved_write`), which is what leaves a span block that is nobody's and no
-copy's. Same name, same three assertions (the record, the block-alone give-back, both ranges
-still read-only), and it now pins the note's `covered` insertion as well as the handler's.
-The mutation table below is the one to run.
 
 ## The counters the arm reads (both arms, or the result is inconclusive)
 

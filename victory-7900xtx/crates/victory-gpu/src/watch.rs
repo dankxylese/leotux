@@ -5576,30 +5576,42 @@ struct Batch {
     watched: Vec<(usize, usize)>,
 }
 
-/// Whether `[from, to)` may be one call of a batch's: every block of it in one
-/// run `survey` found to be committed view memory (`views`), and none of them
-/// another asking's claim, a page the title shows at another address, the
-/// kernel's, or a block the guards' own record says is someone else's.
+/// Whether `[from, to)` may be one call of a batch's: every block of it either
+/// in one of the runs `survey` found to be committed view memory (`views`) or
+/// **read-only by our hand already and noted clean** — a copy's, whose
+/// protection the call does not change — and none of them another asking's
+/// claim, a page the title shows at another address, the kernel's, or a block
+/// the guards' own record says is someone else's.
 ///
-/// The view run is the load-bearing half. A span claims every block of itself,
-/// and one `VirtualProtect` over a run that reaches a hole, a placeholder with
-/// nothing in it, or memory that is no view would either be refused — and a
-/// refused span costs every range in it its protection, which
-/// [`apply_runs`] retries a range at a time — or succeed, and leave a private
-/// page read-only by our hand with nothing of a copy's over it: the state
-/// [`view_until`] exists to keep out.
+/// The two halves are the two shapes a gap comes in. A span that passes over
+/// blocks inside one of the surveyed runs is over view memory the survey looked
+/// at. A span that reaches from one of the plan's runs to the next is over
+/// blocks no survey covered — the plan's runs are what was surveyed, and the
+/// blocks between two of them are not in `runs` — and those may be passed over
+/// only where they are a copy's already (`clean` and `protected`): a hole, a
+/// placeholder with nothing in it, or memory that is no view is none of those,
+/// so no span reaches over one.
 fn span_callable(views: &[(usize, usize)], g: &Guards, from: usize, to: usize) -> bool {
     let mut view = 0usize;
-    while view < views.len() && views[view].1 <= from {
-        view += 1;
+    for block in from..to {
+        while view < views.len() && views[view].1 <= block {
+            view += 1;
+        }
+        let surveyed = views.get(view).is_some_and(|&(start, end)| start <= block && block < end);
+        if !surveyed && !(g.clean.contains(block) && g.protected.contains(block)) {
+            return false;
+        }
+        if g.absent.contains(block)
+            || g.held.contains(block)
+            || g.protecting.contains_key(&block)
+            || g.aliased.contains(block)
+            || g.left_alone(block)
+            || g.foreign.contains(&block)
+        {
+            return false;
+        }
     }
-    views.get(view).is_some_and(|&(start, end)| start <= from && to <= end)
-        && (from..to).all(|block| {
-            !g.protecting.contains_key(&block)
-                && !g.aliased.contains(block)
-                && !g.left_alone(block)
-                && !g.foreign.contains(&block)
-        })
+    true
 }
 
 /// `ranges` joined into spans, each covering the ranges it joins and at most
@@ -15975,36 +15987,66 @@ mod tests {
         );
     }
 
-    /// A span is only one call's where one call may be asked: inside one run the
-    /// survey found to be committed view memory, and over no block another
-    /// asking holds. A gap that is a hole, a placeholder with nothing in it, or
-    /// memory that is no view is not joined over — the asking protects one call
-    /// a run, as today.
+    /// A span is only one call's where one call may be asked: over blocks the
+    /// survey found to be committed view memory, or over blocks that are a
+    /// copy's already, and over no hole, no placeholder with nothing in it, no
+    /// memory that is no view, and no block another asking holds.
     ///
-    /// The runs are the survey's own (`survey`, `Surveyed::view`), which is what
-    /// makes the test device-free: a run ends at a hole, at a view's end and at
-    /// anything that is not committed view memory, so `[(0,4),(8,12)]` is a
-    /// view of eight blocks with four blocks of something else between two of
-    /// its runs — exactly the streaming case the batch may not reach over.
+    /// Three shapes. The runs the survey returned, with a hole between two of
+    /// them: no span reaches across it. Two views mapped side by side, which are
+    /// two runs with nothing between them: a span across the boundary is over
+    /// blocks that are all in a run, and is a join. And the shape a span over a
+    /// gap really has — the plan's *runs* are what was surveyed, so the blocks
+    /// between two of them were never looked at — where the gap is passable only
+    /// as a copy's (`clean` and `protected`), which a hole, a placeholder and
+    /// another's memory are not.
+    ///
+    /// The state this reads is set here and cleared at the end
+    /// ([`forget_guard_state`]): the blocks are the low ones, which no view of
+    /// the suite is mapped at.
     #[test]
     fn batch_a_span_never_reaches_over_a_hole_or_anothers_memory() {
         let _seams = seams::armed();
-        let views = [(0usize, 4usize), (8, 12)];
-        // (One 64 MiB region: one shard's state, which is all this reads.)
         let mut g = Guards::lock(shard_of(1));
-        assert!(span_callable(&views, &g, 0, 1), "a piece of the first run");
-        assert!(span_callable(&views, &g, 0, 4), "the whole of it");
-        assert!(span_callable(&views, &g, 8, 12), "and of the second");
-        assert!(!span_callable(&views, &g, 0, 5), "a span that reaches one block into the hole");
-        assert!(!span_callable(&views, &g, 0, 12), "one that reaches across it");
-        assert!(!span_callable(&views, &g, 4, 8), "one over nothing but the hole");
-        assert!(!span_callable(&views, &g, 2, 9), "one that begins in a run and ends in the next");
-        // (A block another asking has claimed is no span's: the claim is one
-        // asking's, and `IN_FLIGHT`'s one-record-per-block rests on that.)
+        // (One 64 MiB region: one shard's state, which is all this reads.)
+        let runs = [(0usize, 4usize), (8, 12)];
+        assert!(span_callable(&runs, &g, 0, 1), "a piece of the first run");
+        assert!(span_callable(&runs, &g, 0, 4), "the whole of it");
+        assert!(span_callable(&runs, &g, 8, 12), "and of the second");
+        assert!(!span_callable(&runs, &g, 0, 5), "a span that reaches one block into the hole");
+        assert!(!span_callable(&runs, &g, 0, 12), "one that reaches across it");
+        assert!(!span_callable(&runs, &g, 4, 8), "one over nothing but the hole");
+        assert!(!span_callable(&runs, &g, 2, 9), "one that begins in a run and ends in the next");
+
+        // (Two views mapped side by side are two runs with no hole between
+        // them: a join, not a refusal.)
+        let adjacent = [(0usize, 4usize), (4, 12)];
+        assert!(span_callable(&adjacent, &g, 0, 12), "a span across two adjacent runs, nothing between them");
+
+        // (The plan's runs surveyed and the gap between them not: passable as a
+        // copy's, and only as one.)
+        let plan_runs = [(0usize, 1usize), (16, 17)];
+        g.clean.insert_all(1..16);
+        g.protected.insert_all(1..16);
+        assert!(span_callable(&plan_runs, &g, 0, 17), "a span from one run to the next over a copy's blocks");
+        g.absent.insert_all(1..16);
+        assert!(!span_callable(&plan_runs, &g, 0, 17), "not over a hole: an absent block is no copy's");
+        for block in 1..16 {
+            g.absent.remove(block);
+        }
+        assert!(span_callable(&plan_runs, &g, 0, 17), "and passable again once the hole is gone");
+        g.foreign.insert(4);
+        assert!(!span_callable(&plan_runs, &g, 0, 17), "not over a block the guards' record says is another's");
+        g.foreign.remove(&4);
+
+        // (A block another asking has claimed is no span's either: the claim is
+        // one asking's, and `IN_FLIGHT`'s one-record-per-block rests on that.)
         g.protecting.insert(1, 7);
-        assert!(!span_callable(&views, &g, 0, 2), "a span over another asking's claim");
+        assert!(!span_callable(&plan_runs, &g, 0, 17), "a span over another asking's claim");
         g.protecting.remove(&1);
-        assert!(span_callable(&views, &g, 0, 2), "and it is a span again when the claim is gone");
+        assert!(span_callable(&plan_runs, &g, 0, 17), "and it is a span again when the claim is gone");
+        drop(g);
+        forget_guard_state(0, 17);
     }
 
     /// A span Windows refuses costs its gaps their protection and **not its
