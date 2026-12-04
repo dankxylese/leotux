@@ -1,8 +1,14 @@
-# GUARD_BATCH — a bounded guard batch (`VICTORY_GUARD_BATCH`), tests only
+# GUARD_BATCH — a bounded guard batch (`VICTORY_GUARD_BATCH`)
 
-State: **tests-ready**. Branch `leotux-guard-batch`, worktree `worktrees/guard-batch`,
-first commit off `master` 8a694ca0. No production code: this round names the API and pins
-it; the orchestrator compiles and runs.
+State: **production-ready**. Branch `leotux-guard-batch`, worktree `worktrees/guard-batch`.
+
+**Measured RED at the tests-only head** (`run-dirs/review-gates/guard-batch/red-62416a2e.log`):
+30 unresolved-symbol errors and nothing else. Five of them (`Views`,
+`one_view_one_shard`, `PAGE_READONLY`, `seams`) were a placement defect of that head, not
+missing names: the block sat before the file's last brace, which closed
+`whole_span_verifier_tests`, and those are `mod tests`' items. Moved inside `mod tests` in
+`fdf99b34`; the names that really are new are `BATCH_GAP_MAX`, `BATCH_CALLS_MAX`, `batched`,
+`Batch`, `Guards::covered`, `covered_fault`, `seams::arm_guard_batch`, `seams::arm_batch_cap`.
 
 ## Why
 
@@ -109,59 +115,86 @@ entries (`arm_guard_batch`, `arm_batch_cap`), the idiom `arm_open_one_view` alre
 `return` in `apply_runs` already gives it, and its mutation (a span invented for an empty
 plan, reaching `set_read_only`) is the only way to red it.
 
-## Predicted RED — and it is a build, not an assertion
+## Predicted RED at the tests-only head — a build, not an assertion
 
-No test binary exists at this head: the names below do not, so the crate fails to compile
-and **no assertion is evaluated**. That is the expected shape of a tests-only commit
-(`leotux-test-gates`); classify the errors: every one must be `cannot find …`, and a type
-error inside a test would be a test defect instead.
+No test binary existed at `62416a2e`: the names below did not, so the crate failed to
+compile and **no assertion was evaluated** (measured: `red-62416a2e.log`, 30
+`cannot find …` errors, nothing else). Sites in that commit's `watch.rs`:
 
-| test | first unresolved name (site in this commit) |
+| test | first unresolved name (site) |
 | --- | --- |
-| `batch_watches_exactly_the_pages_its_ranges_cover` | `watch::seams::arm_guard_batch` |
-| `batch_joins_only_across_a_gap_of_the_batch_max` | `watch::BATCH_GAP_MAX` (then `batched`, `Batch::spans/.watched`) |
-| `batch_fault_on_a_covered_block_is_foreign` | `watch::seams::arm_guard_batch`, then `Guards::covered`, `covered_fault` |
-| `batch_above_the_cap_falls_back_to_the_ranges` | `watch::seams::arm_batch_cap` |
-| `batch_off_makes_the_calls_it_makes_today` | `watch::seams::arm_guard_batch` |
-| `batch_of_nothing_protects_nothing` | `watch::seams::arm_guard_batch` |
-| (helper, all four view tests) | `Guards::covered` in `forget_guard_state` (this commit adds the clear) |
+| `batch_watches_exactly_the_pages_its_ranges_cover` | `seams::arm_guard_batch` |
+| `batch_joins_only_across_a_gap_of_the_batch_max` | `BATCH_GAP_MAX` (then `batched`, `Batch::spans/.watched`) |
+| `batch_fault_on_a_covered_block_is_foreign` | `seams::arm_guard_batch`, `Guards::covered`, `covered_fault` |
+| `batch_above_the_cap_falls_back_to_the_ranges` | `seams::arm_batch_cap` |
+| `batch_off_makes_the_calls_it_makes_today` | `seams::arm_guard_batch` |
+| `batch_of_nothing_protects_nothing` | `seams::arm_guard_batch` |
 
-## Single-line mutations, one per behavioural test (to kill after GREEN)
+## Mutations, one per behavioural test (after GREEN; each must kill exactly its test)
 
-1. (a) in the merge's match arm, drop the join guard (`if *end <= from && to - *start <= BATCH_GAP_MAX && …`
-   → `if false`): the on-arm makes two calls; `assert_eq!(on, &vec![(0, 17)])` red.
-2. (a2) `next.0.saturating_sub(prev.1) <= gap` → `< gap`: the 16-block gap stops joining and
-   `assert!(batched(&ranges, 16, 64).is_some())` red.
-3. (b) in `covered_fault`, give back the whole span instead of the block (`make_writable(&[from, to])`
-   over the span): `assert_eq!(protection_of(range * BLOCK), PAGE_READONLY)` red — the
-   coverage invariant, and the reason the block-alone give-back is not an optimisation.
-   The other half of (b) is killed in `apply_runs`' note: clean every block of the span
-   (`clean.insert` outside the `watched` test) → `!g.clean.contains(&block)` red, and with
-   it every block of a page shown at another view is taken for a copy's without a cover.
-4. (c) in the allowance test, ignore the cap (`spent + spans.len() <= cap` → `true`): the
-   cap-of-1 arm makes two calls; `assert_eq!(one, ...)` red.
-5. (d) `guard_batch()` → `true` (a default left on): the off arm makes one call; the count
-   assertion red at 5 vs 1.
-6. (e) `apply_runs`' empty-plan `return` removed *and* a one-block span protected: the
-   take_calls assertion red.
+Line numbers are this head's `crates/victory-gpu/src/watch.rs` (tests at 15447-15740).
+Apply one at a time, run `batch_`, revert.
 
-## Production commits planned (next round, once the RED is relayed)
+| # | line | the one-line change | must kill |
+| --- | --- | --- | --- |
+| 1 | 5586 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
+| 2 | 5586 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
+| 3 | 8057 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
+| 4 | 5950 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(&block)` false: the span made a non-range block a copy's) |
+| 5 | 5541 | in `batch_allowed`, `spent + calls > cap` → `false` (the allowance ignored) | `batch_above_the_cap_falls_back_to_the_ranges` (cap-1 arm makes two calls) |
+| 6 | 5495 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (5 calls become 1) |
+| 7 | 5683 | `apply_runs`' `if runs.is_empty() && covers.is_empty() { return; }` → no early return, and a one-block span protected for it | `batch_of_nothing_protects_nothing` |
 
-1. `guard-batch: the switch, the merge and the allowance` — `guard_batch()`,
-   `BATCH_CALLS_MAX`, `BATCH_GAP_MAX`, `Batch`, `batched`, `BATCHED_SPENT` + lazy frame
-   spend, and the selection in `apply_runs` (the batch when on and the plan fits, today's
-   selection otherwise). Tests (a), (a2), (c), (d), (e) green.
-2. `guard-batch: the covered blocks` — `Guards::covered`, the note in `apply_runs` (span
-   blocks outside the ranges), the exclusion from `passed_over`/`theirs` so no asking takes
-   a covered block for watched, and the clear in `forget_guard_state`. Test (a) stays green.
-3. `guard-batch: a covered block's fault is foreign` — `covered_fault` and its branch in
-   `on_write` ahead of `titlewrite::store` (`watch.rs:7863`), plus the trace count for the
-   measurement arm. Test (b) green.
-4. `docs: guard-batch lane log and the measurement's reading` — this log, and the arm's
-   pre-registered reading (protects, fault-opens, `covered_fault` taken).
+Mutations 3 and 4 are the two halves of (b): the give-back must be the block's, and the span
+must not clean what is not a range's.
 
-Lane rules kept: no cargo, no rustc, no tests, no game, no units; TODO/strategy/closed-paths
-untouched.
+## Production (landed)
+
+Steps 1-3 of the plan are **one commit**, not three: a head that has the covered record but
+not its fault path (or the merge without the record) either regresses a cover of a page shown
+at two views or leaves a record nothing reads, and every pushed head is meant to be one the
+gate can build. What landed:
+
+1. **Switch and merge.** `guard_batch()` (`crate::switch::on`, off unless set and not `0`),
+   `BATCH_CALLS_MAX` 64, `BATCH_GAP_MAX` 16, `BATCH_BUDGET` (frame and spend in one atomic),
+   `batch_cap()`, `batch_allowed()`, `Batch`, `batched()`. In `apply_runs`: the batch is
+   taken when the switch is on, the plan is non-empty, the pieces join into no more spans
+   than the allowance has left — and the whole plan is charged or none of it. Otherwise the
+   selection above runs unchanged, which is today's path exactly.
+2. **Covered blocks.** `Guards::covered`; the claim marks `PROTECTED` for a whole span but
+   `g.protected` only for the ranges; the note cleans a range's block, leaves a span block
+   that is another asking's (`protected`/`clean`) exactly as it is, records a span block that
+   is nobody's and no copy's as `covered` (never cleaning it, superseding any `desynced`
+   record), and gives back anything else. Excluded from `passed_over`, from the plan's
+   `theirs`, and from `guard`'s runs; cleared where the guards forget a block (open, a
+   mapping change, the suite's forget).
+3. **The foreign fault.** `covered_fault()`: block-alone give-back, nothing noted, refusal
+   recorded as `desynced`; the branch in `on_write` ahead of `titlewrite::store`, gated on
+   the switch. `COVERED_FAULTS` counted for the arm.
+
+One test changed with the production: (b)'s block was first built by hand out of the
+`covers` state (read-only, `protected`, not clean) — a state this planner reaches only for a
+block the title left resting, which no fixture can arm without `VICTORY_GUARD_REST`. The
+block is now reached the way the frame reaches one: a title write inside the span's window
+(`seams::arm_interleaved_write`), which is what leaves a span block that is nobody's and no
+copy's. Same name, same three assertions (the record, the block-alone give-back, both ranges
+still read-only), and it now pins the note's `covered` insertion as well as the handler's.
+The mutation table below is the one to run.
+
+## The counters the arm reads (both arms, or the result is inconclusive)
+
+- **protections:** the existing line `{:.0} protections with no shard's lock held ({:.0}
+  blocks, VICTORY_PROTECT_OFFLOCK)` — `OFF_LOCK[0]`/`OFF_LOCK[1]`, printed by
+  `lock_waits(frames)` (`watch.rs:633`). With `VICTORY_PROTECT_OFFLOCK` on (the default) this
+  is the frame's protect calls: 445 a frame today.
+- **faults:** the new clause on the same line `{:.0} covered faults given back
+  (VICTORY_GUARD_BATCH)` — `COVERED_FAULTS` (`watch.rs:671`). These are the faults the
+  batch's over-coverage drew; the fault-opens the title's own writes take stay in the
+  guards' line, unchanged.
+
+Read them together: a frame whose covered faults exceed an eighteenth of the protects it
+saved lost on the trade (a fault-open is 18x a protect under Wine). With the switch unset the
+covered-fault count is zero by construction, which is the control.
 
 ## The focused command (orchestrator)
 
@@ -172,5 +205,18 @@ cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windo
   -- --test-threads=1 batch_
 ```
 
-`batch_` is a substring filter over the six names above; the expected shape once GREEN is
-`6 passed; 0 failed`. `--exact` takes the full paths, `watch::tests::batch_…`.
+Expected: `6 passed; 0 failed` (the six names above; `batch_` also matches the four fixture
+helpers' callers only by test name, so the count is the six tests).
+
+The suite's other plan-shape tests (`a_view_guarded_again_is_protected_in_as_few_calls_as_its_runs`
+and the coalescing ones) are **not** batch-aware: they assert today's calls and are correct
+only with the switch unset, which is what the gate and the first arm run. Do not export
+`VICTORY_GUARD_BATCH` around the full serial gate.
+
+## Production commits (as landed)
+
+1. `guard-batch: the switch, the merge and the frame allowance` — steps 1-3 above.
+2. `docs: guard-batch lane log and the measurement's reading` — this file.
+
+Lane rules kept: no cargo, no rustc, no tests, no game, no units; TODO/strategy/closed-paths
+untouched.
