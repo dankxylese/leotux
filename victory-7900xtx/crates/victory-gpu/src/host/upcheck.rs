@@ -768,6 +768,10 @@ fn look(host: &Host) -> Option<u64> {
                 let piece = &planned[index];
                 let shadow = &copies[piece.copy];
                 let start = shadow.span().0 as usize;
+                // Where this copy starts, for the span line's absolute addresses:
+                // print-only, and declared once a piece (the map keyed by id is
+                // idempotent).
+                look.origin(shadow.id(), start as u64);
                 // SAFETY: the mapping; the copies into it have run.
                 let card = unsafe { std::slice::from_raw_parts(data.add(slot * PIECE).cast_const(), piece.len) };
                 let mut samples = vec![NIL; piece.len / 4];
@@ -816,6 +820,7 @@ fn look(host: &Host) -> Option<u64> {
                 continue;
             }
             let shadow = &copies[piece.copy];
+            look.origin(shadow.id(), shadow.span().0);
             look.piece(
                 Looked {
                     id: shadow.id(),
@@ -835,11 +840,12 @@ fn look(host: &Host) -> Option<u64> {
         drop(guard);
         report
     };
-    // The population line, then each ledger with the verdict its gates allow
-    // beside it (§12's order, S1). The verdict is printed with every ledger: with
-    // `VICTORY_UPCOPY_GATES` unset it reads `Inconclusive` — an unwired run says
-    // so rather than saying nothing.
-    for line in printed(&report) {
+    // The population line, then each ledger with its cells line, its spans line and
+    // the verdict its gates allow beside it (§12's order, S1; the attribution is
+    // print-only and sits between a ledger and its verdict). The verdict is
+    // printed with every ledger: with `VICTORY_UPCOPY_GATES` unset it reads
+    // `Inconclusive` — an unwired run says so rather than saying nothing.
+    for line in printed_cells(&report) {
         tracing::info!(frame, "{}", line);
     }
 
@@ -1732,6 +1738,20 @@ pub(crate) mod instrument {
         pub(crate) fn piece_runs(&self, id: u64, piece: u32) -> &[Run] {
             self.pieces.iter().find(|p| p.id == id && p.piece == piece).map_or(&[], |p| &p.runs)
         }
+
+        /// The map's words by `(cell, send)`: the look's in-cell words — `len()`
+        /// of them, by construction — and `appeared`'s subtrahend. Counted over
+        /// runs, never over words.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn cells(&self) -> Cells9 {
+            let mut cells = Cells9::default();
+            for piece in &self.pieces {
+                for run in &piece.runs {
+                    cells.add(run.cell, run.sent, u64::from(run.words));
+                }
+            }
+            cells
+        }
     }
 
     /// What a counter or a print line says a map holds — kept only so that a
@@ -1909,15 +1929,45 @@ pub(crate) mod instrument {
     /// never none and never two. `look()` prints these with the look's `frame`
     /// field; being pure, a test can hold the count and the text to it without a
     /// device.
+    ///
+    /// This is [`printed_cells`] without the two print-only attribution lines, and
+    /// is spelled that way so the two cannot drift: one ordering, one text, and
+    /// the cells and spans lines are added between a ledger and its verdict, never
+    /// in place of anything.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn printed(report: &LookReport) -> Vec<String> {
-        let mut out = Vec::with_capacity(1 + 2 * report.verdicts.len());
+        printed_cells(report).into_iter().filter(|line| !attribution(line)).collect()
+    }
+
+    /// Whether a line is the print-only attribution (a ledger's cells or spans) —
+    /// the two lines `printed` leaves out.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn attribution(line: &str) -> bool {
+        line.starts_with("up-copy cells") || line.starts_with("up-copy spans")
+    }
+
+    /// What `look()` prints, in order: the population line first, then each
+    /// ledger's line with **its cells line, its spans line and its verdict** beside
+    /// it — one of each a ledger, in join order, no existing line moved or changed.
+    /// Being pure, a test can hold the count, the order and the text to it without
+    /// a device; `look()` calls this one and nothing else.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn printed_cells(report: &LookReport) -> Vec<String> {
+        let mut out = Vec::with_capacity(report.lines.len() + report.cells.len() + report.spans.len() + report.verdicts.len());
         if let Some(population) = report.lines.first() {
             out.push(population.clone());
         }
-        for (line, &(join, v)) in report.lines.iter().skip(1).zip(&report.verdicts) {
+        for (i, line) in report.lines.iter().skip(1).enumerate() {
             out.push(line.clone());
-            out.push(verdict_line(join, v));
+            if let Some(cells) = report.cells.get(i) {
+                out.push(cells.clone());
+            }
+            if let Some(spans) = report.spans.get(i) {
+                out.push(spans.clone());
+            }
+            if let Some(&(join, v)) = report.verdicts.get(i) {
+                out.push(verdict_line(join, v));
+            }
         }
         out
     }
@@ -2089,6 +2139,10 @@ pub(crate) mod instrument {
     /// the verdict of each — the anchor's labelled `Join::Anchor`, so V4's late
     /// split is read where it is a fault and not silently disabled by a
     /// `Previous` label.
+    ///
+    /// `cells` and `spans` are one line a ledger each, in the same join order and
+    /// printed beside it by [`printed_cells`]: §4.4's nine buckets and the top of
+    /// the failing spans. They are print-only — nothing reads them back.
     #[cfg_attr(not(test), allow(dead_code))]
     #[derive(Clone, Debug)]
     pub(crate) struct LookReport {
@@ -2098,6 +2152,8 @@ pub(crate) mod instrument {
         pub map_words: u64,
         pub lines: Vec<String>,
         pub verdicts: Vec<(Join, Verdict)>,
+        pub cells: Vec<String>,
+        pub spans: Vec<String>,
     }
 
     /// §4.1c's population line: the terms that must sum to `carded`, the bytes
@@ -2152,6 +2208,25 @@ pub(crate) mod instrument {
         moved_late: u64,
         anchor_only: u64,
         no_side: u64,
+        /// The FAIL set's nine, by the cell it stands in **now** and the send of
+        /// **this join's** epoch: `persisted + moved` without the late copies'
+        /// words, which is `fail_count()`.
+        fails: Cells9,
+        /// The kept words by this look's `(cell, sent)` — the map's own axis, and
+        /// `appeared`'s subtrahend.
+        kept_now: Cells9,
+        /// The top spans of the same failing words.
+        spans: SpanTop,
+        /// The piece the tally is being asked about, print-only: the absolute
+        /// address of the piece's own first word and the copy's start in title
+        /// memory (both when the look declared one), and the two send attributes.
+        /// Set by [`JoinTally::at`], one piece a call.
+        origin: Option<(u64, u64)>,
+        /// A word of it at this look — the axis the map's runs carry.
+        sent: SentHow,
+        /// A word of it in the **join's own** epoch (§4.4/§4.5): the look epoch
+        /// for previous→current, the anchor epoch for anchor→confirm.
+        sent_join: SentHow,
     }
 
     impl JoinTally {
@@ -2166,7 +2241,51 @@ pub(crate) mod instrument {
                 moved_late: 0,
                 anchor_only: 0,
                 no_side: 0,
+                fails: Cells9::default(),
+                kept_now: Cells9::default(),
+                spans: SpanTop::new(),
+                origin: None,
+                sent: SentHow::Never,
+                sent_join: SentHow::Never,
             }
+        }
+
+        /// The piece about to be met: its copy's start in title memory when the
+        /// look declared one, its piece index, **this look's** send attribute (the
+        /// map's axis) and **the join's own epoch** (§4.4's `sent` "for this join").
+        /// Print-only state: no fate reads any of it.
+        ///
+        /// The piece's first word is addressed here, once a piece, on the copy's
+        /// own grid: `piece_at`'s piece 0 is clipped at the copy's start and piece
+        /// `p` begins at `(start / PIECE + p) * PIECE`, which is `start + p·PIECE`
+        /// only for a copy that starts on a 64 KiB boundary. One division a piece,
+        /// never a word.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn at(&mut self, copy: Option<u64>, piece: u32, sent: SentHow, sent_join: SentHow) {
+            self.origin = copy.map(|start| {
+                let grid = (start / PIECE as u64 + u64::from(piece)) * PIECE as u64;
+                (grid.max(start), start)
+            });
+            self.sent = sent;
+            self.sent_join = sent_join;
+        }
+
+        /// The FAIL matrix the cells line prints.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn fails(&self) -> Cells9 {
+            self.fails
+        }
+
+        /// The persisted + moved words by this look's `(cell, sent)`.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn kept_now(&self) -> Cells9 {
+            self.kept_now
+        }
+
+        /// The top spans of failing words.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn spans(&self) -> &SpanTop {
+            &self.spans
         }
 
         /// One word of the older map, at this look: its fate, counted once.
@@ -2182,6 +2301,27 @@ pub(crate) mod instrument {
                     Fate::Persisted => self.persisted_late += 1,
                     Fate::Moved => self.moved_late += 1,
                     _ => {}
+                }
+            }
+            // The print-only attribution: a kept word is one in a cell now, so
+            // `kept_now` is filed by this look's cell and send attribute — the map's
+            // own axis — and the FAIL set by the same cell and **the join's** send
+            // (§4.4's `sent` "for this join": a word one interval's send covered and
+            // that still stands in a cell is `sent-part`/`sent-whole` here, never
+            // the attribute the older map recorded). One bucket bump and, for a
+            // failing word, one span word: nothing allocated, nothing read from
+            // title memory, no second walk.
+            if let (Fate::Persisted | Fate::Moved, Standing::In(cell)) = (f, now.standing) {
+                self.kept_now.add(cell, self.sent, 1);
+                if !before.late {
+                    self.fails.add(cell, self.sent_join, 1);
+                    match self.origin {
+                        Some((base, copy)) => {
+                            let at = base + u64::from(before.word) * 4;
+                            self.spans.word(at, copy, cell, self.sent_join);
+                        }
+                        None => self.spans.unplace(),
+                    }
                 }
             }
             // The residual, computed apart from the fate table: no cell now, and
@@ -2203,8 +2343,14 @@ pub(crate) mod instrument {
         /// The ledger of the words met. `claimed` is what a print line or a
         /// counter says the map holds: anything but the map's own frame and
         /// length is `Basis::Drained` (the T036 rule).
+        ///
+        /// Borrows the tally rather than consuming it, so the print-only
+        /// attribution it counted on the way — [`JoinTally::fails`],
+        /// [`JoinTally::kept_now`], [`JoinTally::spans`] — is still readable
+        /// beside the ledger. The fate table is the same one line of code; no
+        /// caller ever wanted the consuming form.
         #[cfg_attr(not(test), allow(dead_code))]
-        pub(crate) fn finish(self, claimed: MapStamp, facts: LookFacts) -> Ledger {
+        pub(crate) fn finish(&self, claimed: MapStamp, facts: LookFacts) -> Ledger {
             let kept = self.fates[Fate::Persisted as usize] + self.fates[Fate::Moved as usize];
             let kept_late = self.persisted_late + self.moved_late;
             Ledger {
@@ -2227,6 +2373,373 @@ pub(crate) mod instrument {
                 pending_words: facts.pending_words,
             }
         }
+    }
+
+    // ---- the cells and the spans: the print-only attribution ----
+    //
+    // §4.4's nine cells on **both** sides of the join, and the top of the failing
+    // spans — what run107 §4's row 3 needs to name a producer. Nothing here is
+    // read by a fate, a gate, a counter or a verdict: `fate`, `Ledger`, `Terms`,
+    // `verdict` and `Ledger::line` are untouched, and these two lines are printed
+    // beside a ledger. Two names, and the tests use both: `Cells9` is the nine
+    // buckets (the matrix), `Cells` is one ledger's print of it.
+
+    /// The nine buckets of §4.4's two axes: rows are the cell, columns the send
+    /// attribute, in the order the design names them (`CARD-ONLY`, `CPU-ONLY`,
+    /// `NEITHER` × `sent-whole`, `sent-part`, `never-sent`). Nine `u64`s, no
+    /// heap, `Copy` — a tally holds two of them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+    pub(crate) struct Cells9 {
+        at: [[u64; 3]; 3],
+    }
+
+    /// A cell's row in the matrix.
+    fn row_of(cell: Cell) -> usize {
+        match cell {
+            Cell::CardOnly => 0,
+            Cell::CpuOnly => 1,
+            Cell::Neither => 2,
+        }
+    }
+
+    /// A send attribute's column in the matrix.
+    fn column_of(sent: SentHow) -> usize {
+        match sent {
+            SentHow::Whole => 0,
+            SentHow::Part => 1,
+            SentHow::Never => 2,
+        }
+    }
+
+    impl Cells9 {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn add(&mut self, cell: Cell, sent: SentHow, words: u64) {
+            self.at[row_of(cell)][column_of(sent)] += words;
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn at(&self, cell: Cell, sent: SentHow) -> u64 {
+            self.at[row_of(cell)][column_of(sent)]
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn total(&self) -> u64 {
+            self.at.iter().flatten().sum()
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn row(&self, cell: Cell) -> u64 {
+            self.at[row_of(cell)].iter().sum()
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn column(&self, sent: SentHow) -> u64 {
+            let column = column_of(sent);
+            self.at.iter().map(|row| row[column]).sum()
+        }
+
+        /// `self - other`, bucket by bucket, and whether `other` exceeded `self`
+        /// anywhere. A bucket that would go below zero is an **under-count** — an
+        /// instrument fault — and is named as one, never silently zero.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn minus(&self, other: &Cells9) -> (Cells9, bool) {
+            let mut out = Cells9::default();
+            let mut under = false;
+            for row in 0..3 {
+                for column in 0..3 {
+                    under |= other.at[row][column] > self.at[row][column];
+                    out.at[row][column] = self.at[row][column].saturating_sub(other.at[row][column]);
+                }
+            }
+            (out, under)
+        }
+    }
+
+    /// The most spans the print carries: small enough that one line reads, large
+    /// enough for the handful of regions the last four runs measured (run107 §5).
+    pub(crate) const TOP_SPANS: usize = 8;
+
+    /// One contiguous run of failing words: where it starts in title memory, how
+    /// long it is, the 64 KiB pieces it covers, the cell it stands in and the send
+    /// of the join's interval, and its copy's own start — so two looks can be
+    /// compared for identity, and a copy told from a coincidence of addresses.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) struct SpanRow {
+        pub at: u64,
+        pub bytes: u64,
+        pub words: u64,
+        pub pieces: u64,
+        pub cell: Cell,
+        pub sent: SentHow,
+        pub start: u64,
+    }
+
+    /// The 64 KiB pieces a span covers, by absolute address on the title's grid —
+    /// the same grid `piece_at` cuts at, so a copy that does not begin on a 64 KiB
+    /// boundary is counted right (its clipped first piece is a piece like any).
+    fn pieces_of(at: u64, bytes: u64) -> u64 {
+        if bytes == 0 {
+            return 0;
+        }
+        let piece = PIECE as u64;
+        (at + bytes - 1) / piece - at / piece + 1
+    }
+
+    /// The top [`TOP_SPANS`] spans of failing words: a fixed-capacity array plus
+    /// the one span still open. Nothing here grows with the population, nothing
+    /// allocates per word, and the only allocation is the rows the print sorts
+    /// (at most `TOP_SPANS + 1`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Default, Debug)]
+    pub(crate) struct SpanTop {
+        tops: [Option<SpanRow>; TOP_SPANS],
+        open: Option<SpanRow>,
+        found: u64,
+        unplaced: u64,
+    }
+
+    impl SpanTop {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn new() -> SpanTop {
+            SpanTop::default()
+        }
+
+        /// One failing word at absolute address `at`, of a copy starting at
+        /// `start`. It continues the open span when it is the next word in
+        /// address order of the same copy, cell and send attribute, and starts a
+        /// new span otherwise — so a word that stops failing breaks the span it
+        /// sits in.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn word(&mut self, at: u64, start: u64, cell: Cell, sent: SentHow) {
+            if let Some(open) = self.open.as_mut()
+                && open.start == start
+                && open.cell == cell
+                && open.sent == sent
+                && open.at + open.bytes == at
+            {
+                open.bytes += 4;
+                open.words += 1;
+                open.pieces = pieces_of(open.at, open.bytes);
+                return;
+            }
+            if let Some(row) = self.open.take() {
+                self.offer(row);
+            }
+            self.found += 1;
+            self.open = Some(SpanRow { at, bytes: 4, words: 1, pieces: 1, cell, sent, start });
+        }
+
+        /// A failing word the look could not place: its copy's start was never
+        /// declared, so there is no address to print — counted, not invented.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn unplace(&mut self) {
+            self.unplaced += 1;
+        }
+
+        /// The spans of failing words the look found, the open one included.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn found(&self) -> u64 {
+            self.found
+        }
+
+        /// The failing words with no declared origin.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn unplaced(&self) -> u64 {
+            self.unplaced
+        }
+
+        /// The best [`TOP_SPANS`], longest first and ties by address ascending.
+        /// Allocated here, at print, over at most `TOP_SPANS + 1` rows.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn rows(&self) -> Vec<SpanRow> {
+            let mut rows: Vec<SpanRow> = self.tops.iter().flatten().chain(self.open.iter()).copied().collect();
+            rows.sort_by(|a, b| b.words.cmp(&a.words).then(a.at.cmp(&b.at)));
+            rows.truncate(TOP_SPANS);
+            rows
+        }
+
+        /// Keeps the best `TOP_SPANS` closed spans: the worst slot goes when this
+        /// one is longer, or as long and lower.
+        fn offer(&mut self, row: SpanRow) {
+            let mut worst: Option<usize> = None;
+            for i in 0..TOP_SPANS {
+                if self.tops[i].is_none() {
+                    self.tops[i] = Some(row);
+                    return;
+                }
+                let held = self.tops[i].expect("a held slot");
+                let is_worse = match worst {
+                    None => true,
+                    Some(w) => {
+                        let w = self.tops[w].expect("a held slot");
+                        held.words < w.words || (held.words == w.words && held.at > w.at)
+                    }
+                };
+                if is_worse {
+                    worst = Some(i);
+                }
+            }
+            let w = worst.expect("a slot");
+            let held = self.tops[w].expect("a held slot");
+            if row.words > held.words || (row.words == held.words && row.at < held.at) {
+                self.tops[w] = Some(row);
+            }
+        }
+    }
+
+    /// The nine, printed: `name` then the three rows of `whole/part/never`, the
+    /// row and column sums, and the design's own names for the axes.
+    fn cells_clause(name: &str, cells: &Cells9) -> String {
+        let row = |cell: Cell| {
+            format!(
+                "{}/{}/{}",
+                cells.at(cell, SentHow::Whole),
+                cells.at(cell, SentHow::Part),
+                cells.at(cell, SentHow::Never)
+            )
+        };
+        format!(
+            "{name} {} {}, {} {}, {} {} of sent-whole/sent-part/never-sent, rows {}/{}/{} (by cell), columns {}/{}/{} (by send)",
+            Cell::CardOnly.name(),
+            row(Cell::CardOnly),
+            Cell::CpuOnly.name(),
+            row(Cell::CpuOnly),
+            Cell::Neither.name(),
+            row(Cell::Neither),
+            cells.row(Cell::CardOnly),
+            cells.row(Cell::CpuOnly),
+            cells.row(Cell::Neither),
+            cells.column(SentHow::Whole),
+            cells.column(SentHow::Part),
+            cells.column(SentHow::Never),
+        )
+    }
+
+    /// One ledger's cells print: the FAIL set's nine, `appeared`'s nine, the
+    /// late copies' excluded count, and the two totals each matrix must equal.
+    ///
+    /// The FAIL matrix is bucketed by the cell each word stands in **now** and the
+    /// send of **this join's** epoch — §4.4's `sent` "for this join", which is what
+    /// §10's producer table reads (`sent-part` = a send that did not cover the whole
+    /// piece; `never-sent` = no send to refuse) — and holds `persisted + moved`
+    /// without the late copies' words: exactly `Ledger::fail_count()`, so the matrix
+    /// is a partition of a printed number and the closure check has something to
+    /// check. `appeared` is bucketed by the map's own `(cell, sent)` and built as
+    /// `now - kept_now`, bucket by bucket.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Clone, Debug)]
+    pub(crate) struct Cells<'a> {
+        pub ledger: &'a Ledger,
+        /// The FAIL set: the cell it stands in now, the send of the join's interval.
+        pub fails: Cells9,
+        /// The words in a cell at this look (`LookMap::cells()`).
+        pub now: Cells9,
+        /// The persisted + moved words, by this look's `(cell, sent)`.
+        pub kept_now: Cells9,
+        /// The late copies' kept words, which `fail_count` subtracts: named,
+        /// never silently dropped.
+        pub late_excluded: u64,
+    }
+
+    impl<'a> Cells<'a> {
+        /// `appeared` per bucket, and whether the subtraction was an under-count.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn appeared(&self) -> (Cells9, bool) {
+            self.now.minus(&self.kept_now)
+        }
+
+        /// Every matrix that does not close to its ledger, in the order the line
+        /// names them. A refusal is a property of the print, not of a caller
+        /// forgetting to check it (S1's lesson, at this line).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn refusals(&self) -> Vec<&'static str> {
+            let mut out = Vec::new();
+            if self.fails.total() != self.ledger.fail_count() {
+                out.push("fails");
+            }
+            let (appeared, under) = self.appeared();
+            if under {
+                out.push("appeared under-count");
+            }
+            if appeared.total() != self.ledger.appeared {
+                out.push("appeared");
+            }
+            out
+        }
+
+        /// The first refusal, or `None` when both matrices close.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn refusal(&self) -> Option<&'static str> {
+            self.refusals().first().copied()
+        }
+
+        /// One line, every bucket printed whether or not it is zero, the two
+        /// epochs named in the header (`cell at this look, send since frame {f}`),
+        /// and the closure word last: `closes yes` only when both matrices close.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn line(&self) -> String {
+            let (appeared, under) = self.appeared();
+            let fails_closes = self.fails.total() == self.ledger.fail_count();
+            let appeared_closes = !under && appeared.total() == self.ledger.appeared;
+            let mut out = format!(
+                "up-copy cells at rest, since frame {} ({} join; cell at this look, send since frame {}): {}, ",
+                self.ledger.since_frame,
+                self.ledger.join.name(),
+                self.ledger.since_frame,
+                cells_clause("fails", &self.fails),
+            );
+            out.push_str(&if fails_closes {
+                format!("total {} = fail-count {}", self.fails.total(), self.ledger.fail_count())
+            } else {
+                format!("total MISMATCH (matrix {}, fail-count {})", self.fails.total(), self.ledger.fail_count())
+            });
+            out.push_str(&format!("; {}, ", cells_clause("appeared", &appeared)));
+            out.push_str(&if appeared_closes {
+                format!("total {} = appeared {}", appeared.total(), self.ledger.appeared)
+            } else {
+                format!("total MISMATCH (matrix {}, appeared {})", appeared.total(), self.ledger.appeared)
+            });
+            out.push_str(&format!("; late excluded {}; ", self.late_excluded));
+            let refusals = self.refusals();
+            if refusals.is_empty() {
+                out.push_str("closes yes");
+            } else {
+                out.push_str(&format!("closes MISMATCH; refuses: {}", refusals.join(", ")));
+            }
+            out
+        }
+    }
+
+    /// The span line: `shown of found`, then one bounded token a span — address,
+    /// length, words, pieces, cell, send attribute and the copy's start — longest
+    /// first, so two consecutive looks can be compared by address. Nothing but
+    /// the rows and the two counts is read.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn spans_line(ledger: &Ledger, spans: &SpanTop) -> String {
+        let rows = spans.rows();
+        let mut out = format!(
+            "up-copy spans at rest, since frame {} ({} join): {} of {} spans of failing words, largest first",
+            ledger.since_frame,
+            ledger.join.name(),
+            rows.len(),
+            spans.found(),
+        );
+        for row in rows {
+            out.push_str(&format!(
+                "; 0x{:x}+{}B {}w {}pc {}/{} copy 0x{:x}",
+                row.at,
+                row.bytes,
+                row.words,
+                row.pieces,
+                row.cell.name(),
+                row.sent.name(),
+                row.start,
+            ));
+        }
+        out.push_str(&format!("; {} failing words without an origin", spans.unplaced()));
+        out
     }
 
     /// One entry of a submission's dirty list, as `record()` receives it: the
@@ -2417,6 +2930,7 @@ pub(crate) mod instrument {
                 tallies,
                 met: [BTreeSet::new(), BTreeSet::new()],
                 seen: BTreeMap::new(),
+                origins: BTreeMap::new(),
             }
         }
     }
@@ -2494,6 +3008,9 @@ pub(crate) mod instrument {
         /// The older maps' pieces this look met, by `join_index`.
         met: [BTreeSet<(u64, u32)>; 2],
         seen: BTreeMap<(u64, u32), Seen>,
+        /// Where each copy starts in title memory, as `look()` declared it: a
+        /// span's address is absolute only against it. Print-only.
+        origins: BTreeMap<u64, u64>,
     }
 
     /// The older map a join scores, if there is one.
@@ -2517,6 +3034,16 @@ pub(crate) mod instrument {
             !self.ledgers.anchor_ids.is_empty() && !self.ledgers.anchor_ids.contains(&id)
         }
 
+        /// Where copy `id` starts in title memory, declared once a copy as
+        /// `look()` walks the population. Print-only: [`JoinTally::at`] turns it
+        /// into a span's absolute address on the copy's own 64 KiB grid
+        /// (`piece_at`), and a word whose copy was never declared here is counted
+        /// (`SpanTop::unplaced`), never given an address of `0x0`.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn origin(&mut self, id: u64, start: u64) {
+            self.origins.insert(id, start);
+        }
+
         /// One piece of the population, and the older maps' words of it: the
         /// account's entry, the cell words of the new map, the facts, and both
         /// joins. `words` are the piece's word 0 on, one a 4 bytes of `len`; a
@@ -2533,11 +3060,14 @@ pub(crate) mod instrument {
             }
             self.ids.insert(l.id);
             self.seen.insert((l.id, l.piece), Seen { card_side: l.card_side, skipped: l.skipped });
+            // The send attribute a word of this piece carries at this look: the
+            // map stores it, and the tallies' `kept_now` is filed by it, so it is
+            // read once — the same call for both, and it is never a fate's input.
+            let sent_how = self.ledgers.knowns.sent(l.id, l.piece as usize);
             // The cell words of the new map. A piece excluded whole, skipped, or
-            // without a card side was not dispatched: its words are the
-            // account's, never a cell's.
+            // without a card side was not dispatched: its words are the account's,
+            // never a cell's.
             if l.card_side && !l.skipped && !part {
-                let sent_how = self.ledgers.knowns.sent(l.id, l.piece as usize);
                 for (i, sample) in words.iter().enumerate() {
                     let at = i * 4;
                     let mut s = *sample;
@@ -2558,7 +3088,9 @@ pub(crate) mod instrument {
                     }
                 }
             }
-            // Both joins, met at this piece.
+            // Both joins, met at this piece. The origin is the print-only
+            // attribution's: it never reaches a fate.
+            let origin = self.origins.get(&l.id).copied();
             for join in [Join::Previous, Join::Anchor] {
                 let index = join_index(join);
                 if self.tallies[index].is_none() {
@@ -2570,11 +3102,20 @@ pub(crate) mod instrument {
                     continue;
                 }
                 self.met[index].insert((l.id, l.piece));
-                let sent = match join {
-                    Join::Previous => self.ledgers.knowns.sent(l.id, l.piece as usize),
+                // The join's own epoch (§4.4's `sent` "for this join"): the look
+                // epoch answers previous→current, the anchor epoch answers
+                // anchor→confirm, and a send made before the anchor is not evidence
+                // for that join (§4.5). The same value is the fate table's `sent`.
+                let join_sent = match join {
+                    Join::Previous => sent_how,
                     Join::Anchor => self.ledgers.knowns.anchor(l.id, l.piece as usize),
-                } != SentHow::Never;
+                };
+                let sent = join_sent != SentHow::Never;
                 let tally = self.tallies[index].as_mut().expect("a map, a tally");
+                // The attribution's piece: the piece's own first word and its copy's
+                // start, this look's send (the map's axis) and the join's — one call
+                // a piece, read by nothing but the print.
+                tally.at(origin, l.piece, sent_how, join_sent);
                 for run in &runs {
                     for word in run.word..run.word + run.words {
                         let now = match (l.card_side, l.skipped) {
@@ -2605,10 +3146,11 @@ pub(crate) mod instrument {
             self.pieces.push(LookPiece { len: l.len, card_side: l.card_side, skipped: l.skipped, dirty: l.dirty, sent: l.sent });
         }
 
-        /// The look is over: the population line, then each ledger with its
-        /// verdict; the look epoch cleared **after** both joins read it, the
-        /// anchor's cleared at the anchor, the anchor map kept and the previous
-        /// one replaced. The `Knowns` is never rebuilt: `lost` is the run's.
+        /// The look is over: the population line, then each ledger with its cells
+        /// line, its spans line and its verdict; the look epoch cleared **after**
+        /// both joins read it, the anchor's cleared at the anchor, the anchor map
+        /// kept and the previous one replaced. The `Knowns` is never rebuilt:
+        /// `lost` is the run's.
         #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn end(mut self, gates_ok: bool) -> LookReport {
             let account = account(self.pieces);
@@ -2631,6 +3173,12 @@ pub(crate) mod instrument {
             };
             let mut lines = vec![population_line(&population)];
             let mut verdicts = Vec::new();
+            // The print-only attribution, one line a ledger each: the map's own
+            // cells are the same for both joins (`appeared` is about this look),
+            // and each tally's own matrices are its join's.
+            let now_cells = self.map.cells();
+            let mut cells_lines = Vec::new();
+            let mut span_lines = Vec::new();
             for join in [Join::Previous, Join::Anchor] {
                 let index = join_index(join);
                 if self.tallies[index].is_none() {
@@ -2642,7 +3190,10 @@ pub(crate) mod instrument {
                     // The words of the older map whose piece this look did not
                     // answer: the copy left, its piece has no card side now, or
                     // its dispatch was skipped. Each is one fate, and the sum
-                    // still closes.
+                    // still closes. No `at()` here and none needed: every one of
+                    // these fates is `gone_absent` or `unmapped`, so no word is
+                    // `persisted` or `moved` and nothing print-only is counted for
+                    // them.
                     for piece in map.pieces() {
                         if self.met[index].contains(&(piece.id, piece.piece)) {
                             continue;
@@ -2663,7 +3214,18 @@ pub(crate) mod instrument {
                 let tally = self.tallies[index].take().expect("a tally");
                 let claimed = MapStamp { frame: map.frame, words: map.len() };
                 let l = tally.finish(claimed, facts);
+                // The two attribution lines: built from the tally that just met
+                // every word of the map, and read by nothing afterwards.
+                let cells = Cells {
+                    ledger: &l,
+                    fails: tally.fails(),
+                    now: now_cells,
+                    kept_now: tally.kept_now(),
+                    late_excluded: l.persisted_late + l.moved_late,
+                };
                 lines.push(l.line());
+                cells_lines.push(cells.line());
+                span_lines.push(spans_line(&l, tally.spans()));
                 verdicts.push((join, verdict(&Terms::of(&l, gates_ok, &self.ledgers.knowns))));
             }
             // A look is over: the epoch starts again, after the joins read it.
@@ -2680,7 +3242,7 @@ pub(crate) mod instrument {
             self.ledgers.sent_bytes = 0;
             self.ledgers.sent_ranges = 0;
             self.ledgers.last_copies = self.copies;
-            LookReport { anchor: self.anchor, population, map_words, lines, verdicts }
+            LookReport { anchor: self.anchor, population, map_words, lines, verdicts, cells: cells_lines, spans: span_lines }
         }
     }
 }
@@ -4410,5 +4972,634 @@ mod tests {
             "the marks were evicted: the repairs this join cannot see are its own fault"
         );
         assert_eq!(ledgers.knowns().lost, 129, "cumulative across looks, never reset");
+    }
+
+    // ---- the cells and the spans (t017 cells): print-only attribution ----
+    //
+    // §4.4's nine cells at the look being scored — the cell a FAIL-set word
+    // stands in **now** with the send of **this join's** interval — the same nine
+    // for `appeared` (the cell and send a word arrived in), and the top of the
+    // failing spans. **None of it decides anything**: a fate, a gate, a verdict
+    // and the ledger's own line are what they were, and these two lines are
+    // printed beside them (design §4.4/§10, run107 §4 row 3).
+    //
+    // The seam names here are the production round's contract:
+    //
+    // - `Cells9`: the nine buckets, `add` / `at` / `total` / `row` / `column` /
+    //   `minus` (`(difference, under-counted)`, bucket by bucket). `Copy +
+    //   Default + PartialEq + Debug` — three fixtures pass one matrix twice, and
+    //   `JoinTally` derives `Clone + Debug`, so its fields must too.
+    // - `JoinTally::at(Option<u64>, u32, SentHow, SentHow)`: the piece about to be
+    //   asked about — its copy's start in title memory when the look declared one,
+    //   its piece index (a span's address is that piece's own first word on the
+    //   title's grid, `piece_at`, never `start + piece·64 KiB`), **this look's**
+    //   send attribute (the map's axis) and **this join's** epoch (the look epoch
+    //   for previous→current, the anchor epoch for anchor→confirm). `fails()` and
+    //   `kept_now()` are the two matrices the tally counts as it walks:
+    //   `fails` is the FAIL set (`persisted + moved`, no late word — the ledger's
+    //   `fail_count`) bucketed by the cell it stands in now and the join's send;
+    //   `kept_now` is the persisted + moved words bucketed by this look's
+    //   `(cell, sent)` — the map's own axis — so `now - kept_now` is `appeared`
+    //   per bucket.
+    // - `LookMap::cells()`: the map's own words by `(cell, sent)` — the look's
+    //   in-cell words, and `appeared`'s subtrahend.
+    // - `Cells { ledger, fails, now, kept_now, late_excluded }`: `appeared()`,
+    //   `refusal()` (`Some("fails")` / `Some("appeared")` /
+    //   `Some("appeared under-count")`) and `line()`.
+    // - `Look::origin(id, start)`: where a copy starts in title memory, so a
+    //   span's address is absolute. A word with no declared origin is **counted**
+    //   (`SpanTop::unplaced()`), never given an address.
+    // - `TOP_SPANS`, `SpanTop`, `SpanRow`, `spans_line`, `printed_cells`, and
+    //   `LookReport::{cells, spans}`: one line per ledger each, in join order.
+
+    /// One word of an older map at a chosen cell and send attribute.
+    fn celled(id: u64, piece: u32, word: u32, cell: Cell, sent: SentHow) -> Before {
+        Before { id, piece, word, cell, sent, take: 41, late: false }
+    }
+
+    /// One look's join, driven through the seam the wiring uses: every word of
+    /// the map met once, at the piece the tally was told about. `in_cell` is the
+    /// map's own length, which is what `appeared` is subtracted from.
+    ///
+    /// The send attribute handed to `at` is the word's own: this helper stands for
+    /// the one-look identity case, where the interval that just closed carried the
+    /// same sends the map recorded then (`Look::piece` reads both epochs; a test
+    /// that needs them apart drives [`Ledgers`] itself — see
+    /// `fails_send_axis_is_the_joins_interval`).
+    fn counted(map: &LookMap, at: Option<u64>, now: impl Fn(&Before) -> Now) -> (Ledger, JoinTally) {
+        let mut tally = JoinTally::new(Join::Previous, map);
+        for b in map.iter() {
+            tally.at(at, b.piece, b.sent, b.sent);
+            tally.word(&b, now(&b));
+        }
+        let l = tally.finish(stamp(map.frame, map.len()), LookFacts { in_cell: map.len(), ..Default::default() });
+        (l, tally)
+    }
+
+    /// The arithmetic is the test's first assertion: the nine buckets of the
+    /// FAIL set sum to the ledger's own `fail_count`, the nine of `appeared` to
+    /// its own `appeared`, and each matrix's rows and columns to its total. A
+    /// fixture with words in three cells, three send attributes, a moved word,
+    /// a vanished word and two that appear is what makes the sums mean
+    /// something: a bucket dropped, doubled or swapped cannot close.
+    #[test]
+    fn cells_matrix_closes_to_the_ledgers_own_sets() {
+        // Three copies, one a cell, one send attribute each: the older look's
+        // map is twelve words in three of the nine.
+        let mut ledgers = Ledgers::new();
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 16)]), dirty(8, (0, 16), vec![(0, 8)])], |_| true);
+        let mut first = ledgers.begin(100, 3);
+        first.origin(7, 0x1_0000_0000);
+        first.origin(8, 0x1_0001_0000);
+        first.origin(9, 0x1_0002_0000);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.piece(looked(8, 0, 16), &[sample(1, 0, 1); 4]);
+        first.piece(looked(9, 0, 16), &[sample(1, 0, 2); 4]);
+        let r1 = first.end(true);
+        assert!(r1.cells.is_empty(), "no join, no cells matrix: {:?}", r1.cells);
+        assert!(r1.spans.is_empty(), "and no spans: {:?}", r1.spans);
+
+        // The next look: 7's four persist in CARD-ONLY and 8's in CPU-ONLY, 9's
+        // four vanish, and copy 10's two arrive in a cell — the appeared side.
+        // Copy 7 is sent again, but only half the piece, and 8 is not sent at
+        // all, so the two axes differ: the fails matrix is the cell the word
+        // stands in **now** with the send of the interval that just closed
+        // (§4.4's `sent` "for this join"), not the attributes the older look
+        // recorded.
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 8)])], |_| true);
+        let mut second = ledgers.begin(200, 4 + ANCHOR_JUMP);
+        for id in [7u64, 8, 9, 10] {
+            second.origin(id, 0x1_0000_0000 + (id - 7) * 0x1_0000);
+        }
+        second.piece(looked(7, 0, 16), &[card_only(); 4]);
+        second.piece(looked(8, 0, 16), &[sample(1, 0, 1); 4]);
+        second.piece(looked(9, 0, 16), &[alike(); 4]);
+        second.piece(looked(10, 0, 16), &[card_only(); 2]);
+        let r2 = second.end(true);
+        assert_eq!(r2.cells.len(), 1, "one ledger, one cells line: {:?}", r2.cells);
+        assert_eq!(r2.spans.len(), 1, "one ledger, one spans line: {:?}", r2.spans);
+        let line = &r2.cells[0];
+        // The FAIL set: eight words, bucketed by the cell they are in now and the
+        // send this interval carried — 7's four CARD-ONLY after a send that
+        // covered half the piece (sent-part, and *not* the sent-whole the older
+        // look recorded), 8's four CPU-ONLY with no send (never-sent), nothing
+        // in NEITHER.
+        assert!(line.contains("fails CARD-ONLY 0/4/0, CPU-ONLY 0/0/4, NEITHER 0/0/0"), "{line}");
+        assert!(line.contains("rows 4/4/0"), "{line}");
+        assert!(line.contains("columns 0/4/4"), "{line}");
+        assert!(line.contains("total 8 = fail-count 8"), "{line}");
+        // `appeared`: two words, and they are bucketed by the cell and send
+        // attribute they are in **now** — CARD-ONLY, never sent.
+        assert!(line.contains("appeared CARD-ONLY 0/0/2, CPU-ONLY 0/0/0, NEITHER 0/0/0"), "{line}");
+        assert!(line.contains("total 2 = appeared 2"), "{line}");
+        assert!(line.contains("late excluded 0"), "{line}");
+        assert!(line.contains("closes yes"), "{line}");
+        // The matrix is a partition of the FAIL set, so its total is the
+        // ledger's own number on any fixture: the identity is checked, not
+        // asserted.
+        let mut spanned = Cells9::default();
+        spanned.add(Cell::CardOnly, SentHow::Part, 4);
+        spanned.add(Cell::CpuOnly, SentHow::Never, 4);
+        assert_eq!(spanned.total(), 8, "the same nine, summed by hand");
+        assert_eq!(spanned.row(Cell::CardOnly), 4);
+        assert_eq!(spanned.column(SentHow::Part), 4);
+    }
+
+    /// A word is counted in exactly one of the nine, and its fate only decides
+    /// **which side** of the join it is counted on: on the FAIL side a word goes
+    /// to the bucket of the cell it stands in **now** and the send of the join's
+    /// own interval, and a late copy's word to neither side — it is named beside
+    /// it.
+    #[test]
+    fn a_failing_word_lands_in_exactly_its_nine_bucket() {
+        let cells = [Cell::CardOnly, Cell::CpuOnly, Cell::Neither];
+        let sents = [SentHow::Whole, SentHow::Part, SentHow::Never];
+        let mut words = Vec::new();
+        for (c, &cell) in cells.iter().enumerate() {
+            for (s, &sent) in sents.iter().enumerate() {
+                words.push(celled(7, (c * 3 + s) as u32, 0, cell, sent));
+            }
+        }
+        let map = map_of(100, words);
+        let (l, tally) = counted(&map, Some(0x1_0000_0000), |b| now_at(Standing::In(b.cell), 41));
+        assert_eq!(l.fail_count(), 9, "nine words in a cell then and still");
+        // Swap two of these buckets in the bump and two of the nine fail, each
+        // naming its own cell and send attribute.
+        for &cell in &cells {
+            for &sent in &sents {
+                assert_eq!(tally.fails().at(cell, sent), 1, "one word in {}/{}", cell.name(), sent.name());
+            }
+            assert_eq!(tally.fails().row(cell), 3, "{}'s row", cell.name());
+        }
+        for &sent in &sents {
+            assert_eq!(tally.fails().column(sent), 3, "{}'s column", sent.name());
+        }
+        assert_eq!(tally.fails().total(), 9, "one word a bucket, nine in all");
+
+        // A word that changes cell: `moved`, and filed under the cell it stands
+        // in now, with the send it carries in this interval (the older look's
+        // cell and send are in the map, and are not what §10 reads).
+        let map = map_of(100, vec![celled(7, 0, 0, Cell::CardOnly, SentHow::Part)]);
+        let (l, tally) = counted(&map, Some(0x1_0000_0000), |_| now_at(Standing::In(Cell::CpuOnly), 41));
+        assert_eq!(l.fates[Fate::Moved as usize], 1);
+        assert_eq!(tally.fails().at(Cell::CpuOnly, SentHow::Part), 1, "the cell it is in now");
+        assert_eq!(tally.fails().at(Cell::CardOnly, SentHow::Part), 0, "not the one it came from");
+        assert_eq!(tally.fails().total(), 1);
+
+        // A late copy's word that persists: in the ledger's persisted count, out
+        // of the FAIL set (§10 excludes it), and printed as excluded.
+        let map = map_of(100, vec![Before { late: true, ..celled(7, 0, 0, Cell::CpuOnly, SentHow::Never) }]);
+        let (l, tally) = counted(&map, Some(0x1_0000_0000), |_| now_at(Standing::In(Cell::CpuOnly), 41));
+        assert_eq!((l.persisted_late, l.fail_count()), (1, 0));
+        assert_eq!(tally.fails().total(), 0, "a late word is not the FAIL set's");
+        let now = tally.kept_now();
+        let cells = Cells { ledger: &l, fails: tally.fails(), now, kept_now: now, late_excluded: l.persisted_late + l.moved_late };
+        assert_eq!(cells.refusal(), None, "{:?}", cells.refusal());
+        assert!(cells.line().contains("late excluded 1"), "{}", cells.line());
+        assert!(cells.line().contains("total 0 = fail-count 0"), "{}", cells.line());
+    }
+
+    /// Every one of the nine prints, zeros included, under the design's names —
+    /// `CARD-ONLY`/`CPU-ONLY`/`NEITHER` by `sent-whole`/`sent-part`/`never-sent`
+    /// — with the row and column sums and the total of each matrix. A quiet
+    /// ledger has nine buckets on each side and closes on zero.
+    #[test]
+    fn nine_buckets_print_even_when_empty() {
+        let map = map_of(100, Vec::new());
+        let l = ledger(Join::Anchor, &map, stamp(100, 0), |_| now_at(Standing::Same, 1), LookFacts::default());
+        let empty = Cells9::default();
+        let cells = Cells { ledger: &l, fails: empty, now: empty, kept_now: empty, late_excluded: 0 };
+        for cell in [Cell::CardOnly, Cell::CpuOnly, Cell::Neither] {
+            for sent in [SentHow::Whole, SentHow::Part, SentHow::Never] {
+                assert_eq!(cells.fails.at(cell, sent), 0, "{}/{}", cell.name(), sent.name());
+                assert_eq!(cells.appeared().0.at(cell, sent), 0, "appeared {}/{}", cell.name(), sent.name());
+            }
+        }
+        assert_eq!((cells.fails.total(), cells.appeared().0.total()), (0, 0));
+        assert_eq!(cells.refusal(), None);
+        let line = cells.line();
+        assert!(
+            line.starts_with("up-copy cells at rest, since frame 100 (anchor join; cell at this look, send since frame 100): "),
+            "{line}"
+        );
+        assert!(line.contains("fails CARD-ONLY 0/0/0, CPU-ONLY 0/0/0, NEITHER 0/0/0"), "{line}");
+        assert!(line.contains("appeared CARD-ONLY 0/0/0, CPU-ONLY 0/0/0, NEITHER 0/0/0"), "{line}");
+        assert_eq!(
+            line.matches("of sent-whole/sent-part/never-sent").count(),
+            2,
+            "the nine of each side carry the design's send labels: {line}"
+        );
+        assert_eq!(line.matches("rows 0/0/0").count(), 2, "{line}");
+        assert_eq!(line.matches("columns 0/0/0").count(), 2, "{line}");
+        assert!(line.contains("total 0 = fail-count 0"), "{line}");
+        assert!(line.contains("total 0 = appeared 0"), "{line}");
+        assert!(line.contains("late excluded 0"), "{line}");
+        assert!(line.ends_with("closes yes"), "{line}");
+    }
+
+    /// The span line is the top of the failing words, bounded and deterministic:
+    /// at most `TOP_SPANS` rows, longest first, ties by address ascending, so two
+    /// consecutive looks can be compared for identity by address. An address gap
+    /// — a word that stops failing — starts a new span, and a word whose copy's
+    /// origin the look never declared is counted, never address
+    /// `0x0`.
+    #[test]
+    fn span_line_is_sorted_capped_and_broken_by_a_gap() {
+        const START: u64 = 0x1_0000_0000;
+        assert_eq!(TOP_SPANS, 8, "a named constant, small enough that a run reads");
+        // Ten spans, one a piece, lengths 10, 10, 9 … 2: the two longest share
+        // their length, so the tie is decided by address.
+        let lens = [10u32, 10, 9, 8, 7, 6, 5, 4, 3, 2];
+        let mut words = Vec::new();
+        for (piece, k) in lens.iter().enumerate() {
+            for word in 0..*k {
+                words.push(celled(7, piece as u32, word, Cell::CardOnly, SentHow::Never));
+            }
+        }
+        let map = map_of(100, words);
+        let (l, tally) = counted(&map, Some(START), |_| now_at(Standing::In(Cell::CardOnly), 41));
+        assert_eq!(l.fail_count(), 64, "10 + 10 + 9 + … + 2");
+        let spans = tally.spans();
+        assert_eq!(spans.found(), 10, "ten spans of failing words");
+        assert_eq!(spans.unplaced(), 0, "every copy's origin was declared");
+        let rows = spans.rows();
+        assert_eq!(rows.len(), TOP_SPANS, "N+2 spans print N");
+        assert_eq!(rows.iter().map(|r| r.words).collect::<Vec<_>>(), vec![10, 10, 9, 8, 7, 6, 5, 4]);
+        assert_eq!(rows[0].at, START, "the longer of the two tens is the lower address's");
+        assert_eq!(rows[1].at, START + PIECE as u64);
+        assert!(rows.iter().all(|r| r.pieces == 1 && r.bytes == r.words * 4 && r.start == START), "{rows:?}");
+        assert_eq!((rows[0].cell, rows[0].sent), (Cell::CardOnly, SentHow::Never));
+        let line = spans_line(&l, spans);
+        assert!(line.contains("8 of 10 spans"), "{line}");
+        assert!(line.contains("0x100000000+40B 10w 1pc CARD-ONLY/never-sent copy 0x100000000"), "{line}");
+        let at = |piece: u64| line.find(&format!("0x{:x}+", START + piece * PIECE as u64)).expect("an address in the line");
+        assert!(at(0) < at(1) && at(1) < at(2) && at(2) < at(7), "longest first: {line}");
+        assert!(!line.contains(&format!("0x{:x}+", START + 8 * PIECE as u64)), "the ninth span is out: {line}");
+        assert!(!line.contains(&format!("0x{:x}+", START + 9 * PIECE as u64)), "the tenth span is out: {line}");
+
+        // The words at 0 and 4 fail, the one at 8 does not, and 12 and 16 fail:
+        // two spans of two, not one of four, and not four of one.
+        let mut top = SpanTop::new();
+        for offset in [0u64, 4, 12, 16] {
+            top.word(START + offset, START, Cell::CardOnly, SentHow::Never);
+        }
+        let rows = top.rows();
+        assert_eq!(rows.len(), 2, "the gap starts a second span: {rows:?}");
+        assert_eq!((rows[0].at, rows[0].words), (START, 2));
+        assert_eq!((rows[1].at, rows[1].words), (START + 12, 2));
+        assert_eq!(top.found(), 2);
+
+        // A copy that does not begin on a 64 KiB boundary: its piece 1 begins at
+        // the title's own 64 KiB line, not at `start + PIECE` (`piece_at`: piece 0
+        // is clipped at the copy's start), and the piece count follows the
+        // addresses. Eight words of piece 1 of a copy at 0x1_0000_1234.
+        const SKEWED: u64 = 0x1_0000_1234;
+        let words: Vec<Before> = (0..8u32).map(|w| celled(7, 1, w, Cell::CardOnly, SentHow::Never)).collect();
+        let map = map_of(100, words);
+        let (l, tally) = counted(&map, Some(SKEWED), |_| now_at(Standing::In(Cell::CardOnly), 41));
+        assert_eq!(l.fail_count(), 8);
+        let row = tally.spans().rows()[0];
+        assert_eq!(row.at, 0x1_0001_0000, "piece 1 begins at the title's 64 KiB line, not at start + PIECE");
+        assert_eq!((row.words, row.pieces, row.start), (8, 1, SKEWED));
+        let line = spans_line(&l, tally.spans());
+        assert!(line.contains("0x100010000+32B 8w 1pc CARD-ONLY/never-sent copy 0x100001234"), "{line}");
+
+        // A copy whose origin the look never declared: no address is invented.
+        let mut lost = SpanTop::new();
+        lost.unplace();
+        assert!(lost.rows().is_empty());
+        assert_eq!((lost.found(), lost.unplaced()), (0, 1));
+    }
+
+    /// A matrix that does not close to its ledger is an instrument fault and it
+    /// says so: `MISMATCH`, the two numbers it was asked to reconcile, and the
+    /// name of the matrix that refused — never a total that reads like a
+    /// closing one.
+    #[test]
+    fn a_cells_line_that_does_not_close_prints_mismatch_and_refuses() {
+        let map = map_of(100, (0..3).map(|i| celled(7, i, 0, Cell::CardOnly, SentHow::Never)));
+        let l = ledger(
+            Join::Previous,
+            &map,
+            stamp(100, 3),
+            |_| now_at(Standing::In(Cell::CardOnly), 41),
+            LookFacts { in_cell: 3, ..Default::default() },
+        );
+        assert_eq!(l.fail_count(), 3);
+        let mut kept = Cells9::default();
+        kept.add(Cell::CardOnly, SentHow::Never, 3);
+
+        // The FAIL matrix short by one.
+        let mut fails = Cells9::default();
+        fails.add(Cell::CardOnly, SentHow::Never, 2);
+        let cells = Cells { ledger: &l, fails, now: kept, kept_now: kept, late_excluded: 0 };
+        assert_eq!(cells.refusal(), Some("fails"));
+        let line = cells.line();
+        assert!(line.contains("MISMATCH"), "{line}");
+        assert!(line.contains("total MISMATCH (matrix 2, fail-count 3)"), "{line}");
+        assert!(!line.contains("total 2 ="), "no total claims to close: {line}");
+        assert!(line.contains("refuses: fails"), "{line}");
+        assert!(!line.contains("closes yes"), "{line}");
+
+        // `appeared` short by two: the map has five words in a cell, three of
+        // them were in one then.
+        let mut now = Cells9::default();
+        now.add(Cell::CardOnly, SentHow::Never, 5);
+        let cells = Cells { ledger: &l, fails: kept, now, kept_now: kept, late_excluded: 0 };
+        assert_eq!(cells.refusal(), Some("appeared"), "{:?}", cells.refusal());
+        assert!(cells.line().contains("total MISMATCH (matrix 2, appeared 0)"), "{}", cells.line());
+        assert!(cells.line().contains("refuses: appeared"), "{}", cells.line());
+
+        // An under-count — more kept words than the map holds — is the same
+        // refusal and a different name: the subtraction would have been invented.
+        let mut more = Cells9::default();
+        more.add(Cell::CardOnly, SentHow::Never, 4);
+        let cells = Cells { ledger: &l, fails: kept, now: kept, kept_now: more, late_excluded: 0 };
+        assert_eq!(cells.refusal(), Some("appeared under-count"), "{:?}", cells.refusal());
+        assert!(cells.line().contains("refuses: appeared under-count"), "{}", cells.line());
+        // Even when the two totals would *coincide*: three words in the map and
+        // four kept leaves `appeared` at 0 on both sides, and a `total 0 = …`
+        // there would read like a closing equation beside a refusal.
+        let mut three = Cells9::default();
+        three.add(Cell::CardOnly, SentHow::Never, 3);
+        let cells = Cells { ledger: &l, fails: three, now: three, kept_now: more, late_excluded: 0 };
+        assert_eq!(cells.refusal(), Some("appeared under-count"), "{:?}", cells.refusal());
+        let line = cells.line();
+        assert!(line.contains("total MISMATCH (matrix 0, appeared 0)"), "{line}");
+        assert!(!line.contains("total 0 = appeared 0"), "no equation where it refuses: {line}");
+        assert!(!line.contains("closes yes"), "{line}");
+    }
+
+    /// The attribution is printed **beside** the ledger, never in its place: one
+    /// cells line and one spans line a ledger, between its line and its verdict,
+    /// and the print without them is the print that was there before — the same
+    /// lines, the same fates, the same verdict.
+    #[test]
+    fn cells_lines_sit_beside_their_ledgers_and_change_no_fate() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        let mut second = ledgers.begin(200, 1);
+        second.origin(7, 0x1_0000_0000);
+        second.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r2 = second.end(true);
+        let lines = printed_cells(&r2);
+        assert_eq!(lines.len(), 5, "population, ledger, cells, spans, verdict: {lines:?}");
+        assert!(lines[0].starts_with("up-copy population"), "{}", lines[0]);
+        assert!(lines[1].contains("(previous join)"), "{}", lines[1]);
+        assert!(lines[2].starts_with("up-copy cells at rest, since frame 100 (previous join; cell at this look, send since frame 100): "), "{}", lines[2]);
+        assert!(lines[3].starts_with("up-copy spans at rest, since frame 100 (previous join): "), "{}", lines[3]);
+        // The spans line is the production wiring's, not the tally seam's: four
+        // failing words on a copy whose origin was declared get one span at the
+        // declared address, and **no** word is left unplaced. Drop either
+        // `look.origin(...)` call and this reads `0 of 0 spans … 4 failing words
+        // without an origin` — a line that still closes and still counts, which is
+        // why the content is asserted and not only the prefix.
+        assert!(lines[3].contains("1 of 1 spans of failing words"), "{}", lines[3]);
+        assert!(lines[3].contains("0 failing words without an origin"), "{}", lines[3]);
+        assert!(lines[3].contains("0x100000000+16B 4w 1pc CARD-ONLY/never-sent copy 0x100000000"), "{}", lines[3]);
+        assert_eq!(lines[4], "up-copy verdict: Fail (previous join)");
+        // The ledger's line, its fates and its verdict are untouched.
+        assert!(!r2.lines[1].contains("up-copy cells") && !r2.lines[1].contains("up-copy spans"));
+        assert!(r2.lines[1].contains("4 persisted (0 in late copies)"), "{}", r2.lines[1]);
+        assert!(r2.lines[1].contains("fail-count 4"), "{}", r2.lines[1]);
+        assert_eq!(r2.verdicts, vec![(Join::Previous, Verdict::Fail)]);
+        // And `printed` is the whole of `printed_cells` minus the attribution —
+        // the old print path, line for line.
+        let plain: Vec<String> = lines
+            .iter()
+            .filter(|line| !line.starts_with("up-copy cells") && !line.starts_with("up-copy spans"))
+            .cloned()
+            .collect();
+        assert_eq!(plain, printed(&r2));
+        assert_eq!(printed(&r2).len(), 3, "{:?}", printed(&r2));
+        // Two joins, two of each: the anchor's lines follow its ledger's.
+        // The look at 300 copies beyond the last is the anchor, and the one after
+        // it answers both joins (§5.1).
+        let mut third = ledgers.begin(300, 1 + ANCHOR_JUMP);
+        third.origin(7, 0x1_0000_0000);
+        third.piece(looked(7, 0, 16), &[card_only(); 4]);
+        assert!(third.anchor(), "the burst is the anchor");
+        let r3 = third.end(true);
+        assert_eq!(printed_cells(&r3).len(), 5, "the anchor look has one join: {:?}", printed_cells(&r3));
+        let mut fourth = ledgers.begin(400, 1 + ANCHOR_JUMP);
+        fourth.origin(7, 0x1_0000_0000);
+        fourth.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r4 = fourth.end(true);
+        let lines = printed_cells(&r4);
+        assert_eq!(lines.len(), 9, "two ledgers, two cells lines, two spans lines: {lines:?}");
+        assert_eq!(lines.iter().filter(|line| line.starts_with("up-copy cells")).count(), 2);
+        assert_eq!(lines.iter().filter(|line| line.starts_with("up-copy spans")).count(), 2);
+        assert!(lines[1].starts_with("up-copy ledger at rest, since frame 300 (previous join): "), "{}", lines[1]);
+        assert!(lines[2].starts_with("up-copy cells at rest, since frame 300 (previous join; cell at this look, send since frame 300): "), "{}", lines[2]);
+        assert!(lines[5].starts_with("up-copy ledger at rest, since frame 300 (anchor join): "), "{}", lines[5]);
+        assert!(lines[6].starts_with("up-copy cells at rest, since frame 300 (anchor join; cell at this look, send since frame 300): "), "{}", lines[6]);
+        assert_eq!(lines[4], "up-copy verdict: Fail (previous join)");
+        assert_eq!(lines[8], "up-copy verdict: Fail (anchor join)");
+    }
+
+    /// The FAIL matrix's send axis is **the join's own interval**, not the one the
+    /// older look recorded: §4.4's `sent` "for this join", which is the axis §10's
+    /// `sent-part` (a send that did not cover the whole piece — dig-H2) and
+    /// `never-sent` ("no send to refuse" — not H1/H2) are read on. Drive it through
+    /// [`Ledgers`], because only the look seam knows the two epochs apart.
+    #[test]
+    fn fails_send_axis_is_the_joins_interval() {
+        // A send in the interval that just closed, across half the piece: the
+        // older look's map recorded `never-sent`, and the line must not say so.
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 8)])], |_| true);
+        let mut second = ledgers.begin(200, 1);
+        second.origin(7, 0x1_0000_0000);
+        second.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r = second.end(true);
+        let line = &r.cells[0];
+        assert!(line.contains("fails CARD-ONLY 0/4/0"), "the interval's send, half the piece: {line}");
+        assert!(!line.contains("fails CARD-ONLY 0/0/4"), "not the older look's never-sent: {line}");
+        assert!(line.contains("total 4 = fail-count 4"), "{line}");
+        assert!(line.contains("closes yes"), "{line}");
+
+        // The reverse: sent whole *before* the older look and nothing in the
+        // interval since — `never-sent`, though the older map says whole.
+        let mut ledgers = Ledgers::new();
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 16)])], |_| true);
+        let mut first = ledgers.begin(100, 1);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        let mut second = ledgers.begin(200, 1);
+        second.origin(7, 0x1_0000_0000);
+        second.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r = second.end(true);
+        let line = &r.cells[0];
+        assert!(line.contains("fails CARD-ONLY 0/0/4"), "no send in this interval: {line}");
+        assert!(!line.contains("fails CARD-ONLY 4/0/0"), "not the older look's sent-whole: {line}");
+        assert!(line.contains("total 4 = fail-count 4"), "{line}");
+    }
+
+    /// The anchor→confirm send axis: the anchor epoch is the only place it
+    /// differs from the look epoch, and the FAIL matrix must file by it. A send
+    /// after the anchor and before the first accept look is in both epochs
+    /// there; that look's end clears only the look's, so the second accept look
+    /// has `never-sent` in its own interval and `sent-part` in the anchor's.
+    /// The two ledgers beside the same words must print `0/0/4` and `0/4/0` —
+    /// the assertion a swap of the two epochs, or a FAIL set filed by
+    /// `kept_now`'s epoch, dies on.
+    #[test]
+    fn anchor_join_send_axis_is_the_anchor_epoch() {
+        let mut ledgers = Ledgers::new();
+        let mut first = ledgers.begin(100, 1);
+        first.origin(7, 0x1_0000_0000);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        // The burst: the anchor map is this look's, taken at frame 200.
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        assert!(burst.anchor(), "the first look past the jump is the anchor");
+        burst.origin(7, 0x1_0000_0000);
+        burst.piece(looked(7, 0, 16), &[card_only(); 4]);
+        burst.end(true);
+        // A send after the anchor, half the piece: `sent-part` in the anchor
+        // epoch from here to the end of the run.
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 8)])], |_| true);
+        // The first accept look sees the send in both epochs.
+        let mut accept = ledgers.begin(300, 1 + ANCHOR_JUMP);
+        accept.origin(7, 0x1_0000_0000);
+        accept.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r1 = accept.end(true);
+        assert_eq!(r1.cells.len(), 2, "both joins answer after the anchor: {:?}", r1.cells);
+        assert!(r1.cells[1].contains("fails CARD-ONLY 0/4/0"), "the anchor epoch's send: {}", r1.cells[1]);
+        // Its end clears only the look epoch: the second accept look has no send
+        // in its own interval, and the anchor's is still there.
+        let mut confirm = ledgers.begin(400, 1 + ANCHOR_JUMP);
+        confirm.origin(7, 0x1_0000_0000);
+        confirm.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r2 = confirm.end(true);
+        assert_eq!(r2.cells.len(), 2, "both joins answer: {:?}", r2.cells);
+        assert!(
+            r2.cells[0].starts_with(
+                "up-copy cells at rest, since frame 300 (previous join; cell at this look, send since frame 300): "
+            ),
+            "{}",
+            r2.cells[0]
+        );
+        assert!(
+            r2.cells[1].starts_with(
+                "up-copy cells at rest, since frame 200 (anchor join; cell at this look, send since frame 200): "
+            ),
+            "{}",
+            r2.cells[1]
+        );
+        assert!(r2.cells[0].contains("fails CARD-ONLY 0/0/4"), "no send in the previous join's interval: {}", r2.cells[0]);
+        assert!(r2.cells[1].contains("fails CARD-ONLY 0/4/0"), "the anchor epoch still holds the send: {}", r2.cells[1]);
+        assert!(!r2.cells[1].contains("fails CARD-ONLY 0/0/4"), "not the look epoch's never-sent: {}", r2.cells[1]);
+        for line in &r2.cells {
+            assert!(line.contains("closes yes"), "both matrices close on the same words: {line}");
+        }
+    }
+
+    /// The span's grid at the two places the address arithmetic is easiest to
+    /// get wrong: piece 0 of a copy that does not begin on a 64 KiB line (the
+    /// clip at the copy's start — the shape of every unaligned single-piece
+    /// copy), and a span that crosses the line into the next piece (the count on
+    /// absolute addresses, not on the copy's own start).
+    #[test]
+    fn span_grid_clips_the_first_piece_and_counts_a_crossing() {
+        const SKEWED: u64 = 0x1_0000_1234;
+        // Piece 0 of a copy at SKEWED: the piece starts at the copy, not at the
+        // 64 KiB line below it (`0x1_0000_0000`).
+        let head = map_of(100, (0..4u32).map(|w| celled(7, 0, w, Cell::CardOnly, SentHow::Never)));
+        let (l, tally) = counted(&head, Some(SKEWED), |_| now_at(Standing::In(Cell::CardOnly), 41));
+        let row = tally.spans().rows()[0];
+        assert_eq!(
+            (row.at, row.bytes, row.words, row.pieces),
+            (SKEWED, 16, 4, 1),
+            "piece 0 is clipped at the copy's start: {row:?}"
+        );
+        let line = spans_line(&l, tally.spans());
+        assert!(line.contains("0x100001234+16B 4w 1pc CARD-ONLY/never-sent copy 0x100001234"), "{line}");
+
+        // The last word of piece 0 (SKEWED + 0xEDC8 = 0x1_0000_FFFC) and the
+        // first word of piece 1 (0x1_0001_0000) are contiguous across the line:
+        // one span of two words, and two pieces when the count is on the
+        // absolute addresses.
+        let cross = map_of(
+            100,
+            [
+                celled(7, 0, 0xEDC8 / 4, Cell::CardOnly, SentHow::Never),
+                celled(7, 1, 0, Cell::CardOnly, SentHow::Never),
+            ],
+        );
+        let (l, tally) = counted(&cross, Some(SKEWED), |_| now_at(Standing::In(Cell::CardOnly), 41));
+        assert_eq!(l.fail_count(), 2);
+        assert_eq!(tally.spans().found(), 1, "the two words are one span: {:?}", tally.spans().rows());
+        let row = tally.spans().rows()[0];
+        assert_eq!(
+            (row.at, row.bytes, row.words, row.pieces),
+            (0x1_0000_FFFC, 8, 2, 2),
+            "a span across the line is two pieces: {row:?}"
+        );
+        let line = spans_line(&l, tally.spans());
+        assert!(line.contains("0x10000fffc+8B 2w 2pc CARD-ONLY/never-sent copy 0x100001234"), "{line}");
+    }
+
+    /// The **start** of the anchor epoch: a send made before the anchor is not
+    /// evidence for the anchor join (§4.5), however long the run goes on. The
+    /// look epoch has no say here — a send that old is `never-sent` for both
+    /// joins at the first look past the anchor — so what the assertion pins is
+    /// the one call that makes the epoch start there, `Knowns::clear_anchor` in
+    /// [`Look::end`]. Delete it and the anchor line prints the pre-anchor send
+    /// (`fails CARD-ONLY 4/0/0`) where `0/0/4` is required, while both totals
+    /// still close: only the token says so.
+    #[test]
+    fn anchor_join_send_axis_starts_at_the_anchor() {
+        // A send before the first look, of the whole piece: in the look epoch at
+        // frame 100, and — if the anchor's epoch were never started — in the
+        // anchor's from frame 200.
+        let mut ledgers = Ledgers::new();
+        ledgers.sent(&[dirty(7, (0, 16), vec![(0, 16)])], |_| true);
+        let mut first = ledgers.begin(100, 1);
+        first.origin(7, 0x1_0000_0000);
+        first.piece(looked(7, 0, 16), &[card_only(); 4]);
+        first.end(true);
+        // The burst: the anchor map is this look's, and its end is where the
+        // anchor epoch starts (§4.5).
+        let mut burst = ledgers.begin(200, 1 + ANCHOR_JUMP);
+        assert!(burst.anchor(), "the first look past the jump is the anchor");
+        burst.origin(7, 0x1_0000_0000);
+        burst.piece(looked(7, 0, 16), &[card_only(); 4]);
+        burst.end(true);
+        // The first look past the anchor answers both joins over the same four
+        // words, and neither may read the send that pre-dates it.
+        let mut accept = ledgers.begin(300, 1 + ANCHOR_JUMP);
+        accept.origin(7, 0x1_0000_0000);
+        accept.piece(looked(7, 0, 16), &[card_only(); 4]);
+        let r = accept.end(true);
+        assert_eq!(r.cells.len(), 2, "both joins answer: {:?}", r.cells);
+        assert!(
+            r.cells[0].starts_with(
+                "up-copy cells at rest, since frame 200 (previous join; cell at this look, send since frame 200): "
+            ),
+            "{}",
+            r.cells[0]
+        );
+        assert!(
+            r.cells[1].starts_with(
+                "up-copy cells at rest, since frame 200 (anchor join; cell at this look, send since frame 200): "
+            ),
+            "{}",
+            r.cells[1]
+        );
+        assert!(r.cells[0].contains("fails CARD-ONLY 0/0/4"), "no send in the previous join's interval: {}", r.cells[0]);
+        // The assertion the missing `clear_anchor` dies on: a whole send before
+        // the anchor is not evidence for it, so the anchor line reads
+        // `never-sent` like the previous one — not the `4/0/0` it would inherit.
+        assert!(r.cells[1].contains("fails CARD-ONLY 0/0/4"), "a send before the anchor is not the anchor's: {}", r.cells[1]);
+        assert!(!r.cells[1].contains("fails CARD-ONLY 4/0/0"), "not the send that pre-dates the anchor: {}", r.cells[1]);
+        for line in &r.cells {
+            assert!(line.contains("closes yes"), "both matrices close on the same words: {line}");
+        }
     }
 }
