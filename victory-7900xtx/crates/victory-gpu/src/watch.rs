@@ -16099,9 +16099,17 @@ mod tests {
         }
     }
 
-    /// A covered block Windows would not give back is refused as a *decline*, not
-    /// fallen through: the store is not taken for a copy's, the block stays
-    /// read-only, and the refusal is the record.
+    /// A covered block Windows would not give back is **declined** by the handler,
+    /// at its own gate — not taken for a copy's, and not resumed onto a page that
+    /// is read-only still.
+    ///
+    /// The write is real, so `on_write` is what answers it and the arm's own
+    /// decision is what the test reads: the record T041 keeps names
+    /// `every-view-refused`, `refused`, with no pass of the retry loop run. A
+    /// handler that resumed the store instead would fault again on the same
+    /// read-only page, be answered by the ordinary paths, and leave a record at
+    /// another gate (or none, if the `desynced` fallback opened it) — and the
+    /// probe below would say so either way.
     #[test]
     fn batch_a_covered_blocks_refused_give_back_is_a_decline() {
         let _seams = seams::armed();
@@ -16120,17 +16128,59 @@ mod tests {
             "the two blocks written before the plan"
         );
         assert_eq!(batch_covered(view), vec![block - first], "the block between the ranges is the batch's");
+        // (The give-back of that one block fails, and the store is the handler's.)
         seams::arm_failed_give_back(block);
+        forget_terminal();
+        let probe = DecliningProbe::arm(view, view + BATCH_BLOCKS * BLOCK);
+        assert_declined(&probe, block * BLOCK + 8);
+        let terminal = terminal_in_test().expect("a declined write leaves the record of its gate");
         assert_eq!(
-            covered_fault(block),
-            Cover::Refused,
-            "a give-back Windows refuses is the handler's decline, not a write to charge"
+            terminal.gate,
+            Gate::EveryViewRefused,
+            "declined at the covered block's own gate, where a give-back the guards asked for was refused"
         );
-        assert_eq!(protection_of(block * BLOCK), PAGE_READONLY, "the block is read-only still");
-        assert!(
-            guarded(block, |g| !g.covered.contains(block) && g.desynced.contains(&block)),
-            "the batch's record is spent and the refusal is the one that stands"
+        assert!(terminal.refused, "and the record says a give-back was refused");
+        assert_eq!(terminal.loops, 0, "before the retry loop ran at all: the arm is the decision");
+        assert_eq!(terminals_in_test(), 1, "one decline, not a second one from a resumed store faulting again");
+        assert!(!guarded(block, |g| g.covered.contains(block)), "the batch's record is spent");
+        drop(probe);
+    }
+
+    /// The other half of the same arm: a covered block the handler *can* give back
+    /// is resumed, and nothing is declined.
+    ///
+    /// The write is real again; with no refused give-back the handler gives the
+    /// block its write access back, the store runs, and the record T041 keeps is
+    /// never made — which is the `Cover::Given` path read from outside the match.
+    #[test]
+    fn batch_a_covered_blocks_given_back_write_is_resumed() {
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BATCH_BLOCKS * BLOCK);
+        let _views = Views::take(section, &[(view, BATCH_BLOCKS * BLOCK)]);
+        batch_guard_whole(view);
+        let first = view / BLOCK;
+        let block = first + 4;
+        seams::arm_guard_batch(true);
+        batch_written_into(view, &[0, 16]);
+        seams::arm_interleaved_write(block * BLOCK + 8);
+        let _ = seams::take_calls();
+        assert_eq!(
+            guard(view, view + BATCH_BLOCKS * BLOCK).map(|pages| pages.len()),
+            Some(2),
+            "the two blocks written before the plan"
         );
+        assert_eq!(batch_covered(view), vec![block - first], "the block between the ranges is the batch's");
+        forget_terminal();
+        let probe = DecliningProbe::arm(view, view + BATCH_BLOCKS * BLOCK);
+        // SAFETY: the view; the handler gives the block back and the store goes on.
+        unsafe { ((block * BLOCK + 8) as *mut u32).write(0x5EED_0003) };
+        // SAFETY: as above; the word just written.
+        assert_eq!(unsafe { ((block * BLOCK + 8) as *const u32).read() }, 0x5EED_0003);
+        assert_eq!(probe.declined(), 0, "a covered block's write is given back, not declined");
+        assert!(terminal_in_test().is_none(), "and no decline record is taken");
+        assert!(!guarded(block, |g| g.covered.contains(block)), "the batch's record is spent");
+        assert!(!guarded(block, |g| g.desynced.contains(&block)), "and no refusal was recorded");
+        drop(probe);
     }
 }
 

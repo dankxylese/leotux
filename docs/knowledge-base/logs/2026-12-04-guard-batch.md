@@ -239,8 +239,9 @@ notice the production question behind it.** Settled one by one:
   `viewed`), so no black-box test can kill it. The claim is withdrawn; the test stays as the
   brief's regression pin.
 
-Those were eight tests. The gate-verdict round below adds three, so the filter now selects
-**15 passed, 1 ignored** (eleven of mine + the four pre-existing).
+Those were eight tests. The gate-verdict round added three, and the mutation round added
+one more (the resumed-write half of the decline), so the filter now selects **16 passed, 1
+ignored** (twelve of mine + the four pre-existing).
 
 ## Gate verdict round: three findings, all three fixed here
 
@@ -307,6 +308,29 @@ views mapped side by side (a join, which is what the one-run rule wrongly refuse
 plan's-runs gap (passable as a copy's; refused once a block of it is absent or foreign, or
 another asking's claim) — with the state it sets cleared by `forget_guard_state`.
 
+## Mutation round 3: the decline arm survived, and why
+
+At `dcf47c18`, eleven of twelve controls died. The survivor was
+`batch_a_covered_blocks_refused_give_back_is_a_decline`: it called `covered_fault()` and
+asserted `Cover::Refused` and the state that left, so it never executed the handler's match
+arm — and the mutation (`Cover::Refused => { return EXCEPTION_CONTINUE_EXECUTION; }`) leaves
+that state, and the copy's bookkeeping, exactly as the decline does. The arm's *decision* was
+unpinned.
+
+Both halves are now driven through `on_write`, with a real write and `DecliningProbe` (the
+suite's existing decline harness) reading what got past the guards:
+
+- `batch_a_covered_blocks_refused_give_back_is_a_decline` — the give-back is refused
+  (`seams::arm_failed_give_back`); the write is declined, and the record T041 keeps names
+  `Gate::EveryViewRefused`, `refused`, `loops == 0`, with `terminals_in_test() == 1`. A handler
+  that resumed instead would fault again on the same read-only page and leave a record at
+  another gate (`Tail`), or none at all if the `desynced` fallback opened it — and the probe's
+  count would say so. The mutation now dies on the arm's own decision.
+- `batch_a_covered_blocks_given_back_write_is_resumed` — the complement: no refused
+  give-back, so the handler gives the block back, the store runs, `probe.declined() == 0`,
+  no record is taken, no `desynced` written. That is `Cover::Given` read from outside the
+  match.
+
 ## Mutations, one per behavioural test (after GREEN; each must kill exactly its test)
 
 Line numbers are this head's `crates/victory-gpu/src/watch.rs` (tests at 15524-16120).
@@ -327,10 +351,10 @@ Apply one at a time, run `batch_`, revert.
 | 9b | 5601 | `!(clean && protected)` → `true` (every block must be *surveyed*: the over-tight rule that failed the gate at `527f81e8`) | same test — "a span from one run to the next over a copy's blocks" |
 | 10 | 5604 | drop `g.absent.contains(block) \|\| g.held.contains(block)` | same test (an absent block is passed over) |
 | 11 | 5979 | drop the retry pass (a refused span's ranges are not re-protected) | `batch_a_refused_span_keeps_its_ranges` (both ranges lose `PAGE_READONLY`) |
-| 12 | 8256 | the `Cover::Refused` arm → `Cover::Given` (fall through to the store) | `batch_a_covered_blocks_refused_give_back_is_a_decline` |
+| 12 | 8256 | the `Cover::Refused` arm → `return EXCEPTION_CONTINUE_EXECUTION` (resume instead of decline) | `batch_a_covered_blocks_refused_give_back_is_a_decline` (the record's gate, or the probe's count) — and the arm's other half by `batch_a_covered_blocks_given_back_write_is_resumed` |
 | — | 5727 | `apply_runs`' empty-plan `return` → `if false` | **retired: no test can kill it.** It is a fast path, not a behaviour — with an empty plan `surveyed`/`pieces`/`spans` are empty, `if !plan.is_empty()` is false and `cover_here` with nothing `viewed` makes no call, so the mutation changes nothing observable. `batch_of_nothing_protects_nothing` stays as the regression pin the brief asked for, not as evidence of a guard. |
 
-(Tests: `watch.rs:15524-16150`. Lines move whenever the file grows by one; they are this
+(Tests: `watch.rs:15524-16230`. Lines move whenever the file grows by one; they are this
 head's.)
 
 ## The counters the arm reads (both arms, or the result is inconclusive)
@@ -357,14 +381,15 @@ cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windo
   -- --test-threads=1 batch_
 ```
 
-Expected: `15 passed; 0 failed; 1 ignored`. Eleven of the fifteen are this lane's
+Expected: `16 passed; 0 failed; 1 ignored`. Twelve of the sixteen are this lane's
 (`watch::tests::batch_watches_exactly…`, `batch_joins_only…`, `batch_fault_on_a_covered…`,
 `batch_above_the_cap…`, `batch_off_makes…`, `batch_of_nothing…`,
 `batch_the_frame_allowance_stops_after_its_calls`,
 `batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on`,
 `batch_a_span_never_reaches_over_a_hole_or_anothers_memory`,
 `batch_a_refused_span_keeps_its_ranges`,
-`batch_a_covered_blocks_refused_give_back_is_a_decline`); the other four are the
+`batch_a_covered_blocks_refused_give_back_is_a_decline`,
+`batch_a_covered_blocks_given_back_write_is_resumed`); the other four are the
 pre-existing tests the `batch_` substring also selects
 (`host::pending::notes_batch_into_the_highest_value`, `indirect::tests::batch_tables`,
 `indirect::tests::warp_batch_charges_every_execution`,
