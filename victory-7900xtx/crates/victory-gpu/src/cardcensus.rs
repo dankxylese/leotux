@@ -2855,4 +2855,408 @@ mod tests {
             );
         }
     }
+
+    // ---- the host's side of the mask: one call per pre-join declaration -----
+    //
+    // `mask` has no caller at `f58f2b65`, so every copy line and the head print
+    // `0 / 0` on a live run. The production round adds, beside the existing
+    // `declaration(...)` in `card_before`'s pre-join loop, one
+    // `cardcensus::mask(shadow.span(), from, to, class, stage)` per declaration,
+    // with `from`/`to` the declaration's OWN `[address, end)` of title memory as
+    // offsets from the copy's `span()`: `r.0 - copy_start` and `r.1 -
+    // copy_start`, never the compare's clamped `CardSpan` (which rounds a
+    // declaration lying outside the copy into it) and never a length the
+    // compare rounded up to whole pieces. A declaration whose extent is not
+    // wholly inside the copy is SKIPPED, not handed to the mask: `Refused::
+    // Beyond` voids the copy's whole pair (`?`) and a declaration past the
+    // copy's end — `gpu_writes` clamps it to zero bytes — names none of the
+    // copy's pieces. The five tests below are the wire: each drives the pair
+    // its fixture must print, then requires the host to make the call that
+    // prints it.
+
+    /// One `cardcensus::mask(` call: where it is, its arguments, the loop it is
+    /// made in and that loop's own header and extent-field names.
+    struct PreJoinMask {
+        /// The call's byte offset in `host.rs`.
+        at: usize,
+        /// Its arguments, as written.
+        args: Vec<String>,
+        /// The `{`…`}` of the `for` block that runs it once per declaration.
+        loop_body: (usize, usize),
+        /// That loop's header, `for ((start, end, class, compute), span) in …`.
+        pattern: String,
+        /// The names the header gives the declaration's start and end — `r.0`
+        /// and `r.1` in the brief.
+        extent: (String, String),
+    }
+
+    /// The mask call `card_before` makes beside its pre-join declaration, or
+    /// what is wrong with the source. There is none at `f58f2b65`: that is the
+    /// lane's first RED, and each test says which behaviour it is missing.
+    fn pre_join_mask(text: &str) -> Result<PreJoinMask, String> {
+        let (from, to) = body(text, "fn card_before(").ok_or("host.rs: no `fn card_before(`")?;
+        let (at, args) = call_in(text, "mask", (from, to))?;
+        let loops = loops(text, (from, to));
+        let (open, close) = innermost_loop(&loops, at).ok_or_else(|| {
+            format!(
+                "host.rs:{}: the mask is made once for the copy, not once per declared range",
+                line_of(text, at)
+            )
+        })?;
+        let (keyword, _, _) = *loops
+            .iter()
+            .find(|&&(_, o, c)| (o, c) == (open, close))
+            .ok_or("host.rs: the mask is not made in a `for` loop")?;
+        let pattern = text[keyword..open].to_string();
+        let extent = declaration_extent(text, keyword, open)?;
+        Ok(PreJoinMask {
+            at,
+            args,
+            loop_body: (open, close),
+            pattern,
+            extent,
+        })
+    }
+
+    /// The two field names the pre-join loop gives a declaration's extent, from
+    /// its own header. The mask has to be handed the declaration's own bytes,
+    /// so the loop cannot throw the extent away (`_`): a pair nobody can trace
+    /// back to a declaration is what this lane exists to prevent.
+    fn declaration_extent(
+        text: &str,
+        keyword: usize,
+        open: usize,
+    ) -> Result<(String, String), String> {
+        let header = &text[keyword..open];
+        let inner = header.find("((").map(|i| i + 2).ok_or_else(|| {
+            format!(
+                "host.rs:{}: the pre-join loop's pattern is not a declaration tuple: {header:?}",
+                line_of(text, keyword)
+            )
+        })?;
+        let close = header[inner..]
+            .find(')')
+            .map(|i| inner + i)
+            .ok_or_else(|| {
+                format!(
+                    "host.rs:{}: the declaration tuple does not close: {header:?}",
+                    line_of(text, keyword)
+                )
+            })?;
+        let fields: Vec<&str> = header[inner..close].split(',').map(str::trim).collect();
+        if fields.len() != 4 {
+            return Err(format!(
+                "host.rs:{}: a declaration is its extent, its class and the stage that made it: {header:?}",
+                line_of(text, keyword)
+            ));
+        }
+        for (field, name) in fields[..2].iter().zip(["start", "end"]) {
+            if *field == "_" {
+                return Err(format!(
+                    "host.rs:{}: the pre-join loop throws the declaration's {name} away ({header:?}): the mask cannot be handed an extent the loop never named",
+                    line_of(text, keyword)
+                ));
+            }
+        }
+        Ok((fields[0].to_string(), fields[1].to_string()))
+    }
+
+    /// Whether `expr` names `ident` as an identifier, not as part of a longer
+    /// word: reading a call's arguments, `end` is not `extend`.
+    fn mentions(expr: &str, ident: &str) -> bool {
+        expr.match_indices(ident).any(|(at, _)| {
+            let before = expr[..at].chars().next_back();
+            let after = expr[at + ident.len()..].chars().next();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    }
+
+    /// The contract the host's pre-join mask call keeps whatever fixture a test
+    /// names: one call, five arguments, keyed by the copy, made beside
+    /// `declaration` in the loop that runs once per declaration, before the
+    /// join, and handed the loop's own extent fields as offsets from the copy's
+    /// start.
+    fn check_pre_join_mask(text: &str) -> Result<PreJoinMask, String> {
+        let site = pre_join_mask(text)?;
+        let args = &site.args;
+        let at = line_of(text, site.at);
+        if args.len() != 5 {
+            return Err(format!(
+                "host.rs:{at}: mask takes the copy's span, the declaration's own [from, to), its class and stage: {args:?}"
+            ));
+        }
+        if !args[0].contains("shadow.span()") {
+            return Err(format!(
+                "host.rs:{at}: the mask is keyed by {:?}, not the copy's `shadow.span()` — the key the declaration and the plan use: {args:?}",
+                args[0]
+            ));
+        }
+        let body = &text[site.loop_body.0..site.loop_body.1];
+        if occurrences(body, "cardcensus::declaration(").is_empty() {
+            return Err(format!(
+                "host.rs:{at}: the mask is not made beside the declaration it belongs to, in the loop that runs once per declaration: {args:?}"
+            ));
+        }
+        if !occurrences(body, "plan.ranges.push(").is_empty() {
+            return Err(format!(
+                "host.rs:{at}: the mask is made in the loop that pushes the joined ranges: the pre-join declarations are what it measures, and the join has already merged their extents"
+            ));
+        }
+        let (start, end) = &site.extent;
+        for (arg, field) in [(1usize, start), (2usize, end)] {
+            if !mentions(&args[arg], field) || !mentions(&args[arg], "copy_start") {
+                return Err(format!(
+                    "host.rs:{at}: mask's argument {} is {:?}: it must be the declaration's own `{field}` as an offset from the copy's start (`copy_start`) — not the compare's clamped span, whose extent has already been cut to the copy and truncated to u32",
+                    arg + 1,
+                    args[arg]
+                ));
+            }
+        }
+        for bad in ["span.from", "span.to", "pieces", "clamp(", "min("] {
+            if args[1..3].iter().any(|a| a.contains(bad)) {
+                return Err(format!(
+                    "host.rs:{at}: the extent is {:?}: the mask must be handed the declaration's own bytes — a clamped or rounded extent moves pieces between the pair's two halves and the mask cannot tell",
+                    &args[1..3]
+                ));
+            }
+        }
+        for wanted in ["class", "stage"] {
+            if !args.iter().any(|a| mentions(a.as_str(), wanted)) {
+                return Err(format!(
+                    "host.rs:{at}: mask is not handed the declaration's `{wanted}`: {args:?}"
+                ));
+            }
+        }
+        Ok(site)
+    }
+
+    #[test]
+    fn a_whole_copy_declaration_is_masked_with_the_copy_s_own_extent() {
+        let _turn = fresh();
+        // The host's side of a whole-copy declaration: a copy of two pieces,
+        // and a dword store over all of it, declared at the absolute title
+        // addresses `[0x10000, 0x30000)`. Its offsets from the copy's start
+        // are `(0, 0x20000)`, and that is the extent the mask must be handed.
+        const SPAN: (u64, u64) = (0x1_0000, 0x2_0000);
+        let (from, to) = (0x1_0000 - SPAN.0, 0x3_0000 - SPAN.0);
+        assert_eq!((from, to), (0, 0x2_0000));
+        mask(SPAN, from, to, Class::DWORD, Stage::Compute);
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, SPAN);
+        assert_eq!(mask_pair(&copy), Some(("2", "2")), "{copy}");
+        assert_eq!(mask_pair(&lines[0]), Some(("2", "2")), "{}", lines[0]);
+        // And `card_before` makes that call: once per declaration, beside the
+        // `declaration(...)` that keeps the count, keyed by the copy.
+        const HOST: &str = include_str!("host.rs");
+        check_pre_join_mask(HOST)
+            .unwrap_or_else(|why| panic!("a whole-copy declaration never reaches the mask: {why}"));
+    }
+
+    #[test]
+    fn a_declaration_over_part_of_the_copy_names_the_pieces_it_touches_once() {
+        let _turn = fresh();
+        // Four pieces. Two dword declarations, overlapping on the first piece:
+        // `[0, 0x10000)` names piece 0, `[0x8000, 0x18000)` names pieces 0 and
+        // 1. Two pieces are named, each once; the copy's other two pieces are
+        // not in the denominator — it is the declared set (§8 (b)), not the
+        // grid.
+        const SPAN: (u64, u64) = (0x1_0000, 0x4_0000);
+        assert_eq!(pieces_of(SPAN), 4);
+        mask(
+            SPAN,
+            0x1_0000 - SPAN.0,
+            0x2_0000 - SPAN.0,
+            Class::DWORD,
+            Stage::Compute,
+        );
+        mask(
+            SPAN,
+            0x1_8000 - SPAN.0,
+            0x2_8000 - SPAN.0,
+            Class::DWORD,
+            Stage::Compute,
+        );
+        let copy = copy_line(&drained(1.0), SPAN);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("2", "2")),
+            "two pieces named, each once, and both dword-only: {copy}"
+        );
+        // The call is made per declaration, from the copy's declared ranges —
+        // not once per copy and not over the join's merged spans, which would
+        // count each piece once however many declarations named it.
+        const HOST: &str = include_str!("host.rs");
+        let site = check_pre_join_mask(HOST).unwrap_or_else(|why| {
+            panic!("a declaration over part of the copy names nothing: {why}")
+        });
+        assert!(
+            site.pattern.contains("ranges.iter()"),
+            "host.rs:{}: the mask's loop walks {:?}, not the copy's declared ranges (`ranges.iter()`), so it is not one call per declaration: {}",
+            line_of(HOST, site.at),
+            site.pattern,
+            "a piece named by two declarations must still be counted once"
+        );
+    }
+
+    #[test]
+    fn a_declaration_ending_mid_piece_marks_that_piece_and_no_other() {
+        let _turn = fresh();
+        // A copy that begins inside a piece: 0x38000..0x50000 is two pieces of
+        // the compare's grid, cut at 0x40000, and piece 0 holds the copy's
+        // offset 0.
+        const OFF: (u64, u64) = (0x3_8000, 0x1_8000);
+        assert_eq!(pieces_of(OFF), 2);
+        // One dword declaration, absolute `[0x39000, 0x3f000)`: the copy's
+        // offsets `[0x1000, 0x7000)`, inside piece 0 and ending mid-piece. One
+        // piece is touched, so the pair is 1 / 1.
+        let (from, to) = (0x3_9000 - OFF.0, 0x3_f000 - OFF.0);
+        assert_eq!((from, to), (0x1000, 0x7000));
+        mask(OFF, from, to, Class::DWORD, Stage::Compute);
+        let copy = copy_line(&drained(1.0), OFF);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("1", "1")),
+            "the declaration's last byte lands mid-piece: that piece is named, and no other: {copy}"
+        );
+        // The length the compare rounds this declaration to is one whole piece
+        // (0x10000 bytes), because that is what it hashes. A caller that used
+        // it as the declaration's length would hand the mask `[0x1000,
+        // 0x11000)`, reach into the next piece, and print 2 / 2 — so this
+        // assertion, and only this one, is what dies when the extent comes from
+        // the CardSpan instead of the declaration's own end (`r.1`).
+        mask(OFF, from, from + 0x1_0000, Class::DWORD, Stage::Compute);
+        let copy = copy_line(&drained(1.0), OFF);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("2", "2")),
+            "the rounded length crosses the piece boundary; the exact extent above must not: {copy}"
+        );
+        // And the host passes the loop's own end: no `span.to`, no `pieces`.
+        const HOST: &str = include_str!("host.rs");
+        check_pre_join_mask(HOST).unwrap_or_else(|why| {
+            panic!("a declaration ending mid-piece is not masked exactly: {why}")
+        });
+    }
+
+    #[test]
+    fn a_declaration_outside_the_copy_is_skipped_and_the_pair_stands() {
+        let _turn = fresh();
+        // The copy's declarations, and one a shader's range past the copy's end
+        // makes: `gpu_writes` clamps its length to what is left of the copy, so
+        // it is empty and wholly outside. The host skips it; the pair and the
+        // head total are the inside declaration's alone.
+        const SPAN: (u64, u64) = (0x5_0000, 0x2_0000);
+        mask(
+            SPAN,
+            0x5_0000 - SPAN.0,
+            0x7_0000 - SPAN.0,
+            Class::DWORD,
+            Stage::Compute,
+        );
+        let outside = (0x7_0000u64, 0x7_1000u64);
+        assert!(
+            outside.0 >= SPAN.0 + SPAN.1,
+            "the declaration lies past the copy's end"
+        );
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, SPAN);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("2", "2")),
+            "a declaration outside the copy corrupts neither the pair nor the head: {copy}"
+        );
+        assert_eq!(mask_pair(&lines[0]), Some(("2", "2")), "{}", lines[0]);
+        // What the alternative prints, and why it is not taken: handed to the
+        // mask, the same extent is a refusal that clears what the copy had
+        // already counted — a `?` over a grid nothing measured, for a
+        // declaration that names none of the copy's pieces.
+        const OTHER: (u64, u64) = (0x6_0000, 0x1_0000);
+        mask(OTHER, 0, 0x1_0000, Class::DWORD, Stage::Compute);
+        let (from, to) = (OTHER.1 + 0x1000, OTHER.1 + 0x2000);
+        assert!(
+            from > OTHER.1 && to > OTHER.1,
+            "the extent lies past the copy"
+        );
+        mask(OTHER, from, to, Class::DWORD, Stage::Compute);
+        let copy = copy_line(&drained(1.0), OTHER);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("?", "1")),
+            "Beyond names the refusal and clears the pair: the host must skip instead: {copy}"
+        );
+        assert!(
+            copy.contains("(mask refused: a declaration lies outside the copy)"),
+            "{copy}"
+        );
+        // The guard: the call stands under a condition on the copy's length.
+        const HOST: &str = include_str!("host.rs");
+        let site = check_pre_join_mask(HOST)
+            .unwrap_or_else(|why| panic!("an extent outside the copy is not guarded: {why}"));
+        let window = &HOST[site.loop_body.0..site.at];
+        assert!(
+            !occurrences(window, "if ").is_empty(),
+            "host.rs:{}: the mask is called unconditionally: an extent outside the copy refuses the copy's whole pair",
+            line_of(HOST, site.at)
+        );
+        assert!(
+            !occurrences(window, "copy_len").is_empty(),
+            "host.rs:{}: the guard does not bound the extent by the copy's length (`copy_len`), so `Refused::Beyond` can void the pair for a declaration that names none of its pieces",
+            line_of(HOST, site.at)
+        );
+    }
+
+    #[test]
+    fn the_head_aggregates_each_copy_s_declared_pieces() {
+        let _turn = fresh();
+        // Two copies: the first with a dword piece and a typed one, the second
+        // wholly dword. Their declarations are absolute `[0x80000, 0xa0000)`
+        // in two halves and `[0xb0000, 0xd0000)` whole.
+        const FIRST: (u64, u64) = (0x8_0000, 0x2_0000);
+        const SECOND: (u64, u64) = (0xb_0000, 0x2_0000);
+        mask(
+            FIRST,
+            0x8_0000 - FIRST.0,
+            0x9_0000 - FIRST.0,
+            Class::DWORD,
+            Stage::Compute,
+        );
+        mask(
+            FIRST,
+            0x9_0000 - FIRST.0,
+            0xa_0000 - FIRST.0,
+            Class::TYPED,
+            Stage::Compute,
+        );
+        mask(
+            SECOND,
+            0xb_0000 - SECOND.0,
+            0xd_0000 - SECOND.0,
+            Class::DWORD,
+            Stage::Compute,
+        );
+        // Three frames: the pair is a set of pieces and is not divided by them.
+        let lines = drained(3.0);
+        assert_eq!(mask_pair(&lines[0]), Some(("3", "4")), "{}", lines[0]);
+        assert!(
+            lines[0].contains("; dword-only 3 / 4 declared; the most:"),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(mask_pair(&copy_line(&lines, FIRST)), Some(("1", "2")));
+        assert_eq!(mask_pair(&copy_line(&lines, SECOND)), Some(("2", "2")));
+        // Which is only true because every declaration is keyed to its own
+        // copy's span: a mask made against the span of the first declaration
+        // the tick saw would total one copy and print it as the frame's.
+        const HOST: &str = include_str!("host.rs");
+        let site = check_pre_join_mask(HOST).unwrap_or_else(|why| {
+            panic!("the head cannot aggregate a pair the host never makes: {why}")
+        });
+        assert!(
+            site.args[0].contains("shadow.span()"),
+            "host.rs:{}: the mask is not keyed by the copy the declaration is on: {:?}",
+            line_of(HOST, site.at),
+            site.args[0]
+        );
+    }
 }
