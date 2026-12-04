@@ -130,9 +130,11 @@ impl Account {
 ```
 
 `in_scope_runs` is interval subtraction within one piece and returns `None` when
-more than `MAXSPLIT` runs remain — the piece is `part_pending`, excluded whole,
-and its bytes go to that term and to no other. `hist` is of card-side pieces
-only: a piece with no card side is not in scope, it is `no_card_side`.
+the piece holds more than `MAXSPLIT` pending runs — the piece is `part_pending`,
+excluded whole, and its bytes go to that term and to no other. Four excluded runs
+leave five in-scope runs, which is the case the dispatch ceiling is sized for and
+the boundary test 2 pins. `hist` is of card-side pieces only: a piece with no
+card side is not in scope, it is `no_card_side`.
 
 `closes()` is the arithmetic the design requires V4 to see printed: **every byte
 of `carded` lands in exactly one of four terms**, and a split piece's bytes are
@@ -398,13 +400,13 @@ matches more than one path is a gate failure (both ledger tests share the
 | # | full path | line | first missing name(s) | then asserts |
 |---|---|---|---|---|
 | 1 | `host::upcheck::tests::the_two_axes_cover_every_word_once` | `upcheck.rs:1392` | `standing` (`:1413`), `Sample`, `Cell`, `Standing`, `Sent`, `Taken`, `PendingCause` | 162 cases, the eight bucket counts exactly (16/8/8/4/4 in scope, 80 pending, 40 unmapped, 2 no-side), and no `(sent, taken)` combination moves a cell |
-| 2 | `host::upcheck::tests::the_look_line_accounts_for_every_byte` | `:1464` | `in_scope_runs` (`:1476`), `account` (`:1481`), `LookPiece`, `Account` | `compared + pending + part_pending + no_card_side == carded`; a split piece leaves two runs and is compared once; `dispatches 3`, reference 4, ceiling 10, `hist [1,1,0,0,0,1]` |
-| 3 | `host::upcheck::tests::sent_ever_sees_ranges_the_cap_dropped` | `:1503` | `piece_index` (`:1509`), `Knowns` (`:1532`), `Sent` | the copy's own grid (`piece_index(0x8000-span, 32768) == 1`); 129 pieces marked / 128 whole on a clipped copy; 2 048 marked on 128 MiB where the at-send cap looked at 1 024; `lost 129` when a small cap clears |
-| 4 | `host::upcheck::tests::a_page_never_taken_is_scored_not_skipped` | `:1543` | `takenness` (`:1544`), `Taken`, `standing` (`:1552`) | `pages == 0` is `never-taken` **and** the word is scored `CARD-ONLY`, not put in a validity bucket |
-| 5 | `host::upcheck::tests::the_ledger_gives_every_word_one_fate` | `:1563` | `fate` (`:1579`), `Before`, `Now`, `Fate`, `LookMap`, `ledger` (`:1590`) | ten fates, one per shape; each ambiguous shape takes the earlier fate; the ten-word map closes at `W1 = 10`, `fail-count 2`, line says `closes yes` / `identity_ok` |
-| 6 | `host::upcheck::tests::the_ledger_refuses_a_drained_basis` | `:1610` | `MapStamp`, `LookMap`, `ledger`, `Join`, `Basis` | the map's own frame and length are the basis; a stamp of 99/5 over a 100/3 map gives `Basis::Drained`, `closes no`, `since frame 100` |
-| 7 | `host::upcheck::tests::anchor_only_is_vanished` | `:1639` | `anchor_only`/`identity_ok` fields, `ledger` (`:1644`) | the residual is 6 and `vanished` is 6; drifting one fate by one still closes the sum and prints `MISMATCH` |
-| 8 | `host::upcheck::tests::the_verdict_is_fail_first` | `:1666` | `verdict`, `Terms`, `Verdict` | all 32 cases partition; `fail > 0` with `appeared = 12 751 750` is still FAIL; a late-only cell and a failed gate are INCONCLUSIVE |
+| 2 | `host::upcheck::tests::the_look_line_accounts_for_every_byte` | `:1464` | `in_scope_runs` (`:1476`), `account` (`:1488`), `LookPiece`, `Account` | `compared + pending + part_pending + no_card_side == carded`; a split piece leaves two runs and is compared once; `dispatches 3`, reference 4, ceiling 10, `hist [1,1,0,0,0,1]` |
+| 3 | `host::upcheck::tests::sent_ever_sees_ranges_the_cap_dropped` | `:1510` | `piece_index` (`:1516`), `Knowns` (`:1539`), `Sent` | the copy's own grid (`piece_index(0x8000-span, 32768) == 1`); 129 pieces marked / 128 whole on a clipped copy; 2 048 marked on 128 MiB where the at-send cap looked at 1 024; `lost 129` when a small cap clears |
+| 4 | `host::upcheck::tests::a_page_never_taken_is_scored_not_skipped` | `:1550` | `takenness` (`:1551`), `Taken`, `standing` (`:1559`) | `pages == 0` is `never-taken` **and** the word is scored `CARD-ONLY`, not put in a validity bucket |
+| 5 | `host::upcheck::tests::the_ledger_gives_every_word_one_fate` | `:1570` | `fate` (`:1586`), `Before`, `Now`, `Fate`, `LookMap`, `ledger` (`:1597`) | ten fates, one per shape; each ambiguous shape takes the earlier fate; the ten-word map closes at `W1 = 10`, `fail-count 2`, line says `closes yes` / `identity_ok` |
+| 6 | `host::upcheck::tests::the_ledger_refuses_a_drained_basis` | `:1617` | `MapStamp`, `LookMap`, `ledger`, `Join`, `Basis` | the map's own frame and length are the basis; a stamp of 99/5 over a 100/3 map gives `Basis::Drained`, `closes no`, `since frame 100` |
+| 7 | `host::upcheck::tests::anchor_only_is_vanished` | `:1646` | `anchor_only`/`identity_ok` fields, `ledger` (`:1651`) | the residual is 6 and `vanished` is 6; drifting one fate by one still closes the sum and prints `MISMATCH` |
+| 8 | `host::upcheck::tests::the_verdict_is_fail_first` | `:1673` | `verdict`, `Terms`, `Verdict` | all 32 cases partition; `fail > 0` with `appeared = 12 751 750` is still FAIL; a late-only cell and a failed gate are INCONCLUSIVE |
 | 9 | `shadow::relay_tests::pending_is_dirty_union_sent` | `shadow.rs:1530` | `crate::host::upcheck::pending_ranges` (E0432, `:1522`), `Shadow::card_sent_now` / `card_pending_now` (E0599) | `pending` is the union `(0x1000, 0x3000)`; the sent run is covered (`:1545`); a copy with no card side has none |
 | 10 | `faultbook::book_tests::the_first_record_of_a_book_is_not_its_first_frame` | `faultbook.rs:167` | `decode` (`:175`), `Decoded` | first/last frame is 1625/1664 from the first `Frame` record, not record 0; 43 records; no Frame → `None`; a cut record is ignored |
 | 11 | `faultbook::book_tests::the_offset_comes_from_the_calibration_books` | `:196` | `derive_offset` (`:199`) | `min(m) − 1/30 = 14.7407 ± 0.005`, spread ≤ 0.05, and not the naive median 14.786; fewer than 8 books → `None` |
