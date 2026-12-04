@@ -1,6 +1,8 @@
 # GUARD_BATCH — a bounded guard batch (`VICTORY_GUARD_BATCH`)
 
-State: **production-ready**. Branch `leotux-guard-batch`, worktree `worktrees/guard-batch`.
+State: **merge-ready, switch off** — the three findings of the merge review are fixed at
+`ccb5195c`, and the switch stays off until an arm measures it. Branch `leotux-guard-batch`,
+worktree `worktrees/guard-batch`.
 
 **Measured RED at the tests-only head** (`run-dirs/review-gates/guard-batch/red-62416a2e.log`):
 30 unresolved-symbol errors and nothing else. Five of them (`Views`,
@@ -385,10 +387,18 @@ and the coalescing ones) are **not** batch-aware: they assert today's calls and 
 only with the switch unset, which is what the gate and the first arm run. Do not export
 `VICTORY_GUARD_BATCH` around the full serial gate.
 
-## Production commits (as landed)
+## Commits, as landed
 
-1. `guard-batch: the switch, the merge and the frame allowance` — steps 1-3 above.
-2. `docs: guard-batch lane log and the measurement's reading` — this file.
+1. `b60d9c97` the batch's tests (the merge, the cap, the covered block) — tests only.
+2. `62416a2e`, `fdf99b34` the covered block's test, and its move into `mod tests`.
+3. `a3da34db` the switch, the merge, the frame allowance and the covered block.
+4. `d88094b6` the counters, the mutations, the reading.
+5. `4ce74993` a span may not claim a block another asking has.
+6. `81506f5f` `covered` is a `Blocks` bit, read by value like `protected`.
+7. `292c0a5d` the watch set by offset, and the covered block keeps its bit.
+8. `ce641fa5` the controls the seams hid, and one claim withdrawn.
+9. `ccb5195c` a span only where one call may be asked, and two answers fixed — the merge
+   review's three findings, the cosmetics, and three tests.
 
 Lane rules kept: no cargo, no rustc, no tests, no game, no units; TODO/strategy/closed-paths
 untouched.
