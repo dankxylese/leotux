@@ -667,7 +667,24 @@ run105-review's "RELAY_COPY unset" is corrected in the record. The next
 one-factor discriminator is `VICTORY_RELAY=0` on the same binary: its
 conditions are written and reviewed (`run-dirs/leotux-t017/conditions-relay0.txt`,
 four verdicts, the last PASS WITH NOTES with cosmetic notes only) and it is
-queued as run108-t017-relay0 awaiting the owner's explicit green light. The instrument/population design is
+queued as run108-t017-relay0 awaiting the owner's explicit green light.
+
+**run108-t017-relay0 ran (2026-12-04 00:05Z) and is valid-world-run**: the switch
+took (zero relay / sent-ahead / fetch-check lines), the scene was reached (96
+card lines between the last sub-10-copy look and the first qualified one, onset
+frame 1481), and nine population-qualified looks (102-104 copies, 1018-1028 MB)
+followed to onset+134 s. With the relay's send/merge class structurally absent
+the divergence **persisted and grew** 1,314,076 -> 27,115,879 words (16 spans per
+look; the five reference spans at seven consecutive looks, 6.15M -> 12.05M
+words). The pre-registered persistence row is met (last 20.6x the first, last
+>= 1M, nine looks from onset with the last at +134 s) => **consistent with
+H3-family; H2 is contradicted for the mass**. No T017 verdict, no FPS or
+KEEP/REVERT; the tracker refuses an FPS comparison as `inconclusive-workload`.
+The arm is slow by construction: every submission takes the waited path, the
+GPU is idle behind the CPU (median 4% busy), and the only sub-1-FPS samples are
+the at-rest looks themselves (each holds the submission lock ~12 s). Next
+instrument is run107's per-cell ledger, which can name the producer; the census
+that would have helped is merged but this binary predates it. The instrument/population design is
 `run-dirs/fleet/run102-instrument-design.md`; its arm is run107, not yet built
 or queued.
 
