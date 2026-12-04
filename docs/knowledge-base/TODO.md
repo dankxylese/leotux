@@ -883,9 +883,20 @@ stays off until the confirming run. Confirming run `run111-t043-guard` (candidat
 Evidence: `run110-protect-coalesce.log:209-240`, `trace:15425`, the two triage
 reports of 2026-12-04.
 
-Done when: the record survives a partially refused give-back (test), the door
-resumes the store in a fixture, the confirming run holds or the record names the
-region, and a control run isolates the trigger.
+Update 2026-12-04: the fix is merged (`2e7cc13e`) and **run111 crashed early**
+(66 s, before the world) at `victory-image+0x18849c`, writing `0x89c6ffe8` in the
+same 174 MB copy, with the same Δ state (`gate=tail … opened=1 writable=false …
+regions=false/true regions_at=0x89c60000+0x10000/0x2/0x88af0000 … desynced=false`).
+The four proven sites held; the state arose at one of the three still unpatched
+(`apply_runs`' tail, `open_fault`'s one-view give-back, the fallback's one-view
+give-back), and `opened=1` with `writable=false` says an open can answer without
+proving the page — every resume path needs the post-open check, not only the door.
+Next: the three sites plus the per-path check (lane in flight), then
+`run113-t043-door` with the door ON and the fault book at 40-64 s.
+
+Done when: the record survives a partially refused give-back (test), every resume
+path proves the page after opening it, the door's run holds (or its records name
+every Δ and the site's counter), and a control run isolates the trigger.
 
 ## [ ] T044 — The title's null container read (the run107b crash)
 
