@@ -200,9 +200,50 @@ the batch's over-coverage is *zero* — the gap is a copy's already — and the 
 permission to over-cover is pinned where it actually bites, in (b) and in (a)'s new
 `covered == []`.
 
+## Mutation round 1: four killed, four survived — the four now
+
+The orchestrator's first control round (`mut-*.log`) killed 1, 2, 3 and 4 and left four
+alive — the frame comparison, the switch, the empty-plan return, and `covered_fault`'s
+`protected` guard. Two of them survived for the same reason: **a test that arms a seam cannot
+notice the production question behind it.** Settled one by one:
+
+- **Frame allowance (5).** `arm_batch_cap` was never a bypass — it supplies the *value* of the
+  allowance, and both comparisons read it. The gap was in the test: `batch_above_the_cap…`
+  drove `batched`'s `spans.len() > cap` (the per-plan cap), never `batch_allowed`'s
+  `spent + calls > cap` (the frame's), so disabling the frame comparison changed nothing it
+  could see. New test `batch_the_frame_allowance_stops_after_its_calls`: two askings, one
+  frame, allowance 1 — the first's plan fits and is taken, the second's *also* fits the cap
+  and is refused because the frame has spent it, so it protects one call a run. With the
+  comparison forced false the second asking batches and the assertion fails. The seam stays
+  and replaces exactly one thing: the number `BATCH_CALLS_MAX` (64) that a single-threaded
+  test cannot otherwise reach.
+- **Switch (6).** `batch_off_makes_the_calls_it_makes_today` armed the seam to `false`, so a
+  `guard_batch()` forced to `true` was invisible to it. It no longer arms the seam: it
+  asserts `guard_batch() == crate::switch::on("VICTORY_GUARD_BATCH")` and `!guard_batch()` —
+  the production question, read fresh (no `OnceLock` in `guard_batch`, unlike `toggled!`'s
+  switches) — and then makes the five calls. With the switch forced on, it fails on the
+  assertion before the count. `switch::on` needs no environment *change*: the suite runs with
+  the variable unset, which is the state it pins, and a run that exported it would fail here
+  first and say so.
+- **`covered_fault`'s `protected` guard (7, the orchestrator's own).** Not defensive: a page
+  mapped anew over a covered block is guarded by `views_mapped` and the block is a copy's
+  again while the batch's record is still there — and opening it then would take a copy's
+  protection away with nothing noted. New test
+  `batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on` puts a covered block back
+  in `protected` (the state that leaves) and asserts `covered_fault` answers false and leaves
+  the page read-only with the record standing.
+- **Empty-plan `return` (retired).** The mutation is not behaviourally meaningful: an empty
+  plan makes no call with or without it (nothing surveyed, no span, `cover_here` with nothing
+  `viewed`), so no black-box test can kill it. The claim is withdrawn; the test stays as the
+  brief's regression pin.
+
+Eight tests now: the six above, `batch_above_the_cap…` unchanged, plus these two. The focused
+`batch_` filter therefore selects **12 passed, 1 ignored** (eight of mine + the four
+pre-existing; `indirect::tests::batch_costs` stays ignored).
+
 ## Mutations, one per behavioural test (after GREEN; each must kill exactly its test)
 
-Line numbers are this head's `crates/victory-gpu/src/watch.rs` (tests at 15447-15740).
+Line numbers are this head's `crates/victory-gpu/src/watch.rs` (tests at 15524-15905).
 Apply one at a time, run `batch_`, revert.
 
 | # | line | the one-line change | must kill |
@@ -210,12 +251,13 @@ Apply one at a time, run `batch_`, revert.
 | 1 | 5587 | in `batched`, `from - *end <= gap` → `false` (no join ever) | `batch_watches_exactly_the_pages_its_ranges_cover` (`on` becomes two calls) |
 | 2 | 5587 | `<= gap` → `< gap` (a gap of exactly 16 stops joining) | `batch_joins_only_across_a_gap_of_the_batch_max` (`(0,18)` becomes `(0,1),(17,18)`) |
 | 3 | 8075 | in `covered_fault`, `std::slice::from_ref(&block)` → the whole span (pass `from..to`) | `batch_fault_on_a_covered_block_is_foreign` (`protection_of(range)` no longer `PAGE_READONLY`) |
-| 4 | 5967 | in the note, drop `PROTECTED.set(block)` from the covered branch | `batch_fault_on_a_covered_block_is_foreign` (`PROTECTED.any(block)` false: the bit a give-back and the handler know a block by) |
-| 4b | 5968 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(block)` false: the span made a non-range block a copy's) |
-| 5 | 5542 | in `batch_allowed`, `spent + calls > cap` → `false` (the allowance ignored) | `batch_above_the_cap_falls_back_to_the_ranges` (cap-1 arm makes two calls) |
-| 6 | 5496 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (5 calls become 1) |
-| 7 | 5684 | `apply_runs`' `if runs.is_empty() && covers.is_empty() { return; }` → no early return, and a one-block span protected for it | `batch_of_nothing_protects_nothing` |
-| 8 | 5819 | in the span's validation, `!g.protecting.contains_key(&block)` → `true` (a span may claim another asking's block) | none of the six: it is the one-claim-per-block invariant, which a single-threaded fixture cannot see. A review item, not a mutation. |
+| 4 | 5967 | in the note, drop `PROTECTED.set(block)` from the covered branch | `batch_fault_on_a_covered_block_is_foreign` (`PROTECTED.any(block)` false) |
+| 4b | 5968 | in the note, `g.covered.insert(block)` → also `g.clean.insert(block)` | `batch_fault_on_a_covered_block_is_foreign` (`!g.clean.contains(block)` false) |
+| 5 | 5542 | in `batch_allowed`, `spent + calls > cap` → `false` (the frame's comparison ignored) | `batch_the_frame_allowance_stops_after_its_calls` (the second asking batches) |
+| 6 | 5496 | in `guard_batch`, `crate::switch::on("VICTORY_GUARD_BATCH")` → `true` (on by default) | `batch_off_makes_the_calls_it_makes_today` (it reads the switch, not a seam: 5 calls become 1) |
+| 7 | 8071 | in `covered_fault`, drop `|| g.protected.contains(block)` | `batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on` (the block is opened and charged to nothing) |
+| 8 | 5819 | in the span's validation, `!g.protecting.contains_key(&block)` → `true` (a span may claim another asking's block) | none of the eight: the one-claim-per-block invariant, which a single-threaded fixture cannot see. A review item. |
+| — | 5684 | `apply_runs`' empty-plan `return` → `if false` | **retired: no test can kill it.** It is a fast path, not a behaviour — with an empty plan `surveyed`/`pieces`/`spans` are empty, `if !plan.is_empty()` is false and `cover_here` with nothing `viewed` makes no call, so the mutation changes nothing observable. `batch_of_nothing_protects_nothing` stays as the regression pin the brief asked for (an empty watch set protects nothing), not as evidence of a guard. |
 
 (Tests: `watch.rs:15520-15790`. Lines move whenever the file grows by one; they are this
 head's.)
@@ -280,8 +322,16 @@ cargo test --profile diag -p victory-gpu --lib --locked --target x86_64-pc-windo
   -- --test-threads=1 batch_
 ```
 
-Expected: `6 passed; 0 failed` (the six names above; `batch_` also matches the four fixture
-helpers' callers only by test name, so the count is the six tests).
+Expected: `12 passed; 0 failed; 1 ignored`. Eight of the twelve are this lane's
+(`watch::tests::batch_watches_exactly…`, `batch_joins_only…`, `batch_fault_on_a_covered…`,
+`batch_above_the_cap…`, `batch_off_makes…`, `batch_of_nothing…`,
+`batch_the_frame_allowance_stops_after_its_calls`,
+`batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on`); the other four are the
+pre-existing tests the `batch_` substring also selects
+(`host::pending::notes_batch_into_the_highest_value`, `indirect::tests::batch_tables`,
+`indirect::tests::warp_batch_charges_every_execution`,
+`indirect::tests::warp_batch_clamps_as_the_clamp_of_one_does`), and the ignored one is
+`indirect::tests::batch_costs`.
 
 The suite's other plan-shape tests (`a_view_guarded_again_is_protected_in_as_few_calls_as_its_runs`
 and the coalescing ones) are **not** batch-aware: they assert today's calls and are correct

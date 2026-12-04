@@ -15727,10 +15727,16 @@ mod tests {
     ///
     /// Blocks 0, 12, 24, 36 and 48 of the view written, twelve blocks apart at
     /// the nearest — past `MERGE_SPAN_MAX`, so no coalescing of today's joins
-    /// them — and the batch (armed off, as `VICTORY_GUARD_BATCH` unset is) is
-    /// the same five calls of one block each. A count and the spans both: a
-    /// batch left on by a default would make one call over 0..49, and the count
-    /// alone would not say which plan came out.
+    /// them — and the batch off is the same five calls of one block each. A
+    /// count and the spans both: a batch left on by a default would make one
+    /// call over 0..49, and the count alone would not say which plan came out.
+    ///
+    /// **The seam is not armed here.** `guard_batch()` is the production
+    /// question — `crate::switch::on("VICTORY_GUARD_BATCH")`, false while the
+    /// variable is unset — and this is the one test that reads it, so that a
+    /// default turned on (`switch::on` replaced by `true`) is a failure and not
+    /// a fallback to an armed seam. The gate runs with the variable unset; an
+    /// arm that exported it would fail here first.
     #[test]
     fn batch_off_makes_the_calls_it_makes_today() {
         let _seams = seams::armed();
@@ -15739,7 +15745,13 @@ mod tests {
         let _views = Views::take(section, &[(view, BATCH_BLOCKS * BLOCK)]);
         batch_guard_whole(view);
         batch_written_into(view, &written);
-        seams::arm_guard_batch(false);
+        // (No seam: the switch is the answer, and it is off.)
+        assert_eq!(
+            guard_batch(),
+            crate::switch::on("VICTORY_GUARD_BATCH"),
+            "guard_batch() is the switch's answer, not a default of its own"
+        );
+        assert!(!guard_batch(), "VICTORY_GUARD_BATCH unset: the first arm's default is off");
         let _ = seams::take_calls();
         assert_eq!(
             guard(view, view + BATCH_BLOCKS * BLOCK).map(|pages| pages.len()),
@@ -15775,6 +15787,101 @@ mod tests {
             "nothing written since the copy took it"
         );
         assert_eq!(seams::take_calls(), Vec::new(), "an empty watch set is no protect call");
+    }
+
+    /// The frame's allowance of calls, and not `batched`'s per-plan cap: two
+    /// askings of one frame, the second made to protect one call a run although
+    /// its plan fits the cap just as the first's did, because the frame has
+    /// spent what it had.
+    ///
+    /// `arm_batch_cap` supplies the *value* of the allowance and nothing else —
+    /// `batched`'s `spans.len() > cap` and `batch_allowed`'s
+    /// `spent + calls > cap` both read it — so a comparison disabled behind the
+    /// seam is a failure here. The first asking's one span fits and is taken
+    /// (1 of 1); the second's fits the cap but not what is left (1 + 1 > 1) and
+    /// falls back to the five-run path of today, two calls for this fixture.
+    ///
+    /// (Both askings are on their own views, and both views are mapped before
+    /// either asking: `one_view_one_shard` disarms the seams, and the spend is
+    /// the frame's — a second view is no second allowance.)
+    #[test]
+    fn batch_the_frame_allowance_stops_after_its_calls() {
+        let _seams = seams::armed();
+        let written = [0usize, 16];
+        let (section_one, view_one) = one_view_one_shard(BATCH_BLOCKS * BLOCK);
+        let _views_one = Views::take(section_one, &[(view_one, BATCH_BLOCKS * BLOCK)]);
+        let (section_two, view_two) = one_view_one_shard(BATCH_BLOCKS * BLOCK);
+        let _views_two = Views::take(section_two, &[(view_two, BATCH_BLOCKS * BLOCK)]);
+        for view in [view_one, view_two] {
+            batch_guard_whole(view);
+            batch_written_into(view, &written);
+        }
+        seams::arm_guard_batch(true);
+        seams::arm_batch_cap(1);
+        let _ = seams::take_calls();
+        assert_eq!(
+            guard(view_one, view_one + BATCH_BLOCKS * BLOCK).map(|pages| pages.len()),
+            Some(written.len()),
+            "the first asking's two blocks"
+        );
+        let first = batch_offsets(view_one, &seams::take_calls());
+        assert_eq!(
+            guard(view_two, view_two + BATCH_BLOCKS * BLOCK).map(|pages| pages.len()),
+            Some(written.len()),
+            "the second asking's two blocks"
+        );
+        let second = batch_offsets(view_two, &seams::take_calls());
+        assert_eq!(first, vec![(0, 17)], "the first asking has the allowance: one call over the span");
+        assert_eq!(
+            second,
+            vec![(0, 1), (16, 17)],
+            "the frame's allowance is spent: the second asking protects one call a run, as today"
+        );
+    }
+
+    /// A `covered` record that a copy has taken since is not acted on: the block
+    /// is a copy's again, and giving it back with nothing noted would take that
+    /// copy's protection away without telling it.
+    ///
+    /// The block is reached as (b) reaches one — a write inside the span's
+    /// window leaves it covered — and then put back in `protected`, the state a
+    /// view of its page mapped anew leaves it in (`views_mapped` guards the new
+    /// view and the block is a copy's again while the batch's record is still
+    /// there). `covered_fault` must answer false and leave it alone: the page
+    /// read-only and the record where the guard reads it.
+    #[test]
+    fn batch_a_covered_record_a_copy_has_taken_since_is_not_acted_on() {
+        let _seams = seams::armed();
+        let (section, view) = one_view_one_shard(BATCH_BLOCKS * BLOCK);
+        let _views = Views::take(section, &[(view, BATCH_BLOCKS * BLOCK)]);
+        batch_guard_whole(view);
+        let first = view / BLOCK;
+        let block = first + 4;
+        seams::arm_guard_batch(true);
+        batch_written_into(view, &[0, 16]);
+        seams::arm_interleaved_write(block * BLOCK + 8);
+        let _ = seams::take_calls();
+        assert_eq!(
+            guard(view, view + BATCH_BLOCKS * BLOCK).map(|pages| pages.len()),
+            Some(2),
+            "the two blocks written before the plan"
+        );
+        assert_eq!(batch_covered(view), vec![block - first], "the block between the ranges is the batch's");
+        // (A copy has taken it since.)
+        {
+            let mut g = Guards::lock(shard_of(block));
+            g.protected.insert(block);
+        }
+        assert!(!covered_fault(block), "a block a copy has taken is no batch's");
+        assert_eq!(
+            protection_of(block * BLOCK),
+            PAGE_READONLY,
+            "and it is left as the copy's guard left it, not opened with nothing noted"
+        );
+        assert!(
+            guarded(block, |g| g.covered.contains(block) && g.protected.contains(block)),
+            "the record and the copy's entry stand, for the guard to read"
+        );
     }
 }
 
