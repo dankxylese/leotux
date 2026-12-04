@@ -22,8 +22,12 @@ lighter than it was.
 5's GO/STOP: its eight numeric terms and its three special STOPs (a copy
 already joined, a workload with no declaration of a MiB, coverage from pixel
 stages only), all read from the window the report prints, each named in
-`failed`. It is opt-in because it answers a question about one run and one key,
-and it refuses (exit 2) rather than defaulting an input the text cannot settle.
+`failed`. T -- the denominator of `P/T` -- is the median of the last thirty
+*nonzero* `card.pieces_compared` samples: a 0 there is the card not comparing
+yet (menu, load), an absent observation rather than an observation of zero, and
+its count is printed beside the value. It is opt-in because it answers a
+question about one run and one key, and it refuses (exit 2) rather than
+defaulting an input the text cannot settle.
 """
 
 import argparse
@@ -607,6 +611,12 @@ def parse_trace(path, world_draws):
             "window": census_window,
         },
         "traffic": traffic,
+        # The CARD_STATS samples themselves, in file order, and therefore their
+        # count: the `card.pieces_compared` metric above holds only the printed
+        # window's median, and a gate input that must drop a kind of sample
+        # before it windows (T, the zeros of a menu) cannot be read from a
+        # median.
+        "card_pieces": card_pieces,
     }
 
 
@@ -634,22 +644,30 @@ def low_percentile(values, fraction=0.1):
     return ordered[int(fraction * (len(ordered) - 1))] if ordered else None
 
 
-def metric_median(metrics, name):
-    """A series' median, found by its name and scope, with or without (n=K).
+def nonzero_window(values, window):
+    """The last `window` nonzero samples, and how many zeros were passed.
 
-    `scoped_key` puts a short window's count *inside* the brackets --
-    `card.pieces_compared[per_frame.last30(n=1)]` -- so the suffix sits before
-    the closing bracket and a prefix built from the whole name can never match
-    it. Match the stem instead, and require the key to close where a key does.
+    A zero in `card.pieces_compared` is not a measurement of the compare rate:
+    the host drains CARD_STATS on every meter tick, and "pieces compared on the
+    card" is 0 while the card is not comparing yet -- the menu, a load, a level
+    transition. That is an absent observation, not an observation of zero, so
+    it is dropped *before* the window is taken: the window is the last `window`
+    observations of the quantity, not the last `window` lines. Dropping after
+    windowing would leave the zeros inside the population the median is taken
+    over, which is run109's defect in a smaller form (ten menu zeros of
+    seventeen samples made T 0 and P/T null).
     """
-    exact = metrics.get(name)
-    if exact is not None:
-        return exact["median"]
-    stem = name[:-1] if name.endswith("]") else name
-    for key, record in metrics.items():
-        if key.startswith(stem + "(") and key.endswith("]"):
-            return record["median"]
-    return None
+    kept = []
+    dropped = 0
+    for value in reversed(values):
+        if not value:
+            dropped += 1
+            continue
+        kept.append(value)
+        if len(kept) == window:
+            break
+    kept.reverse()
+    return kept, dropped
 
 
 def gate_term(name, value, threshold, ok, detail=None):
@@ -669,8 +687,12 @@ def journal_gate(analysis):
     the window cannot answer from one population and print another: the head
     terms are the last `CENSUS_WINDOW` accepted ticks, a key's terms are that
     key's own last `CENSUS_WINDOW` appearances (a copy that left the top eight
-    for a while has fewer), and T and F take their own last `CENSUS_WINDOW`
-    samples. The gate answers for the key with the most of those appearances,
+    for a while has fewer), F takes its own last `CENSUS_WINDOW` traffic
+    samples, and T takes the last `CENSUS_WINDOW` *nonzero* CARD_STATS samples
+    -- zeros dropped before the window and counted (`samples.t_dropped`),
+    because a 0 there is the card not comparing yet and an absent observation
+    of the compare rate must not enter the median that divides P. The gate
+    answers for the key with the most of those appearances,
     ties to the one seen most recently. Every input is named where it comes
     from, so a STOP can be traced to a number rather than to a judgement, and
     an input the text cannot settle raises ReportError (exit 2) instead of
@@ -705,14 +727,29 @@ def journal_gate(analysis):
                                 window["last"][name]))
     copies = window["copies"][key]
 
-    metrics = analysis["report"]["metrics"]
-    t_value = metric_median(metrics, "card.pieces_compared[%s]" % PER_FRAME_SCOPE)
-    if t_value is None:
+    # T's population is the last CENSUS_WINDOW *nonzero* CARD_STATS samples. A
+    # sample of 0 says the card is not comparing yet (the menu, a load), which
+    # is an absent observation and not an observation of zero, so it is dropped
+    # before the window is taken and counted. The `card.pieces_compared` metric
+    # is untouched -- it still medians every sample it holds, zeros included,
+    # and prints the same record -- because this is one term's population.
+    compared = analysis["card_pieces"]
+    if not compared:
         raise ReportError(
             "no card.pieces_compared samples: T is read from the CARD_STATS "
             "line (\"host copies in the card's memory: ... per frame: ... "
             "pieces compared on the card\"), and this trace printed none"
         )
+    t_values, t_dropped = nonzero_window(compared, CENSUS_WINDOW)
+    if not t_values:
+        raise ReportError(
+            "every card.pieces_compared sample says 0 pieces compared on the "
+            "card: %d CARD_STATS samples, none of them nonzero, so T -- the "
+            "median of the last %d nonzero samples -- has no population. The "
+            "card was not comparing anywhere in this trace, and T is not 0"
+            % (len(compared), CENSUS_WINDOW)
+        )
+    t_value = statistics.median(t_values)
     records = analysis["traffic"].get(key)
     if not records:
         raise ReportError(
@@ -814,6 +851,10 @@ def journal_gate(analysis):
         "samples": {
             "p": p,
             "t": t_value,
+            # The zeros T's window passed over: the menu/load samples that are
+            # absent observations of the compare rate, not zeros of it. Text
+            # mode prints this beside `t` so a reader can see the population.
+            "t_dropped": t_dropped,
             "f": f,
             "f_pieces_window": statistics.median(
                 [n for _, n in records[-CENSUS_WINDOW:]]),
@@ -846,14 +887,20 @@ def journal_gate_text(gate):
         lines.append(line)
     samples = gate["samples"]
     lines.append(
-        "  samples: ticks=%s p=%s t=%s f=%s d=%s d_p10=%s u=%s m=%s"
-        % tuple(number_text(samples[name]) for name in
-                ("ticks", "p", "t", "f", "d", "d_p10", "u", "m")))
+        "  samples: ticks=%s p=%s t=%s (nonzero median, %d zero samples "
+        "dropped) f=%s d=%s d_p10=%s u=%s m=%s"
+        % (number_text(samples["ticks"]), number_text(samples["p"]),
+           number_text(samples["t"]), samples["t_dropped"],
+           number_text(samples["f"]), number_text(samples["d"]),
+           number_text(samples["d_p10"]), number_text(samples["u"]),
+           number_text(samples["m"])))
     lines.append("  failed: " + (", ".join(gate["failed"]) or "none"))
     lines.append(
         "  the head window is the last %d accepted ticks; a key's window is its "
-        "own last %d appearances (T and F: their own last %d samples)"
-        % (CENSUS_WINDOW, CENSUS_WINDOW, CENSUS_WINDOW))
+        "own last %d appearances; T is the last %d nonzero CARD_STATS samples "
+        "(a 0 there is the card not comparing yet: menu or load, an absent "
+        "observation dropped before the window), F its own last %d samples"
+        % (CENSUS_WINDOW, CENSUS_WINDOW, CENSUS_WINDOW, CENSUS_WINDOW))
     lines.append(
         "  the gate answers for the key with the most of those appearances, "
         "ties to the one seen most recently; `ticks` is what it saw")
