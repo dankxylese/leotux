@@ -741,7 +741,18 @@ verifier (not blocking): prime `guard_batch()` in `install()` so even the first
 fault skips the env read, gate the `views` Vec on the switch, fix
 `EveryViewRefused`'s doc, add a `held`-alone case. A measurement arm must read
 the protections line and the write-fault and covered-fault counters together —
-the trade only wins if protects fall by more than ~18x the added faults. The instrument/population design is
+the trade only wins if protects fall by more than ~18x the added faults.
+
+**The ledger is wired at `fcf62742`** (`leotux-t017-ledger-wiring`): the population
+line, `mark_sent` over the whole dirty list before the at-send cap, `LookMap` +
+both joins met in one walk, the two ledger lines with an `up-copy verdict:` line
+beside each (gates off prints `Inconclusive`), `clear_look` after the joins, and
+`faultbook::v7`. 25 ordinary tests in the feature build, the zero-word control
+lethal; diagnostics serial 710/3 (the two descriptor failures plus the
+pre-existing `host::stamps` order-dependence in the feature build) and the
+non-feature serial 635/2/43. `VICTORY_UPCOPY_GATES=1` is what lets a verdict be
+`Pass`/`Fail`; unset, every verdict is `Inconclusive`. The call site that prints
+`printed()` is verified by compile and the first live run, not by a test. The instrument/population design is
 `run-dirs/fleet/run102-instrument-design.md`; its arm is run107, not yet built
 or queued.
 
