@@ -48,7 +48,8 @@ scene.
 **The burst is still detected where it is; the claim is deferred to the first
 look after it whose in-cell count is nonzero.**
 
-- `Look::begin` is unchanged: `anchor = self.anchor.is_none() && copies >=
+- `Look::begin` gains one line: `self.anchor_due |= anchor;` (the burst arms the
+  claim). The burst rule itself is unchanged: `anchor = self.anchor.is_none() && copies >=
   self.last_copies + ANCHOR_JUMP` (`:2910`), and `Look::anchor()`/`LookReport.anchor`
   still mean "this look is the burst".
 - `Look::end` no longer claims at the burst look itself when that look has no
@@ -126,6 +127,9 @@ observable `begin` builds an anchor tally exactly when `older(.., Anchor)` is
 `Some`). Each line is the **first** failing assertion in that test; the ones
 behind it are named in the note.
 
+(Line numbers are the tests head `05653487`; at the shipped head they are 22
+higher. The messages are exact.)
+
 | # | where | the message, and what the head prints instead |
 |---|---|---|
 | 1 | `upcheck.rs:5673` | `the population and one ledger: [...]` — the head prints **3** lines at the look after the empty burst: the previous ledger **and** an `(anchor join)` ledger over the burst's empty map |
@@ -141,16 +145,16 @@ behind it are named in the note.
 |---|---|---|
 | 1 | the deferral removed (the claim is made at the burst look, as at `fb0be62a`) | tests 1, 2, 4, 5, 6 |
 | 2 | the burst look claims **and** `anchor_due` is also set, so a later look re-claims over it (`anchor.is_none()` dropped from the claim) | tests 1, 2, 5 |
-| 3 | the claim made at the first later look **without** the `in_cell > 0` test | test 1 |
-| 4 | `knowns.clear_anchor()` dropped at the claim (kept only at the burst) | test 4 — the anchor line reads `fails CARD-ONLY 4/0/0`, and both totals still close, so only the token says so |
-| 5 | `anchor_ids = ids` taken from the burst's ids instead of the claim look's | test 6 — copy 8, first printed between the two, would be `late` before the claim; and after it, a copy printed at the burst-only population |
+| 3 | the claim made at the first later look **without** the `in_cell > 0` test (measured by the orchestrator: it claims at the burst and fails the same five as row 1) | tests 1, 2, 4, 5, 6 |
+| 4 | `knowns.clear_anchor()` dropped at the claim (measured: also kills `anchor_join_send_axis_starts_at_the_anchor`) | tests 4 and 10 — the anchor line reads `fails CARD-ONLY 4/0/0`, and both totals still close, so only the token says so |
+| 5 | `anchor_ids = ids` taken from the burst's ids instead of the claim look's (analytic; this fixture's burst and claim populations are both `{7}`, so it needs a fixture where they differ to bite) | test 6 (with such a fixture) — copy 8, first printed between the two, would be `late` before the claim |
 | 6 | the claim deferred even when the burst look has cells (`due` from `anchor_due` alone, never `self.anchor`) | test 3 — the look after the burst has no anchor join |
-| 7 | `anchor_due` never cleared, so every later nonzero look re-claims | tests 5 (the `since frame` moves to 400) and 2 (frame 500) |
+| 7 | `anchor_due` never cleared (analytic; **it is not a control**: `anchor.is_none()` in the claim already blocks a second claim, so clearing the flag is redundant) | nothing |
 | 8 | the claim taken from the current look instead of the one that went due (claim at the burst's **next** nonzero look even when the burst itself had cells) | test 3 |
 
-Row 2 and row 8 are the two shapes a careless deferral takes: "remember the
-burst and never stop re-deriving it", and "always wait one look". Rows 1 and 3
-are today's rule and tomorrow's too-eager one.
+Rows 1 and 3 are measured (the orchestrator ran them); the rest are analytic.
+Row 2 is "remember the burst and never stop re-deriving it", row 8 "always wait
+one look"; row 7 documents a redundant flag clear rather than a control.
 
 ## 5. What the six cannot pin, and what only the orchestrator measures
 
@@ -158,7 +162,7 @@ are today's rule and tomorrow's too-eager one.
   `Ledgers`/`Look` seam, as every fixture in this bed does; `look()` is run-only
   across the whole instrument. A deferral wired anywhere other than `Look::end`
   is invisible to the suite — the live check is run107's own shape: a candidate
-  whose `(anchor join)` line at the first look after the burst reads
+  whose `(anchor join)` line at the first look after the *claim* reads
   `w1 > 0` (the conditions' `judged anchor w1 > 0` gate) and `closes yes`.
 - **The wall-clock cost** is one `bool` write a look; no measurement needed.
 - **That a deferred claim is what the run needs** is arithmetic from run107's
@@ -193,7 +197,8 @@ are today's rule and tomorrow's too-eager one.
 
 ## 7. The production round
 
-`production-ready`. Four hunks, one `bool`, and no other production line moved:
+`production-ready`. Five hunks (the doc-comment hunk included), one `bool`, and
+no other production line moved:
 
 | item | line | what it is |
 |---|---|---|
@@ -207,7 +212,10 @@ What did **not** move: `Look::begin`'s burst detection and `Look::anchor()` /
 fate table, `w1`, `basis`, `Terms`, `verdict`, `fail_count`, the population line,
 the cells and spans print, and the late-copy semantics — `anchor_ids` are the
 claim look's ids *by construction*, because the claim is the only place they are
-assigned. A run whose every look after the burst reads `0 words in a cell` claims
+assigned. One printed count does move: the late count, because the bound is the
+claim look's population rather than the burst's. In run107 that turns the
+population lines at frames 1020-1211 from `(1 late)` to `(0 late)` (those copies
+have no in-cell words, so no ledger number moves with it). A run whose every look after the burst reads `0 words in a cell` claims
 no anchor: no `(anchor join)` ledger prints and the arm is INCONCLUSIVE, not a
 zero-word refusal.
 
@@ -215,8 +223,9 @@ zero-word refusal.
 (:2910) detected the jump at frame 990 (population 1 -> 102 copies) and the old
 `end` claimed there; that look's cells were empty — `0 words in a cell of
 267273327 read` — so `w1 = 0` on every anchor ledger and `verdict()` refused it
-on its zero-word term (:2079-2083), eight looks running, while the previous join
-carried a seven-look Fail. Under this rule the anchor is claimed at frame 1020,
+on its zero-word term (:2079-2083), seven looks running, while the previous join
+carried a six-look `Fail` (frames 1050-1211; 1020's previous join is
+`Inconclusive` too — nothing stood in a cell at 990). Under this rule the anchor is claimed at frame 1020,
 whose cells hold 12,689,121 words: the `(anchor join)` line at frame 1050 reads
 `since frame 1020`, `w1 = 12,689,121 > 0` and — gated — a Fail or Pass the arm
 can read, which is the conditions' `judged anchor w1 > 0` gate met on the shape

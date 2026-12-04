@@ -741,7 +741,8 @@ fn look(host: &Host) -> Option<u64> {
         let state = guard.get_or_insert_with(Ledgers::new);
         let mut look = state.begin(frame, copies.len() as u64);
         // (A `?` below abandons this look without `Look::end`. What it leaves is
-        // coherent: `begin` changes nothing, the epoch is cleared only by a
+        // coherent: `begin` may arm the anchor claim (a *completed* look with
+        // cells is still what claims it), the epoch is cleared only by a
         // completed look, and the next join's interval is the previous completed
         // look's frame — so the window still matches the interval it is read
         // against. The look prints nothing, as it did nothing.)
@@ -5936,7 +5937,7 @@ mod tests {
         // After the claim: 7 is the anchor's, 8 is late, and the anchor join's
         // own words carry no late split (8 has no words in the anchor map).
         let mut after = ledgers.begin(400, 2);
-        assert!(!after.late(7) && after.late(8), "a copy first printed after the claim is late");
+        assert!(!after.late(7) && after.late(8), "a copy the claim did not include is late (8 predates the claim; the claim look's population is 7 alone)");
         let (piece, words) = celled_piece(7, 0);
         after.piece(piece, &words);
         let (piece, words) = empty_piece(8, 0);
