@@ -2208,18 +2208,25 @@ pub(crate) mod instrument {
         moved_late: u64,
         anchor_only: u64,
         no_side: u64,
-        /// The FAIL set's nine, by the older look's `(cell, sent)`: `persisted +
-        /// moved` without the late copies' words, which is `fail_count()`.
+        /// The FAIL set's nine, by the cell it stands in **now** and the send of
+        /// **this join's** epoch: `persisted + moved` without the late copies'
+        /// words, which is `fail_count()`.
         fails: Cells9,
-        /// The kept words by this look's `(cell, sent)` — `appeared`'s subtrahend.
+        /// The kept words by this look's `(cell, sent)` — the map's own axis, and
+        /// `appeared`'s subtrahend.
         kept_now: Cells9,
         /// The top spans of the same failing words.
         spans: SpanTop,
-        /// The piece the tally is being asked about: its copy's start in title
-        /// memory when the look declared one, and the send attribute a word of it
-        /// carries at this look. Set by [`JoinTally::at`], one piece a call.
-        start: Option<u64>,
+        /// The piece the tally is being asked about, print-only: the absolute
+        /// address of the piece's own first word and the copy's start in title
+        /// memory (both when the look declared one), and the two send attributes.
+        /// Set by [`JoinTally::at`], one piece a call.
+        origin: Option<(u64, u64)>,
+        /// A word of it at this look — the axis the map's runs carry.
         sent: SentHow,
+        /// A word of it in the **join's own** epoch (§4.4/§4.5): the look epoch
+        /// for previous→current, the anchor epoch for anchor→confirm.
+        sent_join: SentHow,
     }
 
     impl JoinTally {
@@ -2237,18 +2244,30 @@ pub(crate) mod instrument {
                 fails: Cells9::default(),
                 kept_now: Cells9::default(),
                 spans: SpanTop::new(),
-                start: None,
+                origin: None,
                 sent: SentHow::Never,
+                sent_join: SentHow::Never,
             }
         }
 
-        /// The piece about to be met: its copy's start (when the look declared
-        /// one, so a span's address is absolute) and the send attribute a word of
-        /// it carries at this look. Print-only state: no fate reads either.
+        /// The piece about to be met: its copy's start in title memory when the
+        /// look declared one, its piece index, **this look's** send attribute (the
+        /// map's axis) and **the join's own epoch** (§4.4's `sent` "for this join").
+        /// Print-only state: no fate reads any of it.
+        ///
+        /// The piece's first word is addressed here, once a piece, on the copy's
+        /// own grid: `piece_at`'s piece 0 is clipped at the copy's start and piece
+        /// `p` begins at `(start / PIECE + p) * PIECE`, which is `start + p·PIECE`
+        /// only for a copy that starts on a 64 KiB boundary. One division a piece,
+        /// never a word.
         #[cfg_attr(not(test), allow(dead_code))]
-        pub(crate) fn at(&mut self, start: Option<u64>, sent: SentHow) {
-            self.start = start;
+        pub(crate) fn at(&mut self, copy: Option<u64>, piece: u32, sent: SentHow, sent_join: SentHow) {
+            self.origin = copy.map(|start| {
+                let grid = (start / PIECE as u64 + u64::from(piece)) * PIECE as u64;
+                (grid.max(start), start)
+            });
             self.sent = sent;
+            self.sent_join = sent_join;
         }
 
         /// The FAIL matrix the cells line prints.
@@ -2285,18 +2304,21 @@ pub(crate) mod instrument {
                 }
             }
             // The print-only attribution: a kept word is one in a cell now, so
-            // `kept_now` is filed by this look's cell and send attribute, and the
-            // FAIL set — the same word without a late copy's — by the older
-            // look's. One bucket bump and, for a failing word, one span word:
-            // nothing allocated, nothing read from title memory, no second walk.
+            // `kept_now` is filed by this look's cell and send attribute — the map's
+            // own axis — and the FAIL set by the same cell and **the join's** send
+            // (§4.4's `sent` "for this join": a word one interval's send covered and
+            // that still stands in a cell is `sent-part`/`sent-whole` here, never
+            // the attribute the older map recorded). One bucket bump and, for a
+            // failing word, one span word: nothing allocated, nothing read from
+            // title memory, no second walk.
             if let (Fate::Persisted | Fate::Moved, Standing::In(cell)) = (f, now.standing) {
                 self.kept_now.add(cell, self.sent, 1);
                 if !before.late {
-                    self.fails.add(before.cell, before.sent, 1);
-                    match self.start {
-                        Some(start) => {
-                            let at = start + before.piece as u64 * PIECE as u64 + before.word as u64 * 4;
-                            self.spans.word(at, start, before.cell, before.sent);
+                    self.fails.add(cell, self.sent_join, 1);
+                    match self.origin {
+                        Some((base, copy)) => {
+                            let at = base + u64::from(before.word) * 4;
+                            self.spans.word(at, copy, cell, self.sent_join);
                         }
                         None => self.spans.unplace(),
                     }
@@ -2439,9 +2461,9 @@ pub(crate) mod instrument {
     pub(crate) const TOP_SPANS: usize = 8;
 
     /// One contiguous run of failing words: where it starts in title memory, how
-    /// long it is, the 64 KiB pieces it covers, the cell and send attribute it
-    /// failed in, and its copy's own start — so two looks can be compared for
-    /// identity, and a copy told from a coincidence of addresses.
+    /// long it is, the 64 KiB pieces it covers, the cell it stands in and the send
+    /// of the join's interval, and its copy's own start — so two looks can be
+    /// compared for identity, and a copy told from a coincidence of addresses.
     #[cfg_attr(not(test), allow(dead_code))]
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) struct SpanRow {
@@ -2454,15 +2476,15 @@ pub(crate) mod instrument {
         pub start: u64,
     }
 
-    /// The 64 KiB pieces a span covers, on the copy's own grid (`start` is the
-    /// copy's, and a copy that is not 64 KiB aligned has a clipped first piece).
-    fn pieces_of(at: u64, start: u64, bytes: u64) -> u64 {
+    /// The 64 KiB pieces a span covers, by absolute address on the title's grid —
+    /// the same grid `piece_at` cuts at, so a copy that does not begin on a 64 KiB
+    /// boundary is counted right (its clipped first piece is a piece like any).
+    fn pieces_of(at: u64, bytes: u64) -> u64 {
         if bytes == 0 {
             return 0;
         }
-        let from = at.saturating_sub(start);
-        let to = from + bytes - 1;
-        to / PIECE as u64 - from / PIECE as u64 + 1
+        let piece = PIECE as u64;
+        (at + bytes - 1) / piece - at / piece + 1
     }
 
     /// The top [`TOP_SPANS`] spans of failing words: a fixed-capacity array plus
@@ -2499,7 +2521,7 @@ pub(crate) mod instrument {
             {
                 open.bytes += 4;
                 open.words += 1;
-                open.pieces = pieces_of(open.at, start, open.bytes);
+                open.pieces = pieces_of(open.at, open.bytes);
                 return;
             }
             if let Some(row) = self.open.take() {
@@ -2598,18 +2620,19 @@ pub(crate) mod instrument {
     /// One ledger's cells print: the FAIL set's nine, `appeared`'s nine, the
     /// late copies' excluded count, and the two totals each matrix must equal.
     ///
-    /// The FAIL matrix is bucketed by the **older** look's `(cell, sent)` — the
-    /// only cell those words ever had — and holds `persisted + moved` without the
-    /// late copies' words: exactly `Ledger::fail_count()`, so the matrix is a
-    /// partition of a printed number and the closure check has something to
-    /// check. `appeared` is bucketed by **this** look's `(cell, sent)` and built
-    /// as `now - kept_now`, bucket by bucket: a word that entered a cell between
-    /// the looks has no older attributes at all.
+    /// The FAIL matrix is bucketed by the cell each word stands in **now** and the
+    /// send of **this join's** epoch — §4.4's `sent` "for this join", which is what
+    /// §10's producer table reads (`sent-part` = a send that did not cover the whole
+    /// piece; `never-sent` = no send to refuse) — and holds `persisted + moved`
+    /// without the late copies' words: exactly `Ledger::fail_count()`, so the matrix
+    /// is a partition of a printed number and the closure check has something to
+    /// check. `appeared` is bucketed by the map's own `(cell, sent)` and built as
+    /// `now - kept_now`, bucket by bucket.
     #[cfg_attr(not(test), allow(dead_code))]
     #[derive(Clone, Debug)]
     pub(crate) struct Cells<'a> {
         pub ledger: &'a Ledger,
-        /// The FAIL set, by the older look's `(cell, sent)`.
+        /// The FAIL set: the cell it stands in now, the send of the join's interval.
         pub fails: Cells9,
         /// The words in a cell at this look (`LookMap::cells()`).
         pub now: Cells9,
@@ -2652,17 +2675,19 @@ pub(crate) mod instrument {
             self.refusals().first().copied()
         }
 
-        /// One line, every bucket printed whether or not it is zero, and the
-        /// closure word last: `closes yes` only when both matrices close.
+        /// One line, every bucket printed whether or not it is zero, the two
+        /// epochs named in the header (`cell at this look, send since frame {f}`),
+        /// and the closure word last: `closes yes` only when both matrices close.
         #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn line(&self) -> String {
             let (appeared, under) = self.appeared();
             let fails_closes = self.fails.total() == self.ledger.fail_count();
             let appeared_closes = !under && appeared.total() == self.ledger.appeared;
             let mut out = format!(
-                "up-copy cells at rest, since frame {} ({} join): {}, ",
+                "up-copy cells at rest, since frame {} ({} join; cell at this look, send since frame {}): {}, ",
                 self.ledger.since_frame,
                 self.ledger.join.name(),
+                self.ledger.since_frame,
                 cells_clause("fails", &self.fails),
             );
             out.push_str(&if fails_closes {
@@ -3010,9 +3035,10 @@ pub(crate) mod instrument {
         }
 
         /// Where copy `id` starts in title memory, declared once a copy as
-        /// `look()` walks the population. Print-only: the span line's addresses are
-        /// absolute only against it, and a word whose copy was never declared here
-        /// is counted (`SpanTop::unplaced`), never given an address of `0x0`.
+        /// `look()` walks the population. Print-only: [`JoinTally::at`] turns it
+        /// into a span's absolute address on the copy's own 64 KiB grid
+        /// (`piece_at`), and a word whose copy was never declared here is counted
+        /// (`SpanTop::unplaced`), never given an address of `0x0`.
         #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn origin(&mut self, id: u64, start: u64) {
             self.origins.insert(id, start);
@@ -3076,14 +3102,20 @@ pub(crate) mod instrument {
                     continue;
                 }
                 self.met[index].insert((l.id, l.piece));
-                let sent = match join {
-                    Join::Previous => self.ledgers.knowns.sent(l.id, l.piece as usize),
+                // The join's own epoch (§4.4's `sent` "for this join"): the look
+                // epoch answers previous→current, the anchor epoch answers
+                // anchor→confirm, and a send made before the anchor is not evidence
+                // for that join (§4.5). The same value is the fate table's `sent`.
+                let join_sent = match join {
+                    Join::Previous => sent_how,
                     Join::Anchor => self.ledgers.knowns.anchor(l.id, l.piece as usize),
-                } != SentHow::Never;
+                };
+                let sent = join_sent != SentHow::Never;
                 let tally = self.tallies[index].as_mut().expect("a map, a tally");
-                // The attribution's piece: its copy's start and this look's send
-                // attribute, one call a piece, read by nothing but the print.
-                tally.at(origin, sent_how);
+                // The attribution's piece: the piece's own first word and its copy's
+                // start, this look's send (the map's axis) and the join's — one call
+                // a piece, read by nothing but the print.
+                tally.at(origin, l.piece, sent_how, join_sent);
                 for run in &runs {
                     for word in run.word..run.word + run.words {
                         let now = match (l.card_side, l.skipped) {
@@ -3158,7 +3190,10 @@ pub(crate) mod instrument {
                     // The words of the older map whose piece this look did not
                     // answer: the copy left, its piece has no card side now, or
                     // its dispatch was skipped. Each is one fate, and the sum
-                    // still closes.
+                    // still closes. No `at()` here and none needed: every one of
+                    // these fates is `gone_absent` or `unmapped`, so no word is
+                    // `persisted` or `moved` and nothing print-only is counted for
+                    // them.
                     for piece in map.pieces() {
                         if self.met[index].contains(&(piece.id, piece.piece)) {
                             continue;
@@ -5050,7 +5085,7 @@ mod tests {
         // look recorded), 8's four CPU-ONLY with no send (never-sent), nothing
         // in NEITHER.
         assert!(line.contains("fails CARD-ONLY 0/4/0, CPU-ONLY 0/0/4, NEITHER 0/0/0"), "{line}");
-        assert!(line.contains("rows 0/4/0"), "{line}");
+        assert!(line.contains("rows 4/4/0"), "{line}");
         assert!(line.contains("columns 0/4/4"), "{line}");
         assert!(line.contains("total 8 = fail-count 8"), "{line}");
         // `appeared`: two words, and they are bucketed by the cell and send

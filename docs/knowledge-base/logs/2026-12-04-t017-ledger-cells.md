@@ -5,13 +5,18 @@ master `f58f2b65` as briefed. (Master has since advanced one **docs-only** commi
 `17134130`, which touches `docs/knowledge-base/TODO.md` — a file this lane is not
 allowed to edit, so the branch is based on the briefed head and merges clean.)
 
-Lane state: **`production-ready`**. The first round wrote **six deterministic
-tests and nothing else**; the orchestrator measured the intentional RED at
-`309e3a7d` (a build, not an assertion — `cannot find struct … Cells`, `cannot find
-value TOP_SPANS`, with the `JoinTally::at` and moved-`tally` errors behind them).
-The production round (§5) filled the block those tests name and wired the two call
-sites. No `cargo`, no rustc, no test binary, no Wine, no game, no systemd unit in
-either round: the orchestrator measures every gate.
+Lane state: **`production-ready`**, corrected. The first round wrote **six
+deterministic tests and nothing else**; the orchestrator measured the intentional
+RED at `309e3a7d` (a build, not an assertion — `cannot find struct … Cells`,
+`cannot find value TOP_SPANS`, with the `JoinTally::at` and moved-`tally` errors
+behind them). The production round (§5) filled the block those tests name and
+wired the two call sites. An independent verdict at `0a1bf304` returned **PASS
+WITH NOTES** with two substantive findings — the FAIL matrix's send axis was the
+older look's, and the origin wiring had no test that could fail — and §6 is the
+correction: a seventh test, the send axis moved onto the join's own epoch, the
+span address on the copy's real 64 KiB grid, and the cost figure corrected. No
+`cargo`, no rustc, no test binary, no Wine, no game, no systemd unit in any round:
+the orchestrator measures every gate.
 
 The gap this closes is run107 §4's row 3 (`run-dirs/fleet/run107-conditions-rationale.md`):
 `host/upcheck.rs` computes §4.4's nine cells (`Before.cell` × `Before.sent`) for
@@ -33,6 +38,12 @@ Commits, pushed to `origin`:
 - `72e26387` — one attribute: `printed`'s `attribution` helper is dead in a
   production build and now carries the module's per-item `cfg_attr`, so the
   non-feature profile stays warning-clean (see §5, "the non-feature build").
+- `0a1bf304` — docs: the attribute, and the log's reading of it.
+- `eabb56e8` — tests: the seventh test (the send axis is the join's), the
+  span-content assertions in test 6, the skewed-copy address in test 4, and the
+  coinciding-totals case in test 5; `tests-ready` again, a build RED on `at`'s new
+  arity and an assertion RED behind it (§3).
+- the next commit — production and this log: §6's correction.
 
 ---
 
@@ -81,16 +92,21 @@ Two lines per ledger, printed **beside** it, behind the same diagnostics switch
 everything in this instrument is behind (`VICTORY_UPCOPY_CHECK=1`, and the whole
 path stays inside `if upcheck::on()`):
 
-1. `up-copy cells at rest, since frame {f} ({join} join): …` — the 3×3 matrix
-   `Cell × SentHow` for the **FAIL set**, the same 3×3 for **`appeared`**, every
+1. `up-copy cells at rest, since frame {f} ({join} join; cell at this look, send
+   since frame {f}): …` — the 3×3 matrix `Cell × SentHow` for the **FAIL set**
+   (the cell each failing word stands in **now**, the send of the **join's own
+   interval**), the same 3×3 for **`appeared`** (the map's own axis), every
    bucket printed (zeros included), the row and column sums, and both totals
    tied to the ledger's own numbers with a printed `MISMATCH` and a **named
-   refusal** when either does not close.
+   refusal** when either does not close. The header names both epochs, because
+   they are not the same look: the cell is this look's, the send is the
+   interval's (§4.4's `sent` "for this join").
 2. `up-copy spans at rest, since frame {f} ({join} join): …` — the top
    `TOP_SPANS` (= 8) contiguous spans of failing words, each with absolute
-   address, length, word count, piece count, `Cell`, `SentHow` and the copy's
-   start, sorted by words descending and ties by address ascending, so two
-   consecutive looks can be compared for identity.
+   address (on the title's own 64 KiB grid), length, word count, piece count,
+   `Cell`, `SentHow` (the same axis as the cells line) and the copy's start,
+   sorted by words descending and ties by address ascending, so two consecutive
+   looks can be compared for identity.
 
 **No behaviour, no fate, no gate, no decision.** `Terms::of`, `verdict`, `fate`,
 `Ledger::line`, `fail_count`, `identity_ok`, `population_ok` and the population
@@ -114,21 +130,30 @@ excluded because `fail_count` excludes them — a late copy has no anchor words 
 §10 says its cells are never decisive — and they are **printed** as
 `late excluded {n}`, so the split stays visible rather than silent.
 
-**Which axes each matrix uses.** The FAIL matrix is bucketed by the **older**
-look's `(Cell, SentHow)` — the only cell those words ever had, and the one the
-producer table's rows are named on (`CARD-ONLY/sent-whole`, `CARD-ONLY/sent-part`,
-`CARD-ONLY/never-sent`). It counts each word in `JoinTally::word` (one bucket
-bump, on the two fates it already computes) and calls the address arithmetic only
-for those words. `appeared` is bucketed by **this** look's `(Cell, SentHow)`,
-because a word that entered a cell between the looks has no older attributes at
-all — the creation-path side. It is computed as `now − kept_now` bucket by bucket:
-`now` is `LookMap::cells()`; `LookMap` stores `cell` and `sent` per run, so the
-count is over runs, not words; `kept_now` is the persisted + moved words bucketed
-by (cell now, look-epoch SentHow), which the tally can do because `Look::piece`
-already computes the piece's `sent_how` and hands it to the tally with the piece.
-Both sets are then subsets of the map's per bucket, so the difference is exact —
-and `Cells9::minus` returns an `under-counted` flag for the case where it is not
-(a word kept now that the map does not hold is an instrument fault, not a zero).
+**Which axes each matrix uses.** The FAIL matrix is bucketed by the cell each word
+stands in **now** and the send of **the join's own epoch** — §4.4's `sent` "for
+this join", which is the axis §10's producer table is read on (`CARD-ONLY/
+sent-whole`, `CARD-ONLY/sent-part`, `CARD-ONLY/never-sent`), and the reason the
+line's header names both epochs. It counts each word in `JoinTally::word` (one
+bucket bump, on the two fates it already computes) and calls the address
+arithmetic only for those words. `appeared` is bucketed by the map's own
+`(Cell, SentHow)`, because a word that entered a cell between the looks has no
+older attributes at all — the creation-path side. It is computed as `now −
+kept_now` bucket by bucket: `now` is `LookMap::cells()`; `LookMap` stores `cell`
+and `sent` per run, so the count is over runs, not words; `kept_now` is the
+persisted + moved words bucketed by (cell now, look-epoch SentHow), which the
+tally can do because `Look::piece` already computes the piece's `sent_how` and
+hands it to the tally with the piece. Both sets are then subsets of the map's per
+bucket, so the difference is exact — and `Cells9::minus` returns an
+`under-counted` flag for the case where it is not (a word kept now that the map
+does not hold is an instrument fault, not a zero).
+
+Two send attributes reach the tally per piece, and they are not the same value
+for the anchor ledger: `sent_how` is the **look** epoch (what the map's runs
+carry, and what `kept_now` must use to stay a subset of `now`), while
+`sent_join` is the join's — the look epoch for previous→current, the anchor epoch
+for anchor→confirm (§4.5: a send made before the anchor is not evidence for that
+join). The FAIL matrix and the span rows carry `sent_join`.
 
 **N = 8, a named constant `TOP_SPANS`.** Small enough that one line reads, large
 enough for the "same handful of spans" run102/run106/run108/run109 all measured
@@ -140,17 +165,20 @@ a fixed-capacity array with no heap and no sort over the population.
 **The closure rule.** The line ends `closes yes` only when *both* matrices close:
 `fails.total() == ledger.fail_count()` and `appeared.total() == ledger.appeared`,
 with no under-count. Otherwise it ends `closes MISMATCH; refuses: <names>`, where
-the names are `fails`, `appeared`, or `appeared under-count` in that order, and
-the matrix that failed prints its total as `total MISMATCH (matrix {t}, fail-count
-{fc})` / `… (matrix {t}, appeared {ap})` — never as an equation that reads like a
-closing one. The refusal is a **property of the line**, computed by
-`Cells::refusal()`, not by its caller: the S1 lesson applied to this print, so a
-wiring that forgets to check cannot make a non-closing matrix read like a number.
+the names are `fails`, `appeared under-count`, `appeared` in that order (the code
+checks the under-count before the appeared total), and the matrix that failed
+prints its total as `total MISMATCH (matrix {t}, fail-count {fc})` / `… (matrix
+{t}, appeared {ap})` — never as an equation that reads like a closing one, even
+when the two totals coincide (test 5 pins that case: three words in the map and
+four kept leaves `appeared` at 0 on both sides). The refusal is a **property of
+the line**, computed by `Cells::refusal()`, not by its caller: the S1 lesson
+applied to this print, so a wiring that forgets to check cannot make a
+non-closing matrix read like a number.
 
 ### The two formats, verbatim
 
 ```
-up-copy cells at rest, since frame {since} ({join} join): fails CARD-ONLY {w}/{p}/{n}, CPU-ONLY {w}/{p}/{n}, NEITHER {w}/{p}/{n} of sent-whole/sent-part/never-sent, rows {C}/{C}/{N} (by cell), columns {w}/{p}/{n} (by send), total {t} = fail-count {fc}; appeared CARD-ONLY {w}/{p}/{n}, CPU-ONLY {w}/{p}/{n}, NEITHER {w}/{p}/{n} of sent-whole/sent-part/never-sent, rows {C}/{C}/{N} (by cell), columns {w}/{p}/{n} (by send), total {t} = appeared {ap}; late excluded {n}; closes yes
+up-copy cells at rest, since frame {since} ({join} join; cell at this look, send since frame {since}): fails CARD-ONLY {w}/{p}/{n}, CPU-ONLY {w}/{p}/{n}, NEITHER {w}/{p}/{n} of sent-whole/sent-part/never-sent, rows {C}/{C}/{N} (by cell), columns {w}/{p}/{n} (by send), total {t} = fail-count {fc}; appeared CARD-ONLY {w}/{p}/{n}, CPU-ONLY {w}/{p}/{n}, NEITHER {w}/{p}/{n} of sent-whole/sent-part/never-sent, rows {C}/{C}/{N} (by cell), columns {w}/{p}/{n} (by send), total {t} = appeared {ap}; late excluded {n}; closes yes
 ```
 
 with the failing form
@@ -172,12 +200,15 @@ name without counting columns.
 
 - **Per word of the older map that fails** (`Persisted`/`Moved`, not late): one
   bucket bump (two array indices and an add) and, for the span builder, two
-  comparisons against the open span plus one add. No allocation, no read of title
-  memory (the address is `start + piece·64 KiB + word·4` from what the tally was
-  told), no second walk.
+  comparisons against the open span plus one add — then, on a span that continues,
+  `pieces_of`'s two 64-bit divisions (one by the 64 KiB grid of the span's start,
+  one of its end). No allocation, no read of title memory (the address is the
+  piece's own first word — computed in `at` — plus `word·4`), no second walk.
 - **Per kept word** (same words): one bump into `kept_now`. Non-failing words
   cost one extra `if` and nothing else.
-- **Per piece per join**: one `at(start, sent_how)` call.
+- **Per piece per join**: one `at(origin, piece, sent_how, sent_join)` call, whose
+  body is two field writes and one division (the piece's first word on the copy's
+  grid: `(start / PIECE + piece) * PIECE`, clipped at the copy's start).
 - **Per look**: `LookMap::cells()` walks the map's **runs** (a few hundred to a
   few thousand), not its words. One `BTreeMap<u64, u64>` of copy starts per look
   (≤ the carded copies, ~100-1,000 — and `Look::origin` is called once per piece,
@@ -185,11 +216,15 @@ name without counting columns.
 - **Worst-case allocation in the print path**: `SpanTop::rows()` allocates one
   `Vec` of at most `TOP_SPANS + 1` = 9 `SpanRow`s (~50 B each, ~450 B) and sorts
   those nine at print time; the collector itself is two fixed arrays. The two
-  strings are ~300 B and ≤ ~600 B. **Nothing per word, nothing per copy, nothing
+  strings are ~380 B and ≤ ~600 B. **Nothing per word, nothing per copy, nothing
   that scales with the population.**
 - **Wall-clock**: on run108's last look (27.1 M words failing of ~30 M) the whole
-  addition is ~27 M × ~6 instructions ≈ tens of milliseconds against a look the
-  last three arms measured at 11.3-13.3 s (run107 §5) — under 0.5 %.
+  addition is a bucket bump, a span comparison and — on a continuing span — two
+  divisions a word: ~1-2 × 10⁸ cycles, a few hundred milliseconds at worst, against
+  a look the last three arms measured at 11.3-13.3 s (run107 §5) — well under 2 %.
+  Arithmetic, not a measurement: §6 says where it reads. (The first round claimed
+  "~6 instructions a word, under 0.5 %" and missed `pieces_of`'s divisions; this is
+  the corrected figure.)
 
 ## 3. The tests, and the exact gate
 
@@ -202,23 +237,25 @@ CARGO_BUILD_JOBS=2 nice -n 19 cargo test -p victory-gpu --lib <filter> \
 
 | # | filter (full path) | line | what it pins |
 |---|---|---|---|
-| 1 | `host::upcheck::tests::cells_matrix_closes_to_the_ledgers_own_sets` | `upcheck.rs:4474` | (a) the arithmetic: nine buckets per side, rows/columns/totals, `total 8 = fail-count 8` and `total 2 = appeared 2` on a fixture with three cells, three send attributes, a vanished word and two that appear; `Cells9`'s sums by hand |
-| 2 | `host::upcheck::tests::a_failing_word_lands_in_exactly_its_nine_bucket` | `:4537` | (b) one word a bucket: nine words in nine buckets, each `at` exactly 1, rows and columns 3; a `Moved` word filed under the cell it came **from**; a late word out of the FAIL set and printed `late excluded 1` |
-| 3 | `host::upcheck::tests::nine_buckets_print_even_when_empty` | `:4587` | (c) all nine print with zeros, the design's `CARD-ONLY`/`CPU-ONLY`/`NEITHER` and `sent-whole`/`sent-part`/`never-sent`, both matrices' rows/columns/totals, `closes yes` on zero |
-| 4 | `host::upcheck::tests::span_line_is_sorted_capped_and_broken_by_a_gap` | `:4624` | (d) `TOP_SPANS == 8`; ten spans print the top eight, longest first, ties by address ascending; the addresses and the exact span token; a gap starts a second span; an unplaced word is counted, not addressed |
-| 5 | `host::upcheck::tests::a_cells_line_that_does_not_close_prints_mismatch_and_refuses` | `:4681` | (e) three named refusals (`fails`, `appeared`, `appeared under-count`), `MISMATCH`, no total that reads like a closing one, and never `closes yes` |
-| 6 | `host::upcheck::tests::cells_lines_sit_beside_their_ledgers_and_change_no_fate` | `:4729` | (f) the print's shape: population, ledger, cells, spans, verdict per ledger; `printed` recovered from `printed_cells` line for line; the ledger's line, fates and verdict unchanged; two joins → two of each |
+| 1 | `host::upcheck::tests::cells_matrix_closes_to_the_ledgers_own_sets` | `upcheck.rs:5046` | (a) the arithmetic: nine buckets per side, rows/columns/totals, `total 8 = fail-count 8` and `total 2 = appeared 2` on a fixture with three cells, three send attributes, a vanished word and two that appear; `Cells9`'s sums by hand. The FAIL side is the cell **now** with **this interval's** send (`CARD-ONLY 0/4/0, CPU-ONLY 0/0/4`), not the attributes the older look recorded (`CARD-ONLY 4/0/0, CPU-ONLY 0/4/0`) |
+| 2 | `host::upcheck::tests::a_failing_word_lands_in_exactly_its_nine_bucket` | `:5114` | (b) one word a bucket: nine words in nine buckets, each `at` exactly 1, rows and columns 3; a `Moved` word filed under the cell it stands in **now** (and not the one it came from); a late word out of the FAIL set and printed `late excluded 1` |
+| 3 | `host::upcheck::tests::nine_buckets_print_even_when_empty` | `:5167` | (c) all nine print with zeros, the design's `CARD-ONLY`/`CPU-ONLY`/`NEITHER` and `sent-whole`/`sent-part`/`never-sent`, both matrices' rows/columns/totals, `closes yes` on zero, and the header naming both epochs |
+| 4 | `host::upcheck::tests::span_line_is_sorted_capped_and_broken_by_a_gap` | `:5207` | (d) `TOP_SPANS == 8`; ten spans print the top eight, longest first, ties by address ascending; the addresses and the exact span token; a gap starts a second span; **a copy that does not begin on a 64 KiB boundary is addressed on the title's grid (`0x100010000`, not `start + PIECE`)**; an unplaced word is counted, not addressed |
+| 5 | `host::upcheck::tests::a_cells_line_that_does_not_close_prints_mismatch_and_refuses` | `:5279` | (e) three named refusals (`fails`, `appeared`, `appeared under-count`), `MISMATCH`, no total that reads like a closing one **even when the two totals coincide**, and never `closes yes` |
+| 6 | `host::upcheck::tests::cells_lines_sit_beside_their_ledgers_and_change_no_fate` | `:5338` | (f) the print's shape: population, ledger, cells, spans, verdict per ledger; `printed` recovered from `printed_cells` line for line; the ledger's line, fates and verdict unchanged; two joins → two of each; **the spans line's content — one span, the declared address, no word unplaced — which is what a dropped `look.origin` call breaks** |
+| 7 | `host::upcheck::tests::fails_send_axis_is_the_joins_interval` | `:5408` | (g) the epoch: a word sent part-way in the interval that just closed reads `sent-part` (not the older look's `never-sent`), and the reverse reads `never-sent` (not `sent-whole`); both totals still `= fail-count 4` and close |
 
-None of the six begins with `the_`, and none contains another gate row's full
+None of the seven begins with `the_`, and none contains another gate row's full
 path, so the ledger lane's seven-row table (`the_` → 9 matched / 7 run /
 2 ignored, four by name, shadow 1, `faultbook::the_` → 3) and the wiring lane's
-sixteen runs still mean what they said. All six are pure: no device, no card, no
-process — they drive `LedgerS`/`Look`/`JoinTally` exactly as the wiring tests do.
+sixteen runs still mean what they said. All seven are pure: no device, no card, no
+process — they drive `Ledgers`/`Look`/`JoinTally` exactly as the wiring tests do.
 
-### Predicted RED, per test
+### Predicted RED — the first round (309e3a7d), as measured
 
-At this head the crate **does not compile**, so every filter reads `0 tests` —
-a gate failure, never a pass (design §9). The errors, in source order:
+At that head the crate **did not compile**, so every filter read `0 tests` — a
+gate failure, never a pass (design §9). Kept here because it is how a
+`tests-ready` commit is measured. The errors, in source order:
 
 | where | first error |
 |---|---|
@@ -230,12 +267,26 @@ a gate failure, never a pass (design §9). The errors, in source order:
 | 5 | `E0433`: failed to resolve `Cells9` — `:4691`; then `E0433` `Cells` — `:4697` |
 | 6 | `E0599`: no method named `origin` — `:4735`; then `E0425` `printed_cells` — `:4738` |
 
-Because all six live in `mod tests` with every existing upcheck test, the same
-failure stops the whole module from building: the **twenty-one existing ordinary
-tests of `host::upcheck::tests` are RED at this head too** (`0 tests`; the module
-holds 32 `#[test]`s, 11 of them the `#[ignore]`d process fixtures). That is
-expected and is how a `tests-ready` commit is measured — by its names, not its
-assertions.
+Because all six lived in `mod tests` with every existing upcheck test, that
+failure stopped the whole module from building: the **twenty-one existing ordinary
+tests of `host::upcheck::tests` were RED at that head too** (`0 tests`; the module
+then held 32 `#[test]`s, 11 of them the `#[ignore]`d process fixtures).
+
+### Predicted RED — the correction round (eabb56e8)
+
+The correction round's tests commit is a **build RED** for one reason only, and
+then an **assertion RED** behind it, which is the one that means something:
+
+| where | first error |
+|---|---|
+| the shared helper `counted` (`:5032`) | `E0061`: `JoinTally::at` now takes four arguments (copy, piece, this look's send, the join's send); the old two-argument form is gone on purpose, so a caller cannot forget the piece and silently address `start + piece·PIECE` |
+| 7 (`:5408`) | nothing at the build — it drives `Ledgers`/`Look`/`end()`, which exist at that head. Its assertions are the RED that matters: with the FAIL set bucketed by `before.cell, before.sent` (commit `0a1bf304`'s behaviour) fixture A prints `fails CARD-ONLY 0/0/4` where `0/4/0` is required, and fixture B prints `4/0/0` where `0/0/4` is required |
+| 6 (`:5338`) | assertion RED on the spans content: with either `look.origin(...)` call removed the line reads `0 of 0 spans … 4 failing words without an origin`, and `1 of 1 spans` / `0 failing words without an origin` fails |
+| 4 (`:5207`) | assertion RED on the skewed copy: with `start + piece·PIECE` the piece addresses to `0x100011234` (`0x100001234 + 0x10000`) and the token `0x100010000+32B 8w 1pc … copy 0x100001234` does not match |
+| 5 (`:5279`) | assertion RED only if the under-count stopped gating the appeared total (it already does — see §6) |
+
+The module then holds **39 `#[test]`s**, 11 of them `#[ignore]`d: 28 ordinary, the
+21 that were there before plus seven.
 
 ### The mutation controls the production round must survive
 
@@ -245,43 +296,55 @@ Each one line; the assertion that kills it is named.
 |---|---|---|
 | 1 | swap two bucket indices in the FAIL bump | test 2 — the two `at` assertions that name those cells and sends |
 | 2 | count late words into the FAIL bump | test 2's late case: `total 0 = fail-count 0` becomes 1 |
-| 3 | bucket the FAIL matrix by the **now** cell | test 1's `CPU-ONLY 0/4/0` and test 2's `Moved` case (both file under the older cell) |
-| 4 | `appeared` from `now − kept` over *all* in-cell words instead of the persisted+moved subset | test 1's `appeared CARD-ONLY 0/0/2` (copy 7's re-sent words would surface) |
-| 5 | refuse only on `fails` | test 5's `appeared` and `appeared under-count` cases |
-| 6 | print `closes yes` when only one side closes | test 5's `!line.contains("closes yes")` |
-| 7 | drop the `start` from the span address (copy-relative offsets) | test 4's `0x100000000+40B 10w 1pc … copy 0x100000000` |
-| 8 | merge spans without the address-contiguity test | test 4's gap case (two spans of two, not one of four) |
-| 9 | sort the spans ascending, or by address only | test 4's `[10, 10, 9, 8, …]` and the `at(0) < at(1) < …` order |
-| 10 | cap at `TOP_SPANS + 1`, or print all | test 4's `rows.len() == TOP_SPANS` and `!line.contains(0x100080000+)` |
-| 11 | put the cells line **into** `printed`, or after the verdict | test 6's indices and `plain == printed(&r2)` |
+| 3 | bucket the FAIL matrix by the **older** look's cell | test 1's `CPU-ONLY 0/0/4` and test 2's `Moved` case (both file under the cell the word stands in now) |
+| 4 | take the send axis from the older map (`before.sent`) | test 7 — both fixtures, `sent-part` ↔ `never-sent` |
+| 5 | address a span at `start + piece·PIECE + word·4` instead of the piece's own first word | test 4's skewed copy (`0x100010000`, copy `0x100001234`) |
+| 6 | drop either `look.origin(...)` call | test 6's spans content (`0 unplaced`, `1 of 1 spans`) |
+| 7 | `appeared` from `now − kept` over *all* in-cell words instead of the persisted+moved subset | test 1's `appeared CARD-ONLY 0/0/2` (copy 7's re-sent words would surface) |
+| 8 | refuse only on `fails` | test 5's `appeared` and `appeared under-count` cases |
+| 9 | print `closes yes` when only one side closes | test 5's `!line.contains("closes yes")` |
+| 10 | print `total {t} = appeared {a}` while refusing an under-count | test 5's coinciding-totals case (`total MISMATCH (matrix 0, appeared 0)`) |
+| 11 | drop the `start` from the span address (copy-relative offsets) | test 4's `0x100000000+40B 10w 1pc … copy 0x100000000` |
+| 12 | merge spans without the address-contiguity test | test 4's gap case (two spans of two, not one of four) |
+| 13 | sort the spans ascending, or by address only | test 4's `[10, 10, 9, 8, …]` and the `at(0) < at(1) < …` order |
+| 14 | cap at `TOP_SPANS + 1`, or print all | test 4's `rows.len() == TOP_SPANS` and `!line.contains(0x100080000+)` |
+| 15 | put the cells line **into** `printed`, or after the verdict | test 6's indices and `plain == printed(&r2)` |
 
 ## 4. What could not be pinned without production
 
-- **The call sites.** `look()` must call `Look::origin(shadow.id(), span.0)` for
-  every copy — in the counted loop (`upcheck.rs:770`, where `start` is already in
-  hand) **and** in the second loop over the pieces the compare did not dispatch
-  (`:818-833`), so no copy is left without an origin; and `printed(&report)` in
-  `look()` (`:842`) must become `printed_cells(&report)`. Both are compile-checked
-  (the names exist and have exactly one caller) and observable only in a run:
-  after a live look, `grep -c 'up-copy cells'` must equal
-  `grep -c 'up-copy ledger'` and `grep -c 'up-copy spans'` must equal it too, no
-  line may read `refuses:`, and every `up-copy cells` line must read `closes yes`
-  unless the instrument itself is faulty. That is the one behaviour whose evidence
-  is a run, and this log says so rather than implying the unit tests cover it.
-- **The absolute address against the real grid.** The tests pin
-  `start + piece·PIECE + word·4` on an aligned copy. A copy whose start is not
-  64 KiB aligned has a clipped first piece, and the address is still
-  `start + piece·PIECE + word·4` because that is the copy's own grid (§4.3's
-  `piece_index`); the arithmetic is the same expression, but no unit drives an
-  unaligned copy through `Look::origin` — the production round did not add one,
-  because the fixture would pin `pieces_of`'s division rather than the wiring, and
-  the address is one expression. Still a gap a verifier may close cheaply.
-- **The wall-clock cost.** The log's estimate (under 0.5 % of a look) is
+- **The call sites.** `look()` calls `Look::origin(shadow.id(), span.0)` for every
+  copy — the counted loop (`upcheck.rs:774`, where `start` is already in hand)
+  **and** the second loop over the pieces the compare did not dispatch (`:823`) —
+  and `printed_cells(&report)` where `printed(&report)` was (`:848`). The first
+  loop is now **pinned by test 6's content assertions**: remove that call and the
+  spans line reads `0 of 0 spans … 4 failing words without an origin`, which the
+  test fails on. The second loop's call cannot be pinned by any test: a piece that
+  was not dispatched is `gone_absent` or `unmapped`, never `persisted` or `moved`,
+  so its words never reach the span builder; the call is there so the `origins` map is
+  complete whatever a future path does with it. It stays a run-only claim, and this
+  log says so.
+- **The absolute address against the real grid** — *closed in the correction
+  round.* The address is the piece's own first word on the title's 64 KiB grid
+  (`piece_at`: piece 0 clipped at the copy's start, piece `p` at `(start / PIECE +
+  p) · PIECE`), not `start + piece·PIECE`, which is only the same for a copy that
+  begins on a 64 KiB boundary. Test 4 now drives a copy at `0x1_0000_1234` and
+  asserts the piece-1 address `0x1_0001_0000` and the token
+  `0x100010000+32B 8w 1pc … copy 0x100001234`. The old expression was wrong for
+  any unaligned copy and produced a spurious span break at the first piece
+  boundary; every carded copy that spans more than one piece is aligned *today*
+  (windows on a ≥ 64 KiB grid, tails on `TAIL_STEP` = 256 KiB, `by_address` arenas
+  from `VirtualAlloc2` at 64 KiB granularity; the only unaligned carded copies are
+  single 4 KiB pages, which have exactly one piece), so no live trace printed a
+  wrong number — but the invariant was nobody's and the arithmetic is now right
+  without it.
+- **The wall-clock cost.** The corrected estimate (under 2 % of a look, §2) is
   arithmetic, not a measurement; the orchestrator's first successful run is where
   it is read (the `look at rest is done` line's `ms`).
 - **That a live run's real trace is still readable.** The line lengths are
-  bounded by design (~300 B and ~600 B), but "readable" is a judgement on an
-  actual trace; run107's reading will be the first.
+  bounded by design (~380 B and ~600 B), but "readable" is a judgement on an
+  actual trace; run107's reading will be the first. It also cannot be shown
+  from a unit that the cells line's numbers *read* as a cell distribution a human
+  can act on — only that they are the ledger's.
 
 ## 5. The production round
 
@@ -298,21 +361,21 @@ and renaming either would break the contract.
 
 | item | line | what it is |
 |---|---|---|
-| `Cells9` | `upcheck.rs:2370` | the nine, `add`/`at`/`total`/`row`/`column`/`minus` (`(difference, under-counted)`) |
-| `TOP_SPANS` | `:2438` | 8, the named cap |
-| `SpanTop` / `SpanRow` | `:2473` / `:2446` | the fixed-capacity top plus the one open span; `word`/`unplace`/`rows`/`found`/`unplaced` |
-| `Cells<'a>` | `:2609` | `appeared()` = `now − kept_now` bucket by bucket, `refusals()`/`refusal()` (named), `line()` |
-| `spans_line` | `:2694` | the bounded span line |
-| `JoinTally::at` | `:2248` | `(Option<u64> start, SentHow)` per piece — the piece's origin and this look's send attribute |
-| `JoinTally` fields | `:2212`-`:2221` | `fails`, `kept_now`, `spans`, `start`, `sent` — print-only, read by nothing else |
-| `JoinTally::word` | `:2291`-`:2303` | one `fails` bump, one `kept_now` bump and a span word for a failing word; the fate is computed first and untouched |
-| `JoinTally::finish(&self)` | `:2330` | borrows instead of consuming, so the attribution stays readable; **no consuming wrapper** — no caller wanted one, and the fate table is the same one line of code |
+| `Cells9` | `upcheck.rs:2393` | the nine, `add`/`at`/`total`/`row`/`column`/`minus` (`(difference, under-counted)`) |
+| `TOP_SPANS` | `:2461` | 8, the named cap |
+| `SpanTop` / `SpanRow` | `:2496` / `:2469` | the fixed-capacity top plus the one open span; `word`/`unplace`/`rows`/`found`/`unplaced` |
+| `Cells<'a>` | `:2633` | `appeared()` = `now − kept_now` bucket by bucket, `refusals()`/`refusal()` (named), `line()` |
+| `spans_line` | `:2720` | the bounded span line |
+| `JoinTally::at` | `:2264` | `(Option<u64> copy, u32 piece, SentHow this look, SentHow this join)` per piece: the piece's own first word (on the copy's grid, one division a piece), the copy's start, the map's send axis and the join's epoch |
+| `JoinTally` fields | `:2214`-`:2226` | `fails`, `kept_now`, `spans`, `origin`, `sent`, `sent_join` — print-only, read by nothing else |
+| `JoinTally::word` | `:2293`-`:2320` | one `fails` bump, one `kept_now` bump and a span word for a failing word; the fate is computed first and untouched |
+| `JoinTally::finish(&self)` | `:2353` | borrows instead of consuming, so the attribution stays readable; **no consuming wrapper** — no caller wanted one, and the fate table is the same one line of code |
 | `LookMap::cells` | `:1746` | the map's words by `(cell, send)`, over runs |
-| `Look::origin` | `:3016` | a copy's start, declared once a copy |
-| `Look::piece` | `:3039`, `:3066`, `:3085` | `sent_how` hoisted (one read, map and print agree), `origin` looked up once, `tally.at(...)` per piece per join |
-| `Look::end` | `:3145`-`:3191` | `now_cells` once a look, one `Cells` and one `spans_line` per ledger, both pushed into `LookReport::{cells, spans}` |
-| `LookReport` | `:2119`-`:2120` | `cells`, `spans`: `Vec<String>`, one a ledger, join order |
-| `printed_cells` / `printed` | `:1954` / `:1938` | one ordering: population, then (ledger, cells, spans, verdict) a ledger. `printed` is `printed_cells` minus the two attribution prefixes, so the two cannot drift and the S1 test's output is unchanged |
+| `Look::origin` | `:3043` | a copy's start, declared once a copy |
+| `Look::piece` | `:3053`, `:3080`, `:3104`-`:3118` | `sent_how` hoisted (one read, map and print agree), `origin` looked up once, the join's own epoch read per join, `tally.at(...)` per piece per join |
+| `Look::end` | `:3155`-`:3201` | `now_cells` once a look, one `Cells` and one `spans_line` per ledger, both pushed into `LookReport::{cells, spans}` |
+| `LookReport` | `:2148`-`:2159` | `cells`, `spans`: `Vec<String>`, one a ledger, join order |
+| `printed_cells` / `printed` | `:1955` / `:1938` | one ordering: population, then (ledger, cells, spans, verdict) a ledger. `printed` is `printed_cells` minus the two attribution prefixes, so the two cannot drift and the S1 test's output is unchanged |
 | `look()` | `:774`, `:823`, `:848` | `look.origin(...)` in **both** loops (the counted pieces and the ones the compare did not dispatch), and `printed_cells(&report)` where `printed(&report)` was |
 
 Nothing else changed: `fate`, `Ledger`, `Terms`, `verdict`, `fail_count`,
@@ -321,38 +384,30 @@ untouched, and the attribute enum and the fate table are the ones that were ther
 
 ### The cost argument
 
-- **A failing word** (`Persisted`/`Moved`, not late): one `Cells9` index-add, one
-  `kept_now` index-add and, for the span builder, a few comparisons against the
-  open span. No allocation, no title read, no second walk.
-- **A word in no cell, or one that left scope**: one small branch on
-  `(fate, now.standing)` and nothing else.
-- **A piece per join**: one `at()` (two field writes) and one `BTreeMap` lookup.
-- **A look**: `LookMap::cells()` walks the map's **runs** (a few hundred to a few
-  thousand), once; the `origins` map holds one `(id, start)` a copy (~100-1,000);
-  the two `LookReport` vectors hold one `String` a join.
-- **The print path**: `SpanTop::rows()` allocates one `Vec` of at most
-  `TOP_SPANS + 1` = 9 rows (~50 B each) and sorts those nine; the two strings are
-  ~300 B and ≤ ~600 B. Nothing scales with the population.
-- **Wall clock**: on run108's last look (27.1 M failing words of ~30 M) that is
-  ~6 instructions a word — under 0.5 % of a look the last three arms measured at
-  11.3-13.3 s (run107 §5). Arithmetic, not a measurement: §6 says where it reads.
+The per-word, per-piece and per-look accounting is §2's ("The cost, and the worst
+case allocation") — one copy, so the two cannot drift; the correction round
+replaced the first round's "~6 instructions a word, under 0.5 %" with the
+division-aware figure there.
 
 ### The gate this round expects
 
-The six new filters from §3 — their lines are now `upcheck.rs:5000`, `:5063`,
-`:5113`, `:5150`, `:5207`, `:5255`, because §5's block sits above them (the RED
-table in §3 quotes the `tests-ready` head's lines) — plus the **twenty-one
-pre-existing ordinary tests of `host::upcheck::tests`, unchanged and expected
-green**: the ledger lane's eleven, the wiring lane's nine, and
+The seven new filters from §3 — their lines are `upcheck.rs:5046`, `:5114`,
+`:5167`, `:5207`, `:5279`, `:5338`, `:5408` — plus the **twenty-one pre-existing
+ordinary tests of `host::upcheck::tests`, unchanged and expected green**: the
+ledger lane's eleven, the wiring lane's nine, and
 `notes_are_cut_to_whole_words`. The 11 `#[ignore]`d process fixtures are not run.
+That is **28 ordinary tests and 11 ignored = 39**, where the first round's gate
+was 27 and 11.
 
 The S1 test is the one that proves the print did not change shape: it asserts
 `printed` is three lines and `lines[2]` is the verdict, and `printed` gets there
 by filtering `printed_cells`.
 
-The one signature change is `JoinTally::finish(self)` → `finish(&self)`: both
-callers (`ledger()` at `:1897`, `Look::end` at `:3179`) pass a value and need no
-edit, and the six tests' `counted` helper is what named it.
+Two signature changes, both named by the tests: `JoinTally::finish(self)` →
+`finish(&self)` (both callers pass a value and need no edit), and
+`JoinTally::at(Option<u64>, SentHow)` → `at(Option<u64>, u32, SentHow, SentHow)`
+(one caller, `Look::piece`, and the four-argument form is what keeps a caller from
+forgetting the piece and addressing the wrong 64 KiB line).
 
 ### Where the printed format could differ from the tests
 
@@ -364,10 +419,12 @@ sent-whole/sent-part/never-sent, rows … (by cell), columns … (by send)`;
 fail-count {fc})`, the same for `appeared`, then `; late excluded {n}; ` and
 `closes yes` or `closes MISMATCH; refuses: {names}`. Test 3's
 `matches("rows 0/0/0").count() == 2`, test 5's `total MISMATCH (matrix 2,
-fail-count 3)` and `refuses: appeared under-count`, and test 4's
-`0x100000000+40B 10w 1pc CARD-ONLY/never-sent copy 0x100000000` are the strings
-the code produces. What a unit cannot say is whether a **real** ledger's numbers
-make those tokens read well — that is run107's reading, not a test's.
+fail-count 3)` and `refuses: appeared under-count`, test 4's
+`0x100000000+40B 10w 1pc CARD-ONLY/never-sent copy 0x100000000` and the skewed
+copy's `0x100010000+32B 8w 1pc CARD-ONLY/never-sent copy 0x100001234`, and the
+header `(previous join; cell at this look, send since frame 100):` are the
+strings the code produces. What a unit cannot say is whether a **real** ledger's
+numbers make those tokens read well — that is run107's reading, not a test's.
 
 ### The non-feature build
 
@@ -388,8 +445,96 @@ so this is stated rather than left to the build.
   order, with the look's `frame` field: after a look, `grep -c 'up-copy cells'`
   must equal `grep -c 'up-copy ledger'` must equal `grep -c 'up-copy spans'`, and
   no line may read `refuses:`.
-- That every cells line on a real run reads `closes yes`. It should: the FAIL
-  matrix is `fail_count` by construction, and `kept_now ⊆ now` is a set relation
-  of the same walk. A `MISMATCH` in a trace is an instrument fault, and the line
-  names which matrix.
-- The look's `ms`, against §5's arithmetic.
+- That every spans line has content — `{shown} of {found}` with `shown > 0` and
+  **`0 failing words without an origin`** whenever the look has any failing word.
+  This is the check the first round's prescription lacked: the count greps above
+  pass on a line that reads `0 of 0 spans … N failing words without an origin`, so
+  an unwired origin would have slipped through the run gate (test 6 now catches it
+  instead, but the run must still confirm it on a real population).
+- That every cells line on a real run reads `closes yes`, with the header's two
+  epochs matching the ledger's own `since frame`: the FAIL matrix is `fail_count`
+  by construction and `kept_now ⊆ now` is a set relation of the same walk, so a
+  `MISMATCH` in a trace is an instrument fault and the line names which matrix.
+- That the cells line's cell distribution is the one the ledger's `moved cell`
+  count allows: a look with `moved` large moves words between rows, and the rows
+  must still sum to `fail-count` — a unit checks the sum, not that the rows moved
+  the way a real population does.
+- The look's `ms`, against §2's arithmetic (the corrected figure, not the first
+  round's).
+
+## 6. The correction round — the independent verdict's two substantive findings
+
+A fresh-context verdict at `0a1bf304` returned **PASS WITH NOTES** and raised two
+substantive findings. Both are fixed in the branch, tests first (`eabb56e8`) and
+then production (the commit that carries this log), and both fixes are pinned by an
+assertion rather than by prose.
+
+### A — the FAIL matrix's send axis was the older look's, not the join's
+
+The cells line printed `fails` bucketed by `(before.cell, before.sent)`, i.e. the
+cell and the send the **older** look's map recorded. `Knowns::sent` is cleared at
+every look, so that attribute was the interval *ending* at the older look, while
+the ledger beside it scores the interval that just closed. §4.4 defines `sent` for
+the join being scored, and §10's producer table separates `CARD-ONLY/sent-part`
+(dig-H2: a send that did not cover the whole piece) from `CARD-ONLY/never-sent`
+("no send to refuse" — explicitly not H1/H2). A word a send covered in the
+interval that closed, and that still stands in a cell, was therefore printed as
+whatever it had been *before* that send: the two rows could swap, and those two
+rows are different producers. The first round had pinned the wrong reading in a
+test comment ("the fails matrix is the older look's cell, not today's") — a
+deliberate choice, but the wrong one for the table the line exists to serve.
+
+**What it took, and why the source was the right place.** `Now` carried only a
+`sent` bit, but the piece's own `SentHow` was already in hand in `Look::piece`
+(`knowns.sent` for the look epoch, `knowns.anchor` for the anchor epoch), so no
+new data had to be plumbed: `JoinTally::at` now takes the piece index, this look's
+send attribute (**the map's axis**, which `kept_now` must keep using or the
+`appeared` subtraction would stop being a subset of `now`) and **the join's own
+epoch**, which the FAIL matrix and the span rows carry. The bucketing itself is
+`(cell now, sent_join)`. Nothing else moved: `fate`, `Ledger`, `Terms`, `verdict`,
+`fail_count` and the closure arithmetic are the code that was there, and
+`fails.total() == fail_count()` still holds because the *total* never depended on
+which bucket a word lands in.
+
+The line now also says which epoch is which — the header reads
+`(previous join; cell at this look, send since frame {f})` — so a reader cannot
+take the send columns for the interval the cell belongs to, or the reverse.
+
+The fallback the brief allowed (label the axis and print `kept_now` instead) was
+**not** taken: the data was there, and a label alone would leave the matrix
+answering a different question from §10's row. `kept_now` is still computed and
+still `appeared`'s subtrahend; it is not printed as a third matrix because that
+would put two nine-cell clauses of the same numbers on one line.
+
+### B — the origin wiring had no test that could fail
+
+Test 6 asserted only the spans line's **prefix**, and test 4 drives `tally.at`
+directly, so neither exercised `look()` → `Look::origin`. Removing either
+`look.origin(...)` call left a line that still closed, still counted, and read
+`0 of 0 spans … 4 failing words without an origin` — and the live check this log
+prescribed (`grep -c 'up-copy spans'` equal to the ledgers', no `refuses:`,
+`closes yes`) passes on exactly that line. Test 6 now asserts the content: one
+span, the declared address `0x100000000+16B 4w 1pc CARD-ONLY/never-sent copy
+0x100000000`, and `0 failing words without an origin`. The run check gains the
+same two tokens (§5, "What only a live run can show"). The second loop's
+`look.origin` call remains untestable for the reason §4 gives.
+
+### C–F — the cosmetic findings, folded
+
+- **C, the span address.** `start + piece·PIECE + word·4` is only right for a copy
+  that begins on a 64 KiB boundary. The address is now the piece's own first word
+  on the title's grid (`(start / PIECE + piece) · PIECE`, clipped at `start` for
+  piece 0), computed once a piece in `at`, and `pieces_of` counts on the absolute
+  addresses rather than the copy's start. No live trace was wrong (the alignment
+  every carded multi-piece copy has today is recorded in §4), but the expression
+  was, and test 4 now drives a copy at `0x1_0000_1234`.
+- **D, the cost.** `pieces_of` does two 64-bit divisions on every continuing
+  failing word — the first round's "two comparisons plus one add / ~6
+  instructions / under 0.5 %" was wrong. §2 now states the divisions and a
+  corrected bound (under 2 %), still unmeasured.
+- **E, the coinciding totals.** *Not a defect:* `appeared_closes` already requires
+  `!under`, so a refused line prints `total MISMATCH (matrix 0, appeared 0)` and
+  never `total 0 = appeared 0`. The verdict's reading was wrong on this one, and
+  the case is now pinned by an assertion in test 5 so it cannot regress.
+- **F, the refusal order.** The code pushes `appeared under-count` before
+  `appeared`; §2 now says so. Prose only; no behaviour changed.
