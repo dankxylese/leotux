@@ -851,7 +851,11 @@ that boundary in `strategy.md` rather than claiming a CPU-side solution.
 
 ## [ ] T043 — The title's null read past the usual stopping point
 
-Family: a null pointer the layer's skip table does not cover.
+Family: a null or wild access the layer's skip table does not cover. Three
+sites on 2026-12-04: `+0x47dc1` (read `0x1c`, `rcx = 0`), the `0x25e9a07` stack
+(run110's tail), and `+0x4d9f1a8` (**write** to `0x88d633a0`, reported
+read-write). All in-world, all at or past the usual stopping point; every arm
+that runs past it dies by its zero-fault gate.
 
 Where: `victory-image-b99f876b74d4a77f.dll+0x47dc1`, instruction `cmp dword
 [rcx+0x1c], 0` with `rcx = 0` — `read 0x1c: nothing mapped there` — reached ~18 s
