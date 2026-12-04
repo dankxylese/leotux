@@ -11,7 +11,10 @@ green round named as unpinned (the `Stage::Unknown` veto on the mask, the clippe
 grid, and a union's DWORD bit). Expected at this head is **27 passed, 0 failed,
 0 ignored**: the production round's 24 — measured green by the orchestrator at
 `5d9a252e`, log `run-dirs/review-gates/census-mask/green-5d9a252e.log` — and the
-three below. The first RED was measured at `ce368f42` (orchestrator: **18
+three below. The first attempt at them gated **26 of 27** at `d5403ea3`: test
+(h)'s expected denominator was wrong, not the code, and the correction is
+recorded under "The gate at `d5403ea3`". The first RED was measured at
+`ce368f42` (orchestrator: **18
 passed, 6 failed**, the six new tests panicking at `cardcensus.rs:537`
 `todo!("the per-copy piece mask: the production round")`; log
 `run-dirs/review-gates/census-mask/red-ce368f42.log`). The state machine, the
@@ -47,8 +50,11 @@ ceiling and the stages, and on the head after the marks group:
   0x88af0000+0xae00000: 80000 pieces, ..., marks<=353, dword-only 78300 / 80000 declared, stages cs, pre-join 29 (...)
 ```
 
-- `B` = the copy's own 64 KiB pieces that **any** declaration touched, counted
-  once each. It is at most `len / 64 KiB`, the copy's piece count.
+- `B` = the pieces **at least one declaration named**, counted once each — the
+  set a journal could cover, which is the pair's denominator. **Not** the copy's
+  piece count: a copy of 80 000 pieces with one piece declared prints `1 / 1`,
+  not `1 / 80000`. The copy's piece count (`pieces_of(span)`; `len / 64 KiB` only
+  for an aligned copy) is only the bound from above.
 - `A` = of those, the pieces every declaration touching them called exactly
   `StoreClass::DWORD` **through a stage that is not `Stage::Unknown`** — the
   same veto `why()` puts on coverage, so the mask cannot be less conservative
@@ -214,9 +220,9 @@ stage)` beside `declaration()` in the pre-join loop. Read the pair as
 | 7 | the copy printer's `printed()` run through `shown()` (divided by `frames`) | `the_copy_line_prints_the_pair_and_the_head_aggregates_it` — `FIRST` reads `0 / 1` and the head `1 / 1` at 3 frames |
 | 8 | the head's `mask_refused > 0` branch → `false` | `a_copy_above_the_mask_cap_prints_the_named_unknown` — the head reads `0 / 0` instead of `? / 8193` |
 | 9 | the pair's `{mask_text}` moved after `stages` | `a_dword_declaration_over_a_copy_gives_dword_only_equal_to_declared` — the placement assertion |
-| 10 | `class.covered() && stage != Stage::Unknown` → `class.covered()` in `mask`'s `wanted` (the stage veto dropped) | `a_dword_declaration_through_an_unknown_stage_leaves_the_piece_other` — `ALONE` reads `1 / 1` (fails at `cardcensus.rs:2714`) |
-| 11 | `pieces_of` → `(len / PIECE_BYTES)` (the unclipped count) | `a_copy_off_the_grid_is_cut_where_the_compare_cuts_it` — `pieces_of(0x18000, 0x20000)` reads 2 (fails at `:2731`) |
-| 12 | `class.covered()` → `class.bits() & StoreClass::DWORD.bits() != 0` (any class holding the dword bit) | `a_dword_union_is_other_not_dword_only` — `ALONE` reads `1 / 1` (fails at `:2791`) |
+| 10 | `class.covered() && stage != Stage::Unknown` → `class.covered()` in `mask`'s `wanted` (the stage veto dropped) | `a_dword_declaration_through_an_unknown_stage_leaves_the_piece_other` — `ALONE` reads `1 / 1` (fails at `cardcensus.rs:2720`) |
+| 11 | `pieces_of` → `(len / PIECE_BYTES)` (the unclipped count) | `a_copy_off_the_grid_is_cut_where_the_compare_cuts_it` — `pieces_of(0x18000, 0x20000)` reads 2 (fails at `:2737`) |
+| 12 | `class.covered()` → `class.bits() & StoreClass::DWORD.bits() != 0` (any class holding the dword bit) | `a_dword_union_is_other_not_dword_only` — `ALONE` reads `1 / 1` (fails at `:2823`) |
 
 #2 and #4 are the two halves of "a share, not a count of declarations": one
 stops a piece from escaping a later non-dword declaration, the other stops a
@@ -236,8 +242,9 @@ piece being counted once per declaration that touches it. Either alone leaves
   agree. Pinned now by `a_copy_off_the_grid_is_cut_where_the_compare_cuts_it`
   (mutation #11): `pieces_of(0x18000, 0x20000) == 3` against `len / 64 KiB`'s
   2, a whole-copy declaration reading `3 / 3` over it, and `[0xf000, 0x16000)`
-  on a copy cut from `0x38000` reading `1 / 2` — a declaration whose last byte
-  lands mid-piece marks that piece and no other.
+  on a copy cut from `0x38000` reading `1 / 1`, then `2 / 2` once the first
+  piece is declared too — a declaration whose last byte lands mid-piece marks
+  that piece and no other, and the denominator is the declared set.
 - **A union holding DWORD was pinned on `why()`'s side only**
   (`a_piece_is_in_one_bucket`, `classes_union_and_never_default_to_dword`); the
   mask's own `wanted` was not. Pinned now by `a_dword_union_is_other_not_dword_only`
@@ -261,26 +268,61 @@ not a run.
 
 | # | test (`cardcensus::tests::…`) | first `mask(...)` | fixture → pair | pins |
 |---|---|---|---|---|
-| g | `a_dword_declaration_through_an_unknown_stage_leaves_the_piece_other` | `cardcensus.rs:2707` | `(0x810000, 0x10000)` one piece, `DWORD`/`Unknown`; `(0x910000, 0x10000)`, `DWORD`/`Compute` then `DWORD`/`Unknown` → **`0 / 1`** both | the veto has two jobs: it must not make a piece dword-only, and it must clear one a nameable stage already made dword-only |
-| h | `a_copy_off_the_grid_is_cut_where_the_compare_cuts_it` | `:2739` | `(0x18000, 0x20000)`: `pieces_of` = **3** (not `len / 64 KiB`'s 2), whole-copy declaration → **`3 / 3`**; `(0x38000, 0x18000)`: `pieces_of` = 2, declaration over `[0xf000, 0x16000)` → **`1 / 2`** | piece 0 holds the copy's offset 0 whatever its alignment; the last piece is clipped to the copy, half outside it; a declaration whose last byte lands mid-piece marks that piece and no other |
-| i | `a_dword_union_is_other_not_dword_only` | `:2772` | `(0xa10000, 0x10000)`, `DWORD\|ATOMIC` alone; `(0xb10000, 0x10000)`, `DWORD` then `DWORD\|ATOMIC` → **`0 / 1`** both | `undeclared → dword-only` is reached by exactly `StoreClass::DWORD`; a class that merely holds the dword bit is `other`, in either order |
+| g | `a_dword_declaration_through_an_unknown_stage_leaves_the_piece_other` | `cardcensus.rs:2713` | `(0x810000, 0x10000)` one piece, `DWORD`/`Unknown`; `(0x910000, 0x10000)`, `DWORD`/`Compute` then `DWORD`/`Unknown` → **`0 / 1`** both | the veto has two jobs: it must not make a piece dword-only, and it must clear one a nameable stage already made dword-only |
+| h | `a_copy_off_the_grid_is_cut_where_the_compare_cuts_it` | `:2745` | `(0x18000, 0x20000)`: `pieces_of` = **3** (not `len / 64 KiB`'s 2), whole-copy declaration → **`3 / 3`**; `(0x38000, 0x18000)`: `pieces_of` = 2, declaration over `[0xf000, 0x16000)` → **`1 / 1`** (the first piece was never named), then a second tick re-declaring the tail plus `[0, 0x8000)` → **`2 / 2`** | piece 0 holds the copy's offset 0 whatever its alignment; the last piece is clipped to the copy, half outside it; a declaration whose last byte lands mid-piece marks that piece and no other; and the pair's denominator is the **declared set**, moving with what is declared and not with the copy |
+| i | `a_dword_union_is_other_not_dword_only` | `:2804` | `(0xa10000, 0x10000)`, `DWORD\|ATOMIC` alone; `(0xb10000, 0x10000)`, `DWORD` then `DWORD\|ATOMIC` → **`0 / 1`** both | `undeclared → dword-only` is reached by exactly `StoreClass::DWORD`; a class that merely holds the dword bit is `other`, in either order |
 
 Predicted RED, one mutation at a time (#10–#12 above). The mask is real at this
 head, so no test panics inside its first `mask(...)` any more; each reaches its
 mask calls and fails at the assertion that names the number:
 
 - **#10**, the stage veto dropped: `ALONE` prints `1 / 1`, `mask_pair` differs
-  from `Some(("0", "1"))` — test **g**, `cardcensus.rs:2714`.
+  from `Some(("0", "1"))` — test **g**, `cardcensus.rs:2720`.
 - **#11**, `pieces_of` → `len / PIECE_BYTES`: the fixture's own assert reads 2 —
-  test **h**, `:2731` (then `MID`'s at `:2744` reads 1; and even with both gone
-  the tie at `:2750` reads the mask's 3 declared pieces against `pieces_of`'s 2,
+  test **h**, `:2737` (then `MID`'s at `:2754` reads 1; and even with both gone
+  the tie at `:2762` reads the mask's 3 declared pieces against `pieces_of`'s 2,
   because the grid the mask indexes is not the count it allocates by).
 - **#12**, any class holding the dword bit treated as covered: `ALONE` prints
-  `1 / 1` — test **i**, `:2791`.
+  `1 / 1` — test **i**, `:2823`.
 
 At HEAD, with no mutation, all three are green: `3 / 3` is what a whole-copy
-dword declaration over a 3-piece clipped grid must print, `1 / 2` is one piece
-of two, and `0 / 1` is one declared-but-other piece.
+dword declaration over a 3-piece clipped grid must print, `2 / 2` is both of a
+two-piece copy's pieces named and dword-only, `1 / 1` is one named piece of two,
+and `0 / 1` is one declared-but-other piece.
+
+### The gate at `d5403ea3`: 26 of 27, and the failure was the expectation
+
+`a_copy_off_the_grid_is_cut_where_the_compare_cuts_it` failed at HEAD, and the
+test was on the wrong side of it. For the `0x38000+0x18000` copy,
+`mask(MID, 0xf000, 0x16000, …)` touches only the second piece — absolute
+`0x47000..0x4e000` lies inside the piece at `0x40000` — so the honest pair is
+`1 / 1`. The `2` was written from `pieces_of(MID)`, the copy's grid, but the
+printed denominator is the pieces a declaration **named**: the set a journal
+could cover. In test (a) the two numbers coincide only because the declaration
+covers the whole copy, and the first version of test (h) generalized that
+coincidence into a rule. Corrected with no production change and no production
+defect: the case now reads `1 / 1` (the comment says the first piece was never
+declared), a second tick re-declaring the tail and adding `mask(MID, 0, 0x8000, …)` makes
+the same copy read `2 / 2` (a tick's mask is that tick's declarations, so the
+tail is declared again — the drain dropped it) — which is what pins the
+denominator as the declared set and not the grid — and `pieces_of(MID) == 2` stays as the grid assertion that distinguishes
+the clipped cut from `len / 64 KiB`. The whole-copy case still reads `3 / 3`.
+
+The definition is now one line in the module doc (`B` is the pieces at least one
+declaration named; `1 / 1`, not `1 / 80000`, for a copy of 80 000 pieces with one
+declared) and one in `mask()`'s contract note (`declared` counts named pieces,
+never the copy's piece count, which only bounds it).
+
+**Against §8's share.** `run-dirs/fleet/journal-granularity.md` is not in this
+worktree (`run-dirs/` lives with the orchestrator), so its §8 wording could not
+be re-read here: if it read `B` as the copy's piece count, the number this mask
+produces is the share of the **declared** pieces (`A / declared`), the larger of
+the two (`declared ≤ pieces_of` at every copy) and the one the journal's own
+denominator uses. The gate's `D` is read from the head's declared pieces, so
+`A / B` is the same denominator in kind — but read it beside the copy's
+`N pieces` on the same line: a copy with a handful of pieces declared can show a
+high `A / B` over a copy nearly nothing was declared over, and `B` alone never
+says how much of the copy that is.
 
 ## The commits
 
@@ -294,6 +336,12 @@ of two, and `0 / 1` is one declared-but-other piece.
 - `9a7b2aea` — tests g–i, their section, and mutation rows #10–#12
   (`tests-ready`, expected 27); the commit after it corrects this line's own
   hash, which an amend had changed.
+- `d5403ea3` — that correction. The gate ran here: **26 of 27**, test (h)'s
+  expected denominator wrong.
+- the commit after `d5403ea3` — test (h) reads `1 / 1` then `2 / 2` over MID,
+  and the denominator's definition goes into the module doc and `mask()`'s
+  contract note; the gate section above, the line numbers, and the §8 note.
+  No production change.
 
 ## Open questions carried
 
@@ -304,7 +352,15 @@ of two, and `0 / 1` is one declared-but-other piece.
 - **Unknown-stage dwords count against the piece**, matching `why()`'s veto.
   That is the conservative direction and the one the journal would need; if the
   gate ever wants dword-share-with-unknown-stage separately, it is a second
-  mask, not a change to this one — and it needs the test named above first.
+  mask, not a change to this one (the veto itself is now pinned by test (g)).
+- **The pair's denominator is the declared set, so a small `B` is not a safe
+  copy.** A copy of 80 000 pieces with 100 declared and all 100 dword-only reads
+  `100 / 100`; the copy's `N pieces` earlier on the same line is what says the
+  share covers a thousandth of it. The gate should read the pair as a share of
+  what was declared — which is the journal's own denominator, and `D`'s — never
+  as "this share of the copy". `B` is bounded by `pieces_of(span)`, which for an
+  unaligned copy is not `len / 64 KiB`; the module doc and `mask()` say so in
+  one line each.
 - **The declaration's extent must be exact** for the pair to be exact: a
   caller that clamps or rounds it moves pieces between `A` and `B`, and the
   mask cannot tell. The wiring commit's test should pin `to - from` against the

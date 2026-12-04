@@ -92,7 +92,10 @@
 //! `dword-only A / B declared` is the gate's own unit for the journal: of the
 //! copy's own 64 KiB pieces, `B` were declared at all by this tick's
 //! declarations and `A` of those by nothing but a dword store through a stage
-//! that could be named. It is [`mask`], the per-copy piece mask of
+//! that could be named. `B` is the pieces at least one declaration named — the
+//! set a journal could cover — never the copy's piece count: a copy of 80 000
+//! pieces with one piece declared prints `1 / 1`, not `1 / 80000`. It is
+//! [`mask`], the per-copy piece mask of
 //! `run-dirs/fleet/journal-granularity.md` §8, and it is the one number that
 //! analysis says would decide whether any journal work follows: §5.3's model
 //! puts the safe (per-piece) share far below the declaration-level 0.232 the
@@ -548,6 +551,9 @@ pub(crate) fn declaration(span: (u64, u64), class: StoreClass, pipeline_stage: S
 /// than the gate it feeds — and [`OTHER`] once any other declaration (a
 /// non-dword class, a union, or an unnameable stage) touches it, for good. The
 /// two counters move with the states, so the pair is read without a popcount.
+/// The pair it feeds is `dword-only / declared` over the declared set:
+/// `declared` counts the pieces at least one declaration named, never the
+/// copy's piece count, which only bounds it from above.
 ///
 /// The bits are allocated by the first declaration that touches the copy, two
 /// a piece and four to a byte, and never above [`MASK_PIECES`]. Nothing is
@@ -2739,7 +2745,11 @@ mod tests {
         mask(SPAN, 0, 0x2_0000, Class::DWORD, Stage::Compute);
         // And a declaration whose last byte lands mid-piece marks the piece it
         // lands in and no other: this copy's two pieces are cut from 0x38000,
-        // so [0xf000, 0x16000) is the tail of the second alone.
+        // so [0xf000, 0x16000) is the tail of the second alone. The pair's
+        // denominator is the pieces a declaration *named* — the set a journal
+        // could cover — and not the copy's two-piece grid: the first piece was
+        // never declared, so one declaration over one piece reads `1 / 1` and
+        // the copy's grid is only the bound above it.
         const MID: (u64, u64) = (0x3_8000, 0x1_8000);
         assert_eq!(pieces_of(MID), 2, "0x38000..0x50000 is two pieces");
         mask(MID, 0xf000, 0x16000, Class::DWORD, Stage::Compute);
@@ -2747,6 +2757,8 @@ mod tests {
         let lines = drained(1.0);
         let copy = copy_line(&lines, SPAN);
         let (dword, declared) = mask_pair(&copy).expect("the pair");
+        // The tie below holds because this declaration covers the whole copy:
+        // the pieces it named and the copy's grid are then the same set.
         assert_eq!(
             declared.parse::<u64>().expect("a count"),
             pieces_of(SPAN),
@@ -2754,7 +2766,27 @@ mod tests {
         );
         assert_eq!((dword, declared), ("3", "3"), "{copy}");
         let copy = copy_line(&lines, MID);
-        assert_eq!(mask_pair(&copy), Some(("1", "2")), "{copy}");
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("1", "1")),
+            "one piece declared, and dword-only: the denominator is the declared set, not this \
+             copy's two-piece grid: {copy}"
+        );
+        // And it moves with what is declared, not with the copy: a second tick
+        // re-declares the tail and adds the first piece — which no declaration
+        // had named — and the same copy reads `2 / 2`, its whole grid. (The tail
+        // is declared again because a tick's mask is that tick's declarations:
+        // the drain above dropped the last one.)
+        mask(MID, 0xf000, 0x16000, Class::DWORD, Stage::Compute);
+        mask(MID, 0, 0x8000, Class::DWORD, Stage::Compute);
+        let lines = drained(1.0);
+        let copy = copy_line(&lines, MID);
+        assert_eq!(
+            mask_pair(&copy),
+            Some(("2", "2")),
+            "both pieces declared now, both dword-only: the copy is unchanged and the \
+             denominator grew to its grid: {copy}"
+        );
     }
 
     #[test]
