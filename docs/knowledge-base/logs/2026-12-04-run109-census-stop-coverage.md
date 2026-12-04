@@ -57,32 +57,41 @@ appear — but it has data for only ~629 of 34,686 pieces; the remaining 34,057
 are `unknown view`, and the fail-closed join reports 0 % covered. `U` is
 therefore 99.98 %, `D` 0.02 %.
 
-Two readings, not yet distinguished:
+## Verdict: plumbing — the join, not the cache
 
-1. **Genuine**: most of the title's stores really are through views the
-   translator cannot name (raw/typed/atomic aliases, computed descriptors), so
-   the dword journal has almost nothing to bite on. That is a STOP for the
-   journal plan.
-2. **Plumbing**: the shader cache/pipeline-library path returns no
-   `stored_views` for most shaders (T008a's decode fallback is `None`), so the
-   class is unknown by construction rather than by the shader's content. That
-   would be fixable, and the coverage number would move.
+The follow-up diagnosis (`run-dirs/fleet/t008-coverage-diagnosis.md`) settles
+it. No production path can mint a `NONE`-class view: a zero class only ever
+means the declaration named nothing (`stored_views == None` at draw.rs:5006, or
+the un-bucketed dynamic index at draw.rs:4015, with both switches off). The
+cache round-trips unknowns faithfully and a failed decode is a miss, not a
+`None` class set — that mechanism was the wrong half.
 
-The pre-join line shows named classes exist, which favours (2) for at least part
-of the gap, but does not settle it.
+The multiplier is the **NONE-absorbing join**: `joined_ranges` assigns one class
+per merged span, so `D ≈ p_dword^k` with the measured `k ≈ 3.7–6` and
+`p_dword ≈ 0.21`. That reproduces the 2 % exactly, and the early 4.8 % is three
+*small* copies with `k = 1` (220 of 243 covered pieces) — not the big key,
+which never covers more than 11 pieces of 21,000-47,000.
+
+So the STOP is not "the title's stores are unnameable"; it is "one unclassed
+declaration poisons a merged span". The lever is the join's granularity, not the
+translator's coverage.
 
 ## Two gate-term defects this run exposed (T008d follow-ups)
 
-- **`P/T` is structurally zero.** `T` is the last-30 median of CARD_STATS
-  "pieces compared on the card"; the run has 17 samples, 10 of them the menu's
-  zeros, so the median is 0 and the term fails regardless of the game. The seven
-  world values are 4,938-47,495 pieces compared on the card. run106
-  has the same shape (9/17 nonzero). The term needs a population scoped to the
-  world phase (or a nonzero-median rule), not the whole run.
-- **Coverage is not flat.** The 31 census prints' `journal-covered` run
-  4.8 % -> 1.0 % -> ... -> 0.0 % (max 4.8 %), so the share falls as the scene
-  fills — evidence that the join is meeting more unclassified declarations,
-  not a uniform cache failure.
+- **`P/T` fails by population, not arithmetic.** `T` is the median of *all* the
+  run's CARD_STATS samples (17 here, 10 of them the menu), not of a world
+  window; the world median is 44,698, against `P = 44,563`, so the term would
+  hold at `P/T ≈ 1.0`. The fix is a world-scoped population (T008d), and it does
+  not change the STOP, which `D`/`U` already carry.
+- **Units, before anyone divides these numbers.** The census's 34,554 "pieces"
+  are a per-tick multiset of piece-*declarations* over a 174 MB / 2,784-piece
+  copy; traffic's "598 different pieces" is a distinct-piece set for its
+  interval. The ratio between them means nothing; `P/T` is meaningful only
+  because both sides are declaration sums.
+- **Coverage is not the key's own.** The early 4.8 % is three small copies with
+  one dword declaration each (`k = 1`); the gate's key never exceeds 11 covered
+  pieces of 21,000-47,000. The decaying rate is the join meeting more
+  unclassified declarations per span, not a uniform failure.
 - **`M` is implausible.** 33-74 M marks a frame against a P/4 bar of ~11 k; at
   that scale the marks ceiling is not a usable bound. Check the site ×
   invocation arithmetic before anyone reads M as a verdict.
@@ -97,8 +106,14 @@ of the gap, but does not settle it.
 
 ## What this changes
 
-Nothing about H3-family (that arm stands). It says the census's *coverage* is
-the next question, not the journal's economics: at U = 99.98 % the gate cannot
-answer §5 either way. The next step is a diagnosis of why 98 % of a key's
-pieces carry no class — cache decode vs genuine unnamed stores — before any
-re-run or any journal decision.
+Nothing about H3-family (that arm stands). It says the journal's obstacle is the
+**join's granularity**, not the translator: one unclassed declaration per merged
+span is enough to drop the span, and a span merges 3.7-6 declarations. Two
+follow-ups follow from that, both deterministic (no run required):
+
+1. A **design question for T008/T017** — can the journal key on declaration
+   ranges rather than joined spans, or can the join carry a per-piece class, so
+   `D` is not `p_dword^k`? The census already prints the pre-join classes, so the
+   ceiling is computable from the run109 trace without a new arm.
+2. A **T008d patch** for `T`'s population (world-scoped, or a nonzero-median
+   rule), so `P/T` stops failing on the menu's zeros.
