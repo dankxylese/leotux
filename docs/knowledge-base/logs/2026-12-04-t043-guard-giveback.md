@@ -68,7 +68,11 @@ and remap/despawn are ruled out by the mapping log.
    of the print.
 
 **The prefix name `regions_at` is this lane's** (the brief named the fields, not
-the word); the tests pin it, so a production implementer reads it here.
+the word); the tests pin it, so a production implementer reads it here. **The
+print is taken where the record is taken** — `Terminal.regions_at: RegionsAt`,
+filled by `terminal_at`'s walk, never read off the live protection when the line
+is printed: a record says what the decision saw, as every other field does. A
+record built by hand (a test's literal) is `unread`.
 
 ## 3. The tests
 
@@ -211,13 +215,101 @@ land:
   proof in and the door out, the proof is the fix; if it comes back, the record
   now says which region, which is the next lane's first fact.
 
-## 10. Commits and files
+## 10. Production (the `watch:` commit)
+
+**The give-back proves the page at three sites, default on, no switch.** Each
+site now needs the walk's agreement in addition to the give-back's answer:
+
+| site | before | now |
+|---|---|---|
+| `apply_runs`'s give-back of the blocks a call passed over (`:6096`) | `if make_writable(&[block])` | `if make_writable(&[block]) && regions_writable(block)` |
+| `open_fault`'s per-block record after a refused group (`:7033`) | `if regions_writable(block)` | `if reached.contains(&block) && regions_writable(block)` — `reached` is the give-back's *per-block* answer, collected through `make_writable_with`'s `note` (the group's bool is never trusted for a block) |
+| `open_every_view`'s per-view record (`:9196`) | `if make_writable_recorded(&[each])` | `if make_writable_recorded(&[each]) && regions_writable(each)`; a block that does not prove keeps `desynced` and makes the open answer `false` |
+
+A block that does not prove stays `desynced`: recoverable, with evidence.
+
+**The Δ door.** `VICTORY_GUARD_DELTA_DOOR=1` on, unset/`0` off — **off**. Read by
+`delta_door()`; the predicate is `delta_without_record(at, block)`:
+
+* the page at `at` is `MEM_COMMIT`, `PAGE_READONLY` exactly (not `PAGE_NOACCESS`,
+  not a `PAGE_GUARD`, not a write-copy, not code — `MEM_IMAGE`), and not
+  `home_stays_writable` (the host heap's own);
+* no bit (`PROTECTED`), no claim (`IN_FLIGHT`);
+* `marks_of(block)` reads `known` and every mark false — `protected`, `clean`,
+  `absent`, `held`, `covered`, `foreign`, `left_alone`, `aliased` (a `desynced`
+  record is *not* refused: after T043's part 1 that record is exactly run110's
+  state, and the door is what opens it);
+* `elsewhere(block)` empty (one view of the page);
+* the walk owns a region of the block: `regions_of(block, false).any`.
+
+If all of that holds and `open_every_view(block)` comes back true, the store is
+resumed and `DOOR_RESUMED` counts one; if the open refuses, the store declines
+exactly as today, its views recorded. It sits at the tail's last arm, after
+`came_back`, immediately before `terminal_decline` (`:8572`), so no gate or
+decision above it moves.
+
+**The record.** `Terminal` gains `regions_at: RegionsAt` (Copy: up to three
+`RegionFact { base, size, protect, allocation }`, a `more` flag and an `unread`
+flag), filled by `RegionsAt::of(block)` in `terminal_at`; `line()` prints
+`regions_at=<words>` after `regions={}/{}`, and `door=<DOOR_RESUMED>` after it.
+The counter is process-wide and monotone: a decline after a door that fired is
+not the same run as one before it.
+
+**Two more sites have the same shape and are not in this commit** — the
+off-lock rescue's give-back (`:8456-8463`) and the `desynced` fallback's
+(`:8511-8516`): both still clear the record on `make_writable`'s answer alone.
+The brief named three sites, and these two are the next lane's: the fix is the
+same conjunct (`&& regions_writable(block)`), and the reason they were left is
+that the run110 state reaches neither (the fallback needs `read_only_block`,
+which run110's block fails; the off-lock rescue needs the bit, which the landing
+took).
+
+**Two test-side lines moved, and why (the assertions are unchanged):**
+
+1. test 3 (`the_door_off_…_names_the_blocks_regions`) asked `regions_at_want`
+   *after* the write; by then `DecliningProbe` had opened the page the decline
+   was of, so the walk it built was of a different state than the record's. The
+   query moved above the store, which is where test 6 already had it. Without
+   this, test 3 could only pass against a record that re-read the live
+   protection at print time — which is the one thing the record must not do.
+2. the two hand-built `Terminal` literals gain `regions_at: RegionsAt::default()`
+   (`unread`), as T042's literals gained its three fields.
+
+Nothing else in the tests changed.
+
+## 11. Mutations the orchestrator must run
+
+| mutation | expected |
+|---|---|
+| **proof removed at `open_every_view` (`:9196`)** — `make_writable_recorded` alone | tests 1 and 2 fail (the record goes, the next store declines: run110) |
+| **proof removed at `apply_runs` (`:6096`)** — `make_writable` alone | no fixture covers this site (no test drives a call whose passed-over block has a region the walk skips); the whole suite's verdict must be the same as the arm — stated, not hidden |
+| **proof removed at `open_fault` (`:7033`)** — `regions_writable` alone, `reached` dropped | no fixture covers it either, for the same reason; this is the site whose `reached` fact a future fixture should pin |
+| **print removed** (`regions_at=` out of the line) | tests 3 and 6 fail |
+| **print unbounded** (no `,more` past three) | test 6's second half fails |
+| **door predicate dropped — `regions any`** | test 5 fails: the door resumes a store onto a page nothing of the guards' owns |
+| **door predicate dropped — the page test** (any committed page) | not pinned by a fixture: a writable page cannot fault, so the clause is a guard against the door firing on a page another fault path left; the switch keeps it off in a run |
+| **door predicate dropped — the bit/claim/clean/absent/held/covered/foreign/left-alone/aliased clauses** | not pinned one by one; test 5 pins the ownership clause only. Stated, not claimed |
+| **door's open not refusing** (resume on the predicate alone, without `open_every_view`'s answer) | test 1's second half would still pass, but a door that opens nothing leaves the store faulting for ever; no fixture pins it — the switch keeps it off |
+| **counter not incremented** | test 4 fails at `before + 1` |
+| **switch default flipped** (`=1` off by default) | the whole suite turning the door on would change `a_write_to_a_read_only_page_that_is_no_view_is_still_declined`'s fixture only if that page were the walk's; it is not. The door's own side is test 4 — flipping the default must not change any test's verdict, and if it does, a fixture is firing on state it does not own |
+
+## 12. Expected results
+
+* the six exact filters: **6 passed, 0 failed** (five were RED at `c90ad41b`-era;
+  `the_door_refuses_a_page_that_is_not_ours` was green before and stays green);
+* the whole serial gate: the count unchanged from the RED run (no test added or
+  removed by this commit — `158` `#[test]` in `watch.rs`, `798` in the crate's
+  lib by `grep -c '#[test]'`), failures `5 → 0`;
+* controls listed in §4 of the first round stay green.
+
+## 13. Commits and files
 
 | commit | what |
 |---|---|
 | `ce3c5f51` | the six tests, `PrivateBlock`, the `regions_at_want` helper, the two seam pairs, `delta_door`/`DOOR_RESUMED`/`door_resumed_in_test` (inert: nothing calls the switch yet), one `#[cfg(test)]` statement in `regions_of` — appended at the file's end, which is `mod whole_span_verifier_tests`, so the gate failed `E0425: cannot find type Views` before any test ran |
 | `6fe16542` | the section moved whole into `watch::tests` (`:16395-16813`): the harness (`Views`, `one_view_one_shard`, `guarded`, `DecliningProbe`, `forget_terminal`, `PrivateBlock`) is that module's, and nothing is duplicated. The rule, for the next round: a test section is appended **before `mod tests`'s closing brace**, not at the end of the file — the file's last module is not `mod tests` |
-| `c99ad41b` | this log |
+| `1292c8fc` | the production: the three proven give-backs, the door and its counter, `RegionsAt` in the record, and the two test-side lines §10 names |
+| `c99ad41b` | this log's first round |
 
 `victory-7900xtx/crates/victory-gpu/src/watch.rs`,
 `docs/knowledge-base/logs/2026-12-04-t043-guard-giveback.md`.
