@@ -43,7 +43,16 @@ Commits, pushed to `origin`:
   span-content assertions in test 6, the skewed-copy address in test 4, and the
   coinciding-totals case in test 5; `tests-ready` again, a build RED on `at`'s new
   arity and an assertion RED behind it (§3).
-- the next commit — production and this log: §6's correction.
+- `32b46714` — **production, this log, and one test fix**: `at()` grows the piece
+  and the join's epoch, `word()` files the FAIL set by `(cell now, sent_join)`, the
+  span address moves onto the copy's own grid, `pieces_of` counts on absolute
+  addresses, the header names both epochs, and test 1's `rows` assertion is
+  corrected (`4/4/0`, not `0/4/0` — the row sums are per cell and do not move with
+  the axis). **Its subject line names only that test fix** and is too narrow for
+  what it carries: the test fix was staged with the production round rather than
+  ahead of it. The tree is what this log describes; re-splitting the commit would
+  mean a force-push, which this lane will not do without the owner's word.
+- the docs commit after it — this entry, and §6's counting of the above.
 
 ---
 
