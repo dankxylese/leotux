@@ -375,8 +375,9 @@ pub(crate) mod split {
     }
 
     /// The split on the frame line, when the rescue engaged. A build without
-    /// the feature says so in one line: a run whose trace carries the note has
-    /// no split to give, and the arm is void rather than zero.
+    /// the feature says so once, not once a frame-rate interval: a run whose
+    /// trace carries the note has no split to give, and the arm is void rather
+    /// than zero, but a release run's trace is not to be filled with it.
     pub(crate) fn print(taken: Taken, frames: f64) {
         #[cfg(feature = "diagnostics")]
         if let Some(line) = taken.line(frames) {
@@ -384,10 +385,13 @@ pub(crate) mod split {
         }
         #[cfg(not(feature = "diagnostics"))]
         {
+            static SAID: std::sync::Once = std::sync::Once::new();
             let _ = (taken, frames);
-            tracing::info!(
-                "cbv rescue split: not measured in this build (built without the diagnostics feature; T047 needs `--features diagnostics`)"
-            );
+            SAID.call_once(|| {
+                tracing::info!(
+                    "cbv rescue split: not measured in this build (built without the diagnostics feature; T047 needs `--features diagnostics`)"
+                );
+            });
         }
     }
 }
