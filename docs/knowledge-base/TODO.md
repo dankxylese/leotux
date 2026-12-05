@@ -36,52 +36,53 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 101 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 109 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 118 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 127 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 137 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 176 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 186 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 207 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 223 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 280 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 297 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 314 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 326 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 335 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 344 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 353 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 362 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 373 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 401 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 507 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 532 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 578 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 610 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 844 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 934 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 946 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 957 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 971 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 990 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 1000 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 1011 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 1021 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 1031 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 1042 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 1053 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 1063 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 1073 |
-| T032 | Implement DSP convolution | 6 | 5 | 1084 |
-| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1094 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1119 |
-| T040 | Measure the whole-span note window | 10 | 3 | 1156 |
-| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1198 |
-| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1237 |
-| T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 856 |
-| T044 | The title's null container read (the run107b crash) | 8 | 3 | 917 |
-| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1285 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 102 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 110 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 119 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 128 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 138 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 177 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 187 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 208 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 224 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 281 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 298 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 315 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 327 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 336 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 345 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 354 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 363 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 374 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 402 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 508 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 533 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 579 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 611 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 845 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 935 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 947 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 958 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 972 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 991 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 1001 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 1012 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 1022 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 1032 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 1043 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 1054 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 1064 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 1074 |
+| T032 | Implement DSP convolution | 6 | 5 | 1085 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1095 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1120 |
+| T040 | Measure the whole-span note window | 10 | 3 | 1157 |
+| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1199 |
+| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1238 |
+| T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 857 |
+| T044 | The title's null container read (the run107b crash) | 8 | 3 | 918 |
+| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1286 |
+| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1338 |
 
 ## Ticket rules
 
@@ -1333,3 +1334,28 @@ Done when: the commit family is named and the term is either restored on master 
 windowed comparison — the first 16 world samples plus the two frame-account edges) or priced
 into the strategy as a known per-frame cost, and no arm's scene difference can pose as a commit
 (matched-workload, or the window stated with the reading).
+
+## [ ] T046 — A read-only store fault on a page our own check calls writable (run113's crash)
+
+Session outcome: the handler's `writable(at)` and the title's faulting access must agree — either
+the give-back proves the page for **every view of the block**, or the terminal record prints the
+view the fault came through (base and protection), so a disagreement is visible at the fault rather
+than inferred afterwards. No guard-policy change, no new instrument on the hot path: the record's
+own fields carry it.
+
+Evidence (run113, `2e7cc13e`, door ON, 2026-12-05): two unhandled faults 2.6 s after the world
+onset, threads 480 and 484, both `write … read-only` in the launcher dump at `0x670f804`
+(`+0xc4b94e`) and `0x670b768`. The handler's records say `block=0x670 writable=true opened=0
+door=0 desynced=false bit=false in-flight=false regions=true/true
+regions_at=0x6700000+0x10000/0x4/0x5510000 came_back=1/5 loops=3 ended=no-change` — the page reads
+writable to us while the store faulted read-only, and the block is in **two regions**. The fault
+book (book 6, frames 1715-1754) shows our own `Taken` for `0x670` at frame ~1715, then the two
+`Fault` records with `Site a=0x6f911d7ab94e`, and **no `Open` for the block in any of the nine
+books** — so no all-view open was attempted. `elsewhere=0` says the view map did not know the
+second view (T043 §11's census-reach limit). Log:
+`docs/knowledge-base/logs/2026-12-05-run113-t043-door.md`.
+
+Done when: a test pins the two-view case (one view given back, the other still read-only) and the
+run that reproduces this state either resumes it or prints the refusing view's base and protection;
+and a run at the same scene passes the block without an unhandled fault.
+
