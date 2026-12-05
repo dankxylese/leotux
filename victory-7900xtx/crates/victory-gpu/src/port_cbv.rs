@@ -99,6 +99,14 @@ pub(crate) fn still_null() {
     RESCUE[2].fetch_add(1, Relaxed);
 }
 
+/// The views left null since the last frame line, without taking them: for
+/// tests only, which is why it is not in a diagnostics build's library
+/// ([`split::snapshot`] of the other counter the same edge raises).
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn nulls() -> u64 {
+    RESCUE[2].load(Relaxed)
+}
+
 /// T047: where the rescue's per-frame time goes, split into the phases a
 /// reader subtracts, and the counts each ran for.
 ///
@@ -533,10 +541,25 @@ mod rescue_split_tests {
 
     #[test]
     fn a_view_left_null_counts_one_and_copies_no_bytes() {
+        // A view left null is one edge of the production path and it raises two
+        // counters, in this order (`descriptor/host.rs:4941`: `make_twinned`'s
+        // null edge): the rescue's own, which the frame line reports
+        // (`still_null`), and the split's, which the split line's `left null`
+        // column reports (`split::left_null`). This test called the first and
+        // asserted on the second, so it could not have held however the code
+        // behaved; it now drives the edge as the production path does and
+        // checks both.
         let before = split::snapshot();
+        let rescued_before = super::nulls();
         super::still_null();
+        split::left_null();
         let after = split::snapshot();
-        assert_eq!(after.null - before.null, 1, "a view left null did not count itself");
+        assert_eq!(after.null - before.null, 1, "a view left null did not count itself in the split");
+        assert_eq!(
+            super::nulls() - rescued_before,
+            1,
+            "a view left null did not count itself on the frame line: the two counters of one edge disagree"
+        );
         assert_eq!(after.copied - before.copied, 0, "a view left null counted copy bytes");
         assert_eq!(after.made - before.made, 0, "a view left null made a copy");
         assert_eq!(after.filled - before.filled, 0, "a view left null was filled");
