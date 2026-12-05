@@ -8016,8 +8016,15 @@ pub(crate) fn exact_answered(address: u64, size: u32) -> Option<(Arc<Shadow>, u6
 
 /// Remembers the answer to an ask of `address` and `size`: the copy, and the
 /// bytes of the view it justifies ([`exact_answered`]).
-pub(crate) fn exact_answer(address: u64, size: u32, copy: &Arc<Shadow>, bytes: u64) {
-    let changed = epoch();
+///
+/// `changed` is the epoch the answer was worked out at, read by the caller
+/// *before* its lookups — the shape [`remember`] takes, and for the same reason.
+/// The answer is stored only while that is still the epoch: one worked out
+/// across a `register` or `unregister` is of the tables *before* the change, and
+/// stamped with the epoch after it it would be served for that whole epoch — the
+/// `bytes` of a range those tables no longer say, which a slot then reads as
+/// zeros (S1, review of T047).
+pub(crate) fn exact_answer(address: u64, size: u32, copy: &Arc<Shadow>, bytes: u64, changed: u64) {
     if !same_epoch(changed) {
         return;
     }
@@ -9596,7 +9603,8 @@ mod sweep_tests {
 /// before a table changed, would point a slot's refresh at the wrong copy.
 #[cfg(test)]
 mod answer_tests {
-    use super::Memo;
+    use super::{Memo, Shadow};
+    use std::sync::Arc;
 
     /// A remembered answer, in these tests.
     type Answer = u64;
@@ -9695,6 +9703,40 @@ mod answer_tests {
             Memo::<Answer>::MOST >= 700,
             "the memo is smaller than a pass's slots (654-661 a frame, run139): answers would be lost before the pass ended"
         );
+    }
+
+    /// S1, review of T047: the answer a re-decision works out is of the tables it
+    /// *started* with. `register`/`unregister` can land between its lookup and
+    /// its store — `exact` may sit on the copies table's making lock for
+    /// hundreds of microseconds — and an answer stamped with the epoch it ended
+    /// at would be served, for that whole epoch, with the `bytes` of a range the
+    /// address no longer belongs to. Nothing is memoised across the change; the
+    /// ask is worked out again at the new epoch.
+    #[test]
+    fn an_answer_worked_out_across_a_change_is_not_memorised() {
+        // A copy of a view's bytes with no host buffer behind it (`Shadow::unbacked`):
+        // what the memo holds is the copy, and the rule here is when it is stored.
+        let data = Box::leak(vec![0u8; 256].into_boxed_slice()).as_mut_ptr();
+        let (address, size, bytes) = (0x2_0000_0000u64, 256u32, 192u64);
+        let copy = Shadow::unbacked(address, data, bytes, false);
+
+        let changed = super::epoch();
+        // A title buffer comes or goes while the ask's lookups run.
+        super::changed();
+        assert_ne!(super::epoch(), changed, "the epoch did not move");
+        super::exact_answer(address, size, &copy, bytes, changed);
+        assert!(
+            super::exact_answered(address, size).is_none(),
+            "an answer of the tables before a title buffer changed was remembered as one of after it: its range is the buffer that left"
+        );
+
+        // The same answer, offered at the epoch it was worked out at, is kept and
+        // given back with the copy and the bytes it was worked out with.
+        let changed = super::epoch();
+        super::exact_answer(address, size, &copy, bytes, changed);
+        let (answered, answered_bytes) = super::exact_answered(address, size).expect("an answer of its own epoch was not kept");
+        assert!(Arc::ptr_eq(&answered, &copy), "the memo answered with another copy");
+        assert_eq!(answered_bytes, bytes, "the memo answered with another range");
     }
 }
 

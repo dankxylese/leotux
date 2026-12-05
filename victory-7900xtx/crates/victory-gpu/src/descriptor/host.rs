@@ -4246,6 +4246,15 @@ fn constant_copy(address: u64, size: u32) -> Option<(std::sync::Arc<crate::shado
     if let Some((copy, bytes)) = crate::shadow::exact_answered(address, size) {
         return Some((copy, address, bytes));
     }
+    // The tables' epoch **before** the lookups below, not after them: `find` and
+    // `exact` can block (on the buffers table, on the copies table's making
+    // lock, for hundreds of microseconds), and a title buffer that comes or goes
+    // while they run makes this an answer of the tables they *started* with.
+    // Stamped with the epoch they ended at it would be served for the whole of
+    // that epoch, with the range of a buffer the address no longer belongs to —
+    // a slot reading missing constants as zeros. `shadow::remember` reads its
+    // epoch the same way, before its own lookup, for the same reason.
+    let changed = crate::shadow::epoch();
     let shadow = crate::shadow::find(address, u64::from(size))?;
     if !crate::port_cbv::split::off_256(shadow.gpu(address)) {
         return None;
@@ -4255,7 +4264,7 @@ fn constant_copy(address: u64, size: u32) -> Option<(std::sync::Arc<crate::shado
         return None;
     }
     let copy = crate::shadow::exact(address, bytes)?;
-    crate::shadow::exact_answer(address, size, &copy, bytes);
+    crate::shadow::exact_answer(address, size, &copy, bytes, changed);
     Some((copy, address, bytes))
 }
 
