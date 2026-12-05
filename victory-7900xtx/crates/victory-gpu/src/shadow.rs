@@ -8795,13 +8795,14 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static EXACT: Copies<Arc<Shadow>> = Copies::new();
 
 /// A copy's buffer, given back and waiting to be given out again: the resource,
-/// its persistent mapping and its GPU address.
+/// its persistent mapping and its GPU address. Its width is the pool's key
+/// ([`SPARES`]), not a field here — a spare carrying its own copy of it is what
+/// let the assertion below be a tautology (C1, review of T047).
 ///
 /// A copy's window is its `bytes.next_multiple_of(256)` exactly — `fill_copy`
 /// asserts it against the buffer's width — so a spare serves an ask of its own
 /// width, and none of another.
 struct Spare {
-    width: u64,
     gpu: u64,
     buffer: ID3D12Resource,
     data: *mut u8,
@@ -8925,7 +8926,7 @@ fn recycle(shadow: Arc<Shadow>) {
     SPARES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .give(width, crate::host::moment(), Spare { width, gpu, buffer, data });
+        .give(width, crate::host::moment(), Spare { gpu, buffer, data });
 }
 
 /// A copy of the title memory `[address, address + len)` that starts at
@@ -9065,17 +9066,22 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
             None => host().and_then(|h| h.shared_buffer(width)).map(|(buffer, data)| {
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                Spare { width, gpu, buffer, data }
+                Spare { gpu, buffer, data }
             }),
         };
-        let Some(Spare { width: buffered, buffer, data, gpu }) = made else {
+        let Some(Spare { buffer, data, gpu }) = made else {
             crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, allocating);
             return None;
         };
-        // (A spare is handed out by width and a fresh buffer is made of it, so
-        // this is the one place a copy's buffer and its window are said to be
-        // one before `fill_copy` writes `filled` bytes of the mapping.)
-        assert_eq!(buffered, width, "a copy's buffer is not its 256-rounded window");
+        // (The buffer is asked, not the record of what was asked for: on the
+        // spare branch the width came from the pool's key, and a tautology there
+        // is what let the assert pass while telling nobody anything. This is the
+        // one place a copy's buffer and the window `fill_copy` fills are said to
+        // be one — for a spare and for a fresh allocation alike — before either
+        // writes `filled` bytes of the mapping.)
+        // SAFETY: a live buffer.
+        let buffered = unsafe { buffer.GetDesc() }.Width;
+        assert_eq!(buffered, width, "a copy's buffer is not the 256-rounded window of the view it is for");
         crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
         let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
         crate::port_cbv::split::made();
