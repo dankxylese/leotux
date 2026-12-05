@@ -27,7 +27,8 @@ parity, not a material improvement.
 
 The run84 trace gives this working baseline:
 
-- 67.8 ms median frame time and 80.5 ms p90 in the parsed world samples;
+- 74.9 ms median frame time and 89.0 ms p90 in the world samples (draws >= 500; 67.8 ms and
+  80.5 ms across all samples, a figure the long pre-world phase flatters);
 - 14.8 FPS median, with later samples around 12 FPS;
 - 34.7 ms median GPU-busy time, rising to 41.5 ms in the later paired samples;
 - last-30-sample submit-side medians of 9.75 ms putting title bytes under
@@ -42,9 +43,19 @@ time. The paired frame-time and GPU-busy values establish the hard constraint:
 even an infinitely fast CPU would not produce stable 30 FPS in the heavier
 samples while GPU-busy time exceeds 33.3 ms.
 
-The 30 FPS target therefore requires about 34 ms removed from the median frame
-and about 47 ms from the current p90, plus a reduction in GPU work. This is not
+The 30 FPS target therefore requires about 42 ms removed from the world median frame
+and about 56 ms from its p90, plus a reduction in GPU work. This is not
 a one-patch or one-subsystem problem.
+
+**Drift control, 2026-12-05.** run84's commit (`72dce458`) was rebuilt and run again on
+today's box with its own switches and stopping point: world median **80.8 ms**, and the
+tracker's gate answers `matched-workload` against run84's own record (+5.9 ms, mean FPS
+−9.84 %). The machine has drifted by about 6 ms, so this baseline stands and needs no
+re-basing. The current build's 98.7 ms therefore carries about **17 ms of per-frame layer
+work added between `72dce458` and `abf29d75`**, and it sits outside the submission — at the
+frame's start (present → first list call 2.1 → 6.3 ms) and its end (last submission →
+present 15.4 → 19.6 ms) — not in the guard cycle. Recovering it (T045) is the largest single
+lever now available, ahead of any new structural A/B.
 
 ## Strategic verdict
 

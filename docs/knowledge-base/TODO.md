@@ -12,6 +12,7 @@ still-relevant ticket; its former position carries no priority.
 
 Runtime evidence follows correctness dependencies and candidate readiness; structural candidates precede T011/T010:
 
+- T045 (the per-frame regression bisect; its arms are runs, each with its own green light)
 - T017
 - T038 (diagnostics), then T011 (one already-built A/B; no new supporting work)
 - T010 (counter engagement only)
@@ -40,44 +41,47 @@ issue's physical starting line in this file, not its priority.
 | T002 | Attribute GPU time to title and layer operations | 10 | 6 | 116 |
 | T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 125 |
 | T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 135 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 157 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 167 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 188 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 204 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 235 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 252 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 269 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 281 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 290 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 299 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 308 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 317 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 328 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 356 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 462 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 487 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 533 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 565 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 616 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 628 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 640 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 651 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 665 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 684 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 694 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 705 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 715 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 725 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 736 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 747 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 757 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 767 |
-| T032 | Implement DSP convolution | 6 | 5 | 778 |
-| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 788 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 813 |
-| T040 | Measure the whole-span note window | 10 | 3 | 849 |
-| T041 | Record terminal write-fault decline provenance | 10 | 5 | 888 |
-| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 927 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 174 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 184 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 205 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 221 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 278 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 295 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 312 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 324 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 333 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 342 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 351 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 360 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 371 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 399 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 505 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 530 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 576 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 608 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 842 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 932 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 944 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 955 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 969 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 988 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 998 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 1009 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 1019 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 1029 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 1040 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 1051 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 1061 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 1071 |
+| T032 | Implement DSP convolution | 6 | 5 | 1082 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1092 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1117 |
+| T040 | Measure the whole-span note window | 10 | 3 | 1154 |
+| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1196 |
+| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1235 |
+| T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 854 |
+| T044 | The title's null container read (the run107b crash) | 8 | 3 | 915 |
+| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1283 |
 
 ## Ticket rules
 
@@ -1277,3 +1281,28 @@ faults, zero whole-span/collection disagreements and zero descriptor losses.
 Seven fault books were preserved. No tail decline occurred, so the new attempt
 capture was not exercised; the run is not evidence for a root-cause attribution.
 T034's correctness gate passed. Rate-1 telemetry gives no FPS verdict.
+
+## [ ] T045 — Recover the per-frame regression since 72dce458 (~17 ms)
+
+Session outcome: name the commit family that added ~17 ms of per-frame layer work outside the
+submission between `72dce458` and `abf29d75`, and either restore the term or price it in the
+strategy. No guard, protection, refresh, counter or resume-decision change is implied; the
+bisect reads traces and adds no behaviour.
+
+Evidence: run115 (`72dce458` rebuilt 2026-12-05) is `matched-workload` against run84 — median
++5.9 ms, mean FPS −9.84 % — so the environment is not the cause. run115 80.8 against run110
+97.4 (rate 0, no fault book) and run114 98.7 at the same copies MB and the same stops. The
+delta is prepare residual 44.1 → 53.9, copy-back 19.5 → 22.5, copies 28.8 → 29.9 (0.70 → 0.73
+ms/MB), protections 34.7 → 35.5 (flat). The frame-account edges name where: present → first
+list call 2.1 → 6.3 ms, last submission → present 12.9 → 15.4 (old build today) → 19.6 ms.
+Log: `docs/knowledge-base/logs/2026-12-05-run115-drift-control.md`.
+
+First arms, each with its own explicit owner green light: the current build with
+`VICTORY_GENERATION_WALK=0` (prices T006 `8811dd32` with no new build); builds at T004
+`31a3999f`, T008c `1b1e2b13` and `6353cd00` (the T039–T042 stack), same conditions and the same
+stopping point.
+
+Done when: the commit family is named and the term is either restored on master (with the same
+windowed comparison — the first 16 world samples plus the two frame-account edges) or priced
+into the strategy as a known per-frame cost, and no arm's scene difference can pose as a commit
+(matched-workload, or the window stated with the reading).
