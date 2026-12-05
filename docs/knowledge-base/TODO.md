@@ -1319,6 +1319,16 @@ because copy volume is downstream of the switch being flipped. Reads on two per-
 verdicts; the last is PASS WITH NOTES (cosmetic only). Awaiting the owner's green light; a queue
 entry is not approval.
 
+Result 2026-12-05 (`run116-t045-walk-ab`, clean, 21 in-world samples, **row (e)**): the walk is not
+the ~17 ms. Pairs (8,9) draws 0.829 and (11,12) 0.944 give OFF−ON edge 1 −1.35 / −2.60 ms and
+edge 2 −1.65 / +2.70 ms — edge 1 mixed, edge 2 mixed, and the same including the third usable pair
+(13,14). Edge 1 does move toward by ≤ 2.6 ms: T006 is a small cost at the start of the frame, below
+the pre-registered 2 ms bar in every pair and below the measured 3.0/4.3 ms phase scatter. The bisect
+is ordered (T004 `31a3999f`, then T008c `1b1e2b13`, then `6353cd00`), all on wine 11.23 — the box's
+wine was upgraded 11.21 → 11.23 at 11:54Z and the rbtree server was retired (11.23's stock server
+carries the fix; the arm ran `RBTREE=0`), so run116's absolute numbers are not comparable with
+run84/run110/run115. Log: `docs/knowledge-base/logs/2026-12-05-run116-walk-ab.md`.
+
 Done when: the commit family is named and the term is either restored on master (with the same
 windowed comparison — the first 16 world samples plus the two frame-account edges) or priced
 into the strategy as a known per-frame cost, and no arm's scene difference can pose as a commit
