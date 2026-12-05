@@ -1302,6 +1302,23 @@ First arms, each with its own explicit owner green light: the current build with
 `31a3999f`, T008c `1b1e2b13` and `6353cd00` (the T039–T042 stack), same conditions and the same
 stopping point.
 
+Update 2026-12-05: **arm 1 is authored, reviewed and queued** as `run116-t045-walk-ab`, and the
+first arm's shape changed from a walk-off run compared across builds to an **in-band A/B**: the
+switch is `toggled!` (`watch.rs:1766`), so `VICTORY_AB=15,VICTORY_GENERATION_WALK` flips the
+collector off/on every 15 s inside one process and one scene — the ticket's own "no arm's scene
+difference can pose as a commit" is then structural, not a workload gate. One run, candidate
+`7aeb15ad` (run114's binary, SHA `fc3f791e…5ba0`), rate 0, no book, stop at the first 16 in-world
+samples (~3m40 of title play on that exe name's cold vkd3d library), conditions
+`run-dirs/leotux-t045/conditions-run116-t045-walk-ab.txt`, rationale
+`run-dirs/fleet/run116-conditions-rationale.md`, queue `run-dirs/review-queue/queue.md`. Two
+findings the file now carries: `collecting()` = `generation_walk() && summarised()`, so
+`VICTORY_REFRESH_EPOCH=1` is a gate (without it both phases are identical and the arm is a no-op);
+and the edge-2 copies-ms figure is a required reported diagnostic, deliberately **not** a gate,
+because copy volume is downstream of the switch being flipped. Reads on two per-edge verdicts
+(toward / worse / flat / mixed) with rows (a)–(e) a total, exclusive partition. Five independent
+verdicts; the last is PASS WITH NOTES (cosmetic only). Awaiting the owner's green light; a queue
+entry is not approval.
+
 Done when: the commit family is named and the term is either restored on master (with the same
 windowed comparison — the first 16 world samples plus the two frame-account edges) or priced
 into the strategy as a known per-frame cost, and no arm's scene difference can pose as a commit
