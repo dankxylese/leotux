@@ -4907,13 +4907,17 @@ fn make_twinned(
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             crate::port_cbv::split::took(crate::port_cbv::split::SCAN, scan);
-            crate::port_cbv::split::scanned();
             if crate::port_cbv::on() {
                 // Renderer port 5: shaders read constant buffers as raw bytes
                 // through the twin; a constant buffer view there would be read
                 // raw, with no end on AMD.
                 return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
             }
+            // Counted here, not above the port-5 branch: a view port 5 takes
+            // never reaches the alignment test below, and counted with the ones
+            // that do it makes "of N views M on the host's 256 already" a
+            // denominator `aligned` can never fill (C2, review of T047).
+            crate::port_cbv::split::scanned();
             if crate::port_cbv::split::off_256(gpu) {
                 // The console allows a constant buffer anywhere on 16 bytes;
                 // the host wants 256. A view of an exact copy of the view's
