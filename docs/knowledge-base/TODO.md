@@ -48,41 +48,41 @@ issue's physical starting line in this file, not its priority.
 | T009 | Batch one dominant tiny-fill shape | 8 | 5 | 281 |
 | T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 298 |
 | T011 | Range-index CARDED for send_copied | 7 | 3 | 323 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 367 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 376 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 385 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 394 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 403 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 414 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 442 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 548 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 573 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 619 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 651 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 885 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 975 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 987 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 998 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 1012 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 1031 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 1041 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 1052 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 1062 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 1072 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 1083 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 1094 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 1104 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 1114 |
-| T032 | Implement DSP convolution | 6 | 5 | 1125 |
-| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1135 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1167 |
-| T040 | Measure the whole-span note window | 10 | 3 | 1204 |
-| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1246 |
-| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1285 |
-| T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 897 |
-| T044 | The title's null container read (the run107b crash) | 8 | 3 | 958 |
-| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1333 |
-| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1385 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 378 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 387 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 396 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 405 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 414 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 425 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 453 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 559 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 584 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 630 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 662 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 896 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 986 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 998 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 1009 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 1023 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 1042 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 1052 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 1063 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 1073 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 1083 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 1094 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 1105 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 1115 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 1125 |
+| T032 | Implement DSP convolution | 6 | 5 | 1136 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1146 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1178 |
+| T040 | Measure the whole-span note window | 10 | 3 | 1215 |
+| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1257 |
+| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1296 |
+| T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 908 |
+| T044 | The title's null container read (the run107b crash) | 8 | 3 | 969 |
+| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1344 |
+| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1396 |
 
 ## Ticket rules
 
@@ -360,9 +360,20 @@ descriptor loss recurred** (0 counted; the one `descriptor copy` line is not one
 the pair's gate is met and it reads **row (b), flat** — control 97.0 ms / residual 61.4 vs arm
 99.5 / 64.8 over 32 samples each (Δ +2.5 ms, inside the ±12 ms bar; draws 0.95). So the branch is
 **not measurably additive on master**, and its own base-pair +82 ms does not reproduce there. The
-merge is now a judgement with no measured gain to buy, and one unreproduced descriptor-loss event on
+Merge is now a judgement with no measured gain to buy, and one unreproduced descriptor-loss event on
 the record: on this evidence it is not worth taking. `best-run` (dde5b8d9) still carries the fast,
 pre-crash-fix point.
+
+**Correction, 2026-12-05 18:49 — the +96.9 % pair is WITHDRAWN. Its control does not reproduce.**
+Re-running the control itself (`c5694f53`, same binary SHA `7e00e02d…`, same switches, fresh stem —
+`run125-t011-base`) reads **82.5 ms over 19 in-world samples** (mean 85.5, p90 98.6), against
+run119's 160.65 over 24. Two runs of the same binary differ by 2×, so `run119` was an outlier and the
+"+96.9 % matched-workload" figure is not a measurement of T011: against the reproduced base the
+branch's `run120` 78.75 is ~4 ms, inside this scene's noise. What survives is the master pair —
+master + T011 flat (Δ +2.5 ms at 32 samples) — and the attribution limit (`scanned` 0/0/0). The
+branch is not worth merging on any measured gain; the earlier claim is withdrawn, not softened.
+`run125` also crashed (`ucrtbase.dll+0x171b9`, write to a read-only page) and logged one
+descriptor-record loss — the pre-T043 guard hole, as expected on a 12-01 build.
 
 ## [ ] T012 — Remove the diagnostics-only duplicate card plan
 

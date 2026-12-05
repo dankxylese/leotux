@@ -22,13 +22,15 @@ real world content and is 1-to-1 comparable between runs).
 
 ## Known-good point (2026-12-05)
 
-Branch **`best-run`** is frozen at `dde5b8d9` (2026-12-02), the T011 range-index build, as a fixed point
-for testing. On the reference scene on the box above it read **12.33 fps mean / 78.75 ms median** over
-24 in-world samples, `matched-workload` against its own base (`c5694f53`: 6.26 fps / 160.65 ms,
-`+96.9 %` mean fps). It is **not** master: it predates the guard crash fixes merged on 12-03/04, so it
-is faster but can still hit the in-world write crash those fix. Run it on wine **11.23** with
-`RBTREE=0` — the 11.21 rbtree wineserver is rejected by the 11.23 client, and 11.23's stock server
-carries the same views fix the separate server backported.
+Branch **`best-run`** is frozen at `dde5b8d9` (2026-12-02), a 12-02 tree, as a fixed point for
+testing. On the reference scene on the box above it read **12.33 fps mean / 78.75 ms median** over
+24 in-world samples, against master's 12-04 tree at **97.0 ms** over 32 — i.e. this is the faster
+tree, ~18 ms a frame, not a faster feature: a re-run of its own base (`c5694f53`) reproduced at
+82.5 ms, so the branch's own index is worth ~4 ms here and the speed belongs to the 12-02 state of
+the tree. It is **not** master: it predates the guard crash fixes merged on 12-03/04, so it can still
+hit the in-world write crash those fix (it did, in the 19-sample re-run). Run it on wine **11.23**
+with `RBTREE=0` — the 11.21 rbtree wineserver is rejected by the 11.23 client, and 11.23's stock
+server carries the same views fix the separate server backported.
 
 The tree is avatarmanz/main + zeex64 + PR [#440](https://github.com/avatarmanz/VIctory-7900XTX/pull/440)
 (Linux under Wine) + its advance of the same day (the mouths fix), with ours on top; see
