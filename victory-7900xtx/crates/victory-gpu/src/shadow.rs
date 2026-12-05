@@ -8600,10 +8600,16 @@ const MAKERS: usize = 64;
 /// saw 682 a frame (117-148 of them on the host's 256 already), so a bound of
 /// 256 turned the table over every frame — a copy made into a buffer
 /// `CreateCommittedResource`d and `Map`ped, to replace one let go — which is
-/// `alloc`'s 17,088 us. `EXACT_LATELY` is two frames of askings, so a ring
-/// position a frame asks for again is never let go between the two.
+/// `alloc`'s 17,088 us.
 const EXACT_MOST: usize = 1024;
-const EXACT_LATELY: u64 = 2 * 682;
+/// Askings a frame makes of the copies table: the 682 views the make path
+/// decides on, the 654 per-slot re-decisions (run139), and the extra asking a
+/// miss makes to install its copy. The unit here is *askings*, not views — the
+/// two differ by nearly half, and a window read as views is under a frame.
+const ASKINGS_PER_FRAME: u64 = 682 + 654 + 320;
+/// Askings a copy asked for lately stays: two frames of them, so a ring position
+/// a frame asks for again is never let go between the two.
+const EXACT_LATELY: u64 = 2 * ASKINGS_PER_FRAME;
 
 /// Askings between sweeps of the table. A sweep is a pass over every entry,
 /// each an `Arc` count and a COM AddRef/Release pair, and it ran on every miss
@@ -9502,10 +9508,10 @@ mod spare_tests {
 /// T047: when the copies table is swept, and what it lets go.
 #[cfg(test)]
 mod sweep_tests {
-    use super::{EXACT_LATELY, EXACT_MOST, EXACT_SWEEP, Sweep, let_go};
+    use super::{ASKINGS_PER_FRAME, EXACT_LATELY, EXACT_MOST, EXACT_SWEEP, Sweep, let_go};
 
     /// A frame of the city decides on 682 views (run139).
-    const PER_FRAME: u64 = 682;
+    const VIEWS_PER_FRAME: u64 = 682;
 
     #[test]
     fn the_sweep_is_claimed_once_and_not_on_every_miss() {
@@ -9524,7 +9530,14 @@ mod sweep_tests {
             EXACT_MOST >= 700,
             "the table's bound is under a frame's ring positions (682 views a frame, run139): copies are let go and made again every frame"
         );
-        assert!(EXACT_LATELY >= PER_FRAME, "a copy asked for once a frame is let go between frames");
+        assert!(
+            ASKINGS_PER_FRAME > VIEWS_PER_FRAME,
+            "a frame's askings are taken for its views: the make path's 682 and the heap pass's 654 are both askings of this table"
+        );
+        assert!(
+            EXACT_LATELY >= 2 * ASKINGS_PER_FRAME,
+            "a copy asked for once a frame is let go between frames: the window is in askings, and a frame makes more of them than it has views"
+        );
         assert!(EXACT_SWEEP > 0 && EXACT_SWEEP < EXACT_MOST as u64, "a sweep is never due, or runs at once again");
     }
 
@@ -9532,13 +9545,14 @@ mod sweep_tests {
     fn a_copy_asked_for_every_frame_is_kept() {
         // Every entry asked for within the last frame, the table at its bound.
         let now = 100_000u64;
-        let entries: Vec<(u64, bool)> = (0..EXACT_MOST).map(|i| (now - (i as u64 % PER_FRAME), false)).collect();
+        let entries: Vec<(u64, bool)> = (0..EXACT_MOST).map(|i| (now - (i as u64 % ASKINGS_PER_FRAME), false)).collect();
         assert!(
             let_go(&entries, now, EXACT_LATELY, EXACT_MOST).is_empty(),
             "a copy asked for within the last frame was let go: it would be made again, which is the allocation this is for"
         );
         // The same entries, three frames later: nothing holds them.
-        let entries: Vec<(u64, bool)> = (0..EXACT_MOST).map(|i| (now - 3 * PER_FRAME - (i as u64 % PER_FRAME), false)).collect();
+        let entries: Vec<(u64, bool)> =
+            (0..EXACT_MOST).map(|i| (now - 3 * ASKINGS_PER_FRAME - (i as u64 % ASKINGS_PER_FRAME), false)).collect();
         assert_eq!(
             let_go(&entries, now, EXACT_LATELY, EXACT_MOST).len(),
             EXACT_MOST,
