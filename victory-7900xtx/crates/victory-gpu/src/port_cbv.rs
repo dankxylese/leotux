@@ -148,3 +148,131 @@ mod tests {
         assert!(!raw_ok(0x3500_0004));
     }
 }
+
+/// T047: the counters the rescue's cost is split into, pinned at their edges.
+///
+/// Deterministic and device-free on purpose: T010's first RED was vacuous
+/// because every test returned before it built anything, so nothing here asks
+/// for a host device. What is pinned is the counter algebra and the line's
+/// contract (each phase named, its unit named, the total the sum), the
+/// candidate test itself, and the two production edges that justify no copy at
+/// all (`shadow::exact_filled`'s zero-byte and off-dword asks, which return
+/// before any device is asked for).
+///
+/// The build these run in needs the crate's `diagnostics` feature as well as
+/// `test`: `cargo test --profile diag -p victory-gpu --lib --features
+/// diagnostics`.
+#[cfg(all(test, feature = "diagnostics"))]
+mod rescue_split_tests {
+    use super::split::{self, ALLOC, COPY, DESC, LOOKUP, SCAN, Taken};
+
+    /// One phase's name as the line must spell it, and the figure it must put
+    /// beside it for `ns` (all phases given the same figure in these tests).
+    const NAMED: [&str; 8] = ["scan", "cache-wait", "lookup", "alloc", "copy-wait", "copy", "descriptor", "follow"];
+
+    #[test]
+    fn a_frame_that_rescued_nothing_splits_into_nothing() {
+        let taken = Taken::default();
+        assert_eq!(taken.total_ns(), 0, "no phase ran, so there is no time to split");
+        assert_eq!(
+            taken.line(3.0),
+            None,
+            "a frame with no rescued view printed a split line: every run's trace would carry a line of zeros"
+        );
+    }
+
+    #[test]
+    fn one_rescued_view_lands_in_the_phases_a_reader_subtracts() {
+        let mut ns = [0u64; 8];
+        ns[SCAN] = 2_000;
+        ns[LOOKUP] = 3_000;
+        ns[ALLOC] = 40_000;
+        ns[COPY] = 1_000;
+        ns[DESC] = 6_000;
+        let taken = Taken { scanned: 1, made: 1, filled: 1, copied: 512, ns, ..Default::default() };
+        let total = 52_000;
+        assert_eq!(taken.total_ns(), total, "the split's total is not the sum of its phases");
+        let line = taken.line(1.0).expect("one rescued view prints a split");
+        assert!(line.contains(&format!("= {} us", total)), "the total is not printed as the sum a reader subtracts from: {line}");
+        assert!(line.contains("scan 2 us"), "the scan's figure or its unit is missing: {line}");
+        assert!(line.contains("alloc 40 us"), "the allocation's figure or its unit is missing: {line}");
+        assert!(line.contains("descriptor 6 us"), "the descriptor's figure or its unit is missing: {line}");
+        assert!(line.contains("1 copies made"), "the copies made are not named: {line}");
+        assert!(line.contains("512 B filled"), "the bytes filled are not named: {line}");
+    }
+
+    #[test]
+    fn an_aligned_view_pays_the_scan_and_no_copy() {
+        let mut ns = [0u64; 8];
+        ns[SCAN] = 1_500;
+        let taken = Taken { scanned: 1, aligned: 1, ns, ..Default::default() };
+        assert_eq!(taken.total_ns(), 1_500, "an aligned view must pay nothing but the decision");
+        assert_eq!((taken.made, taken.filled, taken.copied), (0, 0, 0), "an aligned view was given a copy");
+        let line = taken.line(1.0).expect("a scanned view prints a split");
+        assert!(line.contains("of 1 views 1 on the host's 256 already"), "the aligned count is not named: {line}");
+        assert!(line.contains("0 copies made"), "an aligned view is not said to have made no copy: {line}");
+    }
+
+    #[test]
+    fn a_view_left_null_counts_one_and_copies_no_bytes() {
+        let before = split::snapshot();
+        super::still_null();
+        let after = split::snapshot();
+        assert_eq!(after.null - before.null, 1, "a view left null did not count itself");
+        assert_eq!(after.copied - before.copied, 0, "a view left null counted copy bytes");
+        assert_eq!(after.made - before.made, 0, "a view left null made a copy");
+        assert_eq!(after.filled - before.filled, 0, "a view left null was filled");
+    }
+
+    #[test]
+    fn the_split_line_names_every_phase_with_its_unit() {
+        let taken = Taken {
+            scanned: 509,
+            aligned: 4,
+            made: 301,
+            filled: 305,
+            copied: 240_000,
+            followed: 812,
+            answered: 505,
+            ns: [1_000_000; 8],
+            ..Default::default()
+        };
+        let line = taken.line(1.0).expect("a frame with rescues prints a split");
+        for name in NAMED {
+            assert!(
+                line.contains(&format!("{name} 1000 us")),
+                "the split does not name the {name} phase with its figure and unit: {line}"
+            );
+        }
+        assert_eq!(taken.total_ns(), 8_000_000, "the total is not the sum of the eight phases");
+    }
+
+    #[test]
+    fn the_candidate_test_is_the_hosts_256_bytes() {
+        assert!(split::off_256(0x7f00_0000_0110), "16 bytes past 256 is a candidate");
+        assert!(split::off_256(0x7f00_0000_0101));
+        assert!(!split::off_256(0x7f00_0000_0100), "a view on 256 is not a candidate");
+        assert!(!split::off_256(0), "nothing is not a candidate");
+        assert!(!split::off_256(0x1000));
+    }
+
+    #[test]
+    fn an_ask_that_justifies_no_copy_takes_no_phase_time() {
+        let before = split::snapshot();
+        assert!(
+            crate::shadow::exact_filled(0x7f00_0000_0110, 0).is_none(),
+            "an ask for no bytes was answered with a copy"
+        );
+        assert!(
+            crate::shadow::exact_filled(0x7f00_0000_0112, 64).is_none(),
+            "an ask off the title's dwords was answered with a copy"
+        );
+        let after = split::snapshot();
+        assert_eq!(after.ns, before.ns, "an ask that justifies no copy took phase time");
+        assert_eq!(
+            (after.made, after.filled, after.copied),
+            (before.made, before.filled, before.copied),
+            "an ask that justifies no copy made, filled or counted bytes"
+        );
+    }
+}
