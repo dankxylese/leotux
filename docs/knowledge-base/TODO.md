@@ -47,42 +47,42 @@ issue's physical starting line in this file, not its priority.
 | T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 224 |
 | T009 | Batch one dominant tiny-fill shape | 8 | 5 | 281 |
 | T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 298 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 315 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 327 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 336 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 345 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 354 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 363 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 374 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 402 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 508 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 533 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 579 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 611 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 845 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 935 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 947 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 958 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 972 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 991 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 1001 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 1012 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 1022 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 1032 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 1043 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 1054 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 1064 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 1074 |
-| T032 | Implement DSP convolution | 6 | 5 | 1085 |
-| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1095 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1120 |
-| T040 | Measure the whole-span note window | 10 | 3 | 1157 |
-| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1199 |
-| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1238 |
-| T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 857 |
-| T044 | The title's null container read (the run107b crash) | 8 | 3 | 918 |
-| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1286 |
-| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1338 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 323 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 335 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 344 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 353 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 362 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 371 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 382 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 410 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 516 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 541 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 587 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 619 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 853 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 943 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 955 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 966 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 980 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 999 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 1009 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 1020 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 1030 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 1040 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 1051 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 1062 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 1072 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 1082 |
+| T032 | Implement DSP convolution | 6 | 5 | 1093 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1103 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1128 |
+| T040 | Measure the whole-span note window | 10 | 3 | 1165 |
+| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1207 |
+| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1246 |
+| T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 865 |
+| T044 | The title's null container read (the run107b crash) | 8 | 3 | 926 |
+| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1294 |
+| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1346 |
 
 ## Ticket rules
 
@@ -311,6 +311,14 @@ and the final integrated review passed at `3a42f6f1`. T010 is merged and
 runtime-awaiting, not closed: `run-dirs/leotux-t010/conditions-3a42f6f1.txt`
 requires world engagement, clean correctness counters and rescued > 0. Zero
 rescued is inconclusive; no timing verdict is allowed.
+
+Runtime result 2026-12-05 (`run117-t010-cbv`, clean, rate 1, 22 world samples): **the mechanism
+engages** — `constant buffer views off the host's 256 bytes per frame: 466-579 rescued with an exact
+aligned copy (237-288 KB of view bytes), 0.1-0.4 left null`; verifier `verified 1`, disagreements 0
+since the start, descriptor-record losses 0, clean shutdown, no unhandled fault. **Still open:** the
+0.1-0.4 views a frame left null are the target-class residual the conditions say to triage before
+closing — they are a follow-up, not a failure of the arm. No timing claim: verification at rate 1
+makes this run's 96.9 ms median unquotable.
 
 ## [ ] T011 — Range-index CARDED for send_copied
 
