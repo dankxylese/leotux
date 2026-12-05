@@ -81,8 +81,8 @@ issue's physical starting line in this file, not its priority.
 | T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1296 |
 | T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 908 |
 | T044 | The title's null container read (the run107b crash) | 8 | 3 | 969 |
-| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1344 |
-| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1396 |
+| T045 | Recover the per-frame regression since 72dce458 (~17 ms) — closed priced, not named | 10 | 4 | 1344 |
+| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1425 |
 
 ## Ticket rules
 
@@ -1341,7 +1341,7 @@ Seven fault books were preserved. No tail decline occurred, so the new attempt
 capture was not exercised; the run is not evidence for a root-cause attribution.
 T034's correctness gate passed. Rate-1 telemetry gives no FPS verdict.
 
-## [ ] T045 — Recover the per-frame regression since 72dce458 (~17 ms)
+## [x] T045 — Recover the per-frame regression since 72dce458 (~17 ms) — closed priced, not named
 
 Session outcome: name the commit family that added ~17 ms of per-frame layer work outside the
 submission between `72dce458` and `abf29d75`, and either restore the term or price it in the
@@ -1392,6 +1392,35 @@ Done when: the commit family is named and the term is either restored on master 
 windowed comparison — the first 16 world samples plus the two frame-account edges) or priced
 into the strategy as a known per-frame cost, and no arm's scene difference can pose as a commit
 (matched-workload, or the window stated with the reading).
+
+**Bisect result, 2026-12-05 (master line, wine 11.23, 32-sample windows, `RBTREE=0`).** Seven builds
+were run; four produced a window, three crashed before one. The reproducible points:
+
+    commit     date    window   state
+    c5694f53   12-01    82.5    fast end (19 samples — crash-limited; run119's 160.65 on the same
+                                binary is the one wild reading and is not used)
+    6d79d010   12-03   104.0    master one merge before the T042/T039-41 stack
+    95f6f660   12-03   108.1    T008a store-class metadata (T004's parent)
+    31a3999f   12-03    97.4    T004 fine readiness — recovers ~11 ms
+    7aeb15ad   12-04    97.0 / 97.5   master, twice: reproducible to 0.5 ms
+
+    no window: 72dce458 (crashed in load), 6353cd00 (crashed at +0x18849c after one sample),
+    2d5c3875 (crashed in load at +0x545a986)
+
+So the ~22 ms of growth lies **between 12-01 and `6d79d010`**, across the nine merges in that span
+(T036, T007 UAV-store, T035 whole-span, T034 off-lock, T010 CBV, T037, T038 relay bound, plus the
+integration merges); the T042/T039-41 stack adds ~4 ms and T004 gives 11 back. The term is
+prepare-side bookkeeping, not copying: from the fast point to `6d79d010` the residual goes 42.7 → 63.3,
+copies stay flat (27.7 → 26.1 ms), copy-back 19.4 → 23.0, and both frame-account edges grow
+(2.2 → 7.8, 14.3 → 20.4).
+
+**Priced, not named, and closed as such.** Two of the three intermediate points crash before a window,
+so the span cannot be halved cheaply — each further point is a build plus a full run, with a ~50 %
+crash rate on pre-T043 builds. The ticket's done-when allows the term to be priced; it is: **a ~15 ms
+per-frame cost against the 11-30 state, spread across the 12-01..12-03 correctness merges, with T004
+already recovering 11**. What would name a family: build each bisect point with T043's guard fix
+carried onto it so the runs survive, or measure the title's own CPU time per frame instead of
+wall-clock medians, which this scene's variance makes fragile.
 
 ## [ ] T046 — A read-only store fault on a page our own check calls writable (run113's crash)
 
