@@ -4200,16 +4200,17 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     // exact 256-aligned copy of its own bytes ([`make_twinned`], T010). That
     // copy is brought up to date like a buffer view's, so a title that refills
     // a ring position behind the same descriptor is read as it is now.
+    //
+    // T047: the heap pass and a draw's `readable` ask this per slot, so the
+    // re-decision (`find` and the table lookup behind it) is priced on its own
+    // as `FOLLOW`, whether the slot is a rescued constant or an aligned one
+    // that answers nothing.
     if let &View::Constant(address, size) = view {
-        let shadow = crate::shadow::find(address, u64::from(size))?;
-        if shadow.gpu(address).is_multiple_of(256) {
-            return None;
-        }
-        let bytes = u64::from(constant_bytes(size)).min(shadow.left(address)) & !3;
-        if bytes == 0 {
-            return None;
-        }
-        return crate::shadow::exact(address, bytes).map(|copy| (copy, address, bytes));
+        let asked = crate::port_cbv::split::mark();
+        let answered = constant_copy(address, size);
+        crate::port_cbv::split::followed(answered.is_some());
+        crate::port_cbv::split::took(crate::port_cbv::split::FOLLOW, asked);
+        return answered;
     }
     let (address, len) = buffer_range(view)?;
     if len == 0 {
@@ -4226,6 +4227,20 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     }
     let shadow = crate::shadow::find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+}
+
+/// [`buffer_copy`]'s constant arm: the copy a rescued constant slot shows
+/// (T010), or `None` for a view on the host's 256 bytes already.
+fn constant_copy(address: u64, size: u32) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    let shadow = crate::shadow::find(address, u64::from(size))?;
+    if !crate::port_cbv::split::off_256(shadow.gpu(address)) {
+        return None;
+    }
+    let bytes = u64::from(constant_bytes(size)).min(shadow.left(address)) & !3;
+    if bytes == 0 {
+        return None;
+    }
+    crate::shadow::exact(address, bytes).map(|copy| (copy, address, bytes))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -4810,15 +4825,21 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // T047: the decision (`find` + the alignment test) is paid for every
+            // constant view this path reaches, aligned or not; it is the scan
+            // the split prices, and it is not a cost the rescue added.
+            let scan = crate::port_cbv::split::mark();
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
+            crate::port_cbv::split::took(crate::port_cbv::split::SCAN, scan);
+            crate::port_cbv::split::scanned();
             if crate::port_cbv::on() {
                 // Renderer port 5: shaders read constant buffers as raw bytes
                 // through the twin; a constant buffer view there would be read
                 // raw, with no end on AMD.
                 return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
             }
-            if gpu % 256 != 0 {
+            if crate::port_cbv::split::off_256(gpu) {
                 // The console allows a constant buffer anywhere on 16 bytes;
                 // the host wants 256. A view of an exact copy of the view's
                 // own bytes, 256-aligned, instead of a null slot (T010: run84
@@ -4828,6 +4849,8 @@ fn make_twinned(
                 if bytes != 0
                     && let Some(copy) = crate::shadow::exact_filled(address, bytes)
                 {
+                    // T047: the descriptor and the buffer the slot keeps.
+                    let described = crate::port_cbv::split::mark();
                     let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                         BufferLocation: copy.gpu(address),
                         SizeInBytes: bytes.next_multiple_of(256) as u32,
@@ -4841,15 +4864,19 @@ fn make_twinned(
                         }
                     }
                     crate::port_cbv::rescued(bytes);
-                    return Some(Some(copy.buffer.clone()));
+                    let kept = copy.buffer.clone();
+                    crate::port_cbv::split::took(crate::port_cbv::split::DESC, described);
+                    return Some(Some(kept));
                 }
                 once!(
                     address = format_args!("{address:#x}"),
                     "constant buffer not 256-byte aligned on the host"
                 );
                 crate::port_cbv::still_null();
+                crate::port_cbv::split::left_null();
                 return None;
             }
+            crate::port_cbv::split::aligned();
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,
                 SizeInBytes: constant_bytes(size),

@@ -99,6 +99,300 @@ pub(crate) fn still_null() {
     RESCUE[2].fetch_add(1, Relaxed);
 }
 
+/// T047: where the rescue's per-frame time goes, split into the phases a
+/// reader subtracts, and the counts each ran for.
+///
+/// The phases are disjoint and in the order a rescue pays them, so they add up
+/// to the rescue's own time; [`Taken::total_ns`] is that sum and the line
+/// prints it after the phases, so a reader checks the partition instead of
+/// trusting it. Each is named on the line with its unit (`us` a frame):
+///
+/// | phase | where | what it prices |
+/// | --- | --- | --- |
+/// | `SCAN` | `descriptor::host` `make_twinned`, the `View::Constant` arm | `shadow::find` and the alignment decision, for every constant view whose copy was found, aligned or not (`ALIGNED` says how many of `SCANNED` were; a view with no copy is no candidate and is priced nowhere) |
+/// | `CACHE` | `shadow::exact_made` | waiting for the copies table's mutex |
+/// | `LOOKUP` | under that mutex | the key's lookup, `moment`, `busy_in` |
+/// | `ALLOC` | a miss | the idle sweep, `shared_buffer`, the name, `Shadow::new`, the insert |
+/// | `COPY_WAIT` | `shadow::fill_copy` | waiting for the copy's own merge lock |
+/// | `COPY` | `shadow::fill_copy` | the title's bytes read in and the rounded tail zeroed (`COPIED` is the bytes asked for, `FILLED` the fills) |
+/// | `DESC` | back in `make_twinned` | the views made on the copy and the copy's buffer kept |
+/// | `FOLLOW` | `descriptor::host` `buffer_copy`'s constant arm | the per-slot re-decision the heap pass and a draw's `readable` ask (`FOLLOWED` askings, `ANSWERED` those that named a copy) |
+///
+/// A diagnostics build's mark is a `QueryPerformanceCounter` read, about 25 ns,
+/// and a rescued view takes seven of them (eight when it has to allocate): the
+/// split itself is ~0.1 ms of a 20 ms frame. Without the feature no mark is
+/// made, no counter moves and no phase is timed — a plain build runs the code
+/// it ran before, so a release build and a run measured without the feature are
+/// unchanged (and the line says so rather than printing zeros).
+pub(crate) mod split {
+    #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+
+    use std::sync::atomic::AtomicU64;
+    #[cfg(feature = "diagnostics")]
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Instant;
+
+    /// The make path's decision: `shadow::find` and the alignment test.
+    pub(crate) const SCAN: usize = 0;
+    /// Waiting for the copies table's mutex.
+    pub(crate) const CACHE: usize = 1;
+    /// Under that mutex: the key's lookup, `moment`, `busy_in`.
+    pub(crate) const LOOKUP: usize = 2;
+    /// A miss: the idle sweep, the allocation, the name, `Shadow::new`.
+    pub(crate) const ALLOC: usize = 3;
+    /// Waiting for a copy's merge lock.
+    pub(crate) const COPY_WAIT: usize = 4;
+    /// The title's bytes read into the copy, its rounded tail zeroed.
+    pub(crate) const COPY: usize = 5;
+    /// The views made on the copy and the copy's buffer kept.
+    pub(crate) const DESC: usize = 6;
+    /// `buffer_copy`'s constant arm: the per-slot re-decision.
+    pub(crate) const FOLLOW: usize = 7;
+    const PHASES: usize = 8;
+
+    static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+    /// Views the make path decided on, of them on the host's 256 already.
+    static SCANNED: AtomicU64 = AtomicU64::new(0);
+    static ALIGNED: AtomicU64 = AtomicU64::new(0);
+    /// Copies of their own bytes made, and the fills and bytes they were given.
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    static FILLED: AtomicU64 = AtomicU64::new(0);
+    static COPIED: AtomicU64 = AtomicU64::new(0);
+    /// Per-slot re-decisions, and those that named a copy.
+    static FOLLOWED: AtomicU64 = AtomicU64::new(0);
+    static ANSWERED: AtomicU64 = AtomicU64::new(0);
+    /// Views left null.
+    static NULL: AtomicU64 = AtomicU64::new(0);
+
+    /// Where a phase began; [`took`] adds the time since. `None` is a mark that
+    /// measures nothing: the `exact` a re-decision asks for runs inside
+    /// `FOLLOW`, and timing its table lookup twice would make the phases sum
+    /// past their total.
+    pub(crate) struct Mark(Option<Instant>);
+
+    /// A mark for a phase this path pays.
+    #[inline(always)]
+    pub(crate) fn mark() -> Mark {
+        #[cfg(feature = "diagnostics")]
+        let mark = Mark(Some(Instant::now()));
+        #[cfg(not(feature = "diagnostics"))]
+        let mark = Mark(None);
+        mark
+    }
+
+    /// A mark only where `on`: a phase one arm of a path pays and another does
+    /// not.
+    #[inline(always)]
+    pub(crate) fn mark_if(on: bool) -> Mark {
+        #[cfg(feature = "diagnostics")]
+        let mark = Mark(on.then(Instant::now));
+        #[cfg(not(feature = "diagnostics"))]
+        let mark = {
+            let _ = on;
+            Mark(None)
+        };
+        mark
+    }
+
+    /// Adds the time since `from` to `phase`, where that mark measured any.
+    #[inline(always)]
+    pub(crate) fn took(phase: usize, from: Mark) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(since) = from.0 {
+            NS[phase].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = (phase, from);
+        }
+    }
+
+    /// A constant view reached the make path's decision.
+    #[inline(always)]
+    pub(crate) fn scanned() {
+        #[cfg(feature = "diagnostics")]
+        SCANNED.fetch_add(1, Relaxed);
+    }
+
+    /// One of those was on the host's 256 bytes already: no rescue, no copy.
+    #[inline(always)]
+    pub(crate) fn aligned() {
+        #[cfg(feature = "diagnostics")]
+        ALIGNED.fetch_add(1, Relaxed);
+    }
+
+    /// A copy of a view's own bytes was made.
+    #[inline(always)]
+    pub(crate) fn made() {
+        #[cfg(feature = "diagnostics")]
+        MADE.fetch_add(1, Relaxed);
+    }
+
+    /// A copy was filled: `bytes` of the view's own range, read in.
+    #[inline(always)]
+    pub(crate) fn filled(bytes: u64) {
+        #[cfg(feature = "diagnostics")]
+        {
+            FILLED.fetch_add(1, Relaxed);
+            COPIED.fetch_add(bytes, Relaxed);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = bytes;
+        }
+    }
+
+    /// A constant view was re-decided off the heap's slots; `answered` false
+    /// when it named no copy (aligned, or no copy could be had).
+    #[inline(always)]
+    pub(crate) fn followed(answered: bool) {
+        #[cfg(feature = "diagnostics")]
+        {
+            FOLLOWED.fetch_add(1, Relaxed);
+            if answered {
+                ANSWERED.fetch_add(1, Relaxed);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = answered;
+        }
+    }
+
+    /// A view off the host's 256 bytes was left null.
+    #[inline(always)]
+    pub(crate) fn left_null() {
+        #[cfg(feature = "diagnostics")]
+        NULL.fetch_add(1, Relaxed);
+    }
+
+    /// Whether a constant buffer at host address `gpu` is off the host's 256
+    /// bytes: a view of it needs an exact copy of its own bytes (T010). The one
+    /// place that answers it, so the make path and the re-decision cannot
+    /// disagree about what a candidate is.
+    #[inline(always)]
+    pub(crate) fn off_256(gpu: u64) -> bool {
+        !gpu.is_multiple_of(256)
+    }
+
+    /// The counters as they stand, without taking them: for tests only, which
+    /// is why it is not in a diagnostics build's library.
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn snapshot() -> Taken {
+        Taken {
+            ns: std::array::from_fn(|i| NS[i].load(Relaxed)),
+            scanned: SCANNED.load(Relaxed),
+            aligned: ALIGNED.load(Relaxed),
+            made: MADE.load(Relaxed),
+            filled: FILLED.load(Relaxed),
+            copied: COPIED.load(Relaxed),
+            followed: FOLLOWED.load(Relaxed),
+            answered: ANSWERED.load(Relaxed),
+            null: NULL.load(Relaxed),
+        }
+    }
+
+    /// [`snapshot`], and the counters start again from zero.
+    pub(crate) fn take() -> Taken {
+        #[cfg(feature = "diagnostics")]
+        let taken = Taken {
+            ns: std::array::from_fn(|i| NS[i].swap(0, Relaxed)),
+            scanned: SCANNED.swap(0, Relaxed),
+            aligned: ALIGNED.swap(0, Relaxed),
+            made: MADE.swap(0, Relaxed),
+            filled: FILLED.swap(0, Relaxed),
+            copied: COPIED.swap(0, Relaxed),
+            followed: FOLLOWED.swap(0, Relaxed),
+            answered: ANSWERED.swap(0, Relaxed),
+            null: NULL.swap(0, Relaxed),
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let taken = Taken::default();
+        taken
+    }
+
+    /// One frame line's worth of the split: what [`take`] found and how to say
+    /// it, or nothing when the rescue did not engage.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct Taken {
+        /// ns a frame per phase, by the constants above.
+        pub(crate) ns: [u64; PHASES],
+        pub(crate) scanned: u64,
+        pub(crate) aligned: u64,
+        pub(crate) made: u64,
+        pub(crate) filled: u64,
+        /// The view bytes asked for (not the 256-rounded window filled).
+        pub(crate) copied: u64,
+        pub(crate) followed: u64,
+        pub(crate) answered: u64,
+        pub(crate) null: u64,
+    }
+
+    impl Taken {
+        /// The phases' sum: what a rescue cost, as measured, in ns.
+        pub(crate) fn total_ns(&self) -> u64 {
+            self.ns.iter().sum()
+        }
+
+        /// The split as one line over `frames`, or `None` when nothing
+        /// engaged (so no run's trace carries a line of zeros).
+        ///
+        /// The phases come first and the total after them, so the reading is
+        /// `scan + cache-wait + … + follow = total`: a phase that does not
+        /// explain its share is the one to look at, and a phase printing `0 us`
+        /// while `RESCUED` moved is one the path did not enter.
+        pub(crate) fn line(&self, frames: f64) -> Option<String> {
+            if self.total_ns() == 0 && self.scanned == 0 && self.followed == 0 && self.null == 0 {
+                return None;
+            }
+            let frames = frames.max(1e-9);
+            let us = |ns: u64| ns as f64 / 1000.0 / frames;
+            let n = |v: u64| v as f64 / frames;
+            Some(format!(
+                "cbv rescue split per frame (T047): scan {:.0} us + cache-wait {:.0} us + lookup {:.0} us + alloc {:.0} us \
+                 + copy-wait {:.0} us + copy {:.0} us + descriptor {:.0} us + follow {:.0} us = {:.0} us; \
+                 of {:.0} views {:.0} on the host's 256 already, {:.0} copies made, {:.0} B filled in {:.1} fills, \
+                 {:.0} per-slot re-decisions ({:.0} answered a copy), {:.1} left null",
+                us(self.ns[SCAN]),
+                us(self.ns[CACHE]),
+                us(self.ns[LOOKUP]),
+                us(self.ns[ALLOC]),
+                us(self.ns[COPY_WAIT]),
+                us(self.ns[COPY]),
+                us(self.ns[DESC]),
+                us(self.ns[FOLLOW]),
+                us(self.total_ns()),
+                n(self.scanned),
+                n(self.aligned),
+                n(self.made),
+                n(self.copied),
+                n(self.filled),
+                n(self.followed),
+                n(self.answered),
+                n(self.null),
+            ))
+        }
+    }
+
+    /// The split on the frame line, when the rescue engaged. A build without
+    /// the feature says so in one line: a run whose trace carries the note has
+    /// no split to give, and the arm is void rather than zero.
+    pub(crate) fn print(taken: Taken, frames: f64) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(line) = taken.line(frames) {
+            tracing::info!("{line}");
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = (taken, frames);
+            tracing::info!(
+                "cbv rescue split: not measured in this build (built without the diagnostics feature; T047 needs `--features diagnostics`)"
+            );
+        }
+    }
+}
+
+
 /// The frame line's rescue clause, when it engaged: per frame, the views
 /// rescued with a copy of their own bytes, the view bytes they declare, and the
 /// ones left null. Printed whether renderer port 5 is on or off: a view off the
@@ -107,6 +401,10 @@ fn rescue_line(frames: f64) {
     let rescued = RESCUE[0].swap(0, Relaxed);
     let bytes = RESCUE[1].swap(0, Relaxed);
     let null = RESCUE[2].swap(0, Relaxed);
+    // T047: taken every frame line, printed only when the rescue engaged, so a
+    // frame line that says nothing about the rescue leaves no counters to
+    // carry into the next one.
+    let taken = split::take();
     if rescued == 0 && null == 0 {
         return;
     }
@@ -116,6 +414,7 @@ fn rescue_line(frames: f64) {
         bytes as f64 / frames.max(1e-9) / 1024.0,
         null as f64 / frames.max(1e-9),
     );
+    split::print(taken, frames);
 }
 
 /// For the frame-rate line.

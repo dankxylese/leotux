@@ -8573,7 +8573,12 @@ fn fill_copy(shadow: &Shadow, address: u64, len: u64) {
     // and `Shadow::new` keeps `len`. Checked in every build — the `unsafe` below
     // writes `filled` bytes of the mapping — not only in a debug one.)
     assert_eq!(filled as u64, shadow.width(), "the copy's buffer is not its 256-rounded window");
+    // T047: the merge lock and the copy itself, priced apart: a lock a frame's
+    // other threads hold is not a memcpy, and the fix for each differs.
+    let merging = crate::port_cbv::split::mark();
     let _merging = shadow.merging.write().unwrap_or_else(|e| e.into_inner());
+    crate::port_cbv::split::took(crate::port_cbv::split::COPY_WAIT, merging);
+    let copying = crate::port_cbv::split::mark();
     // SAFETY: the copy's own mapping, `filled` bytes (asserted above to be the
     // buffer's width), mapped on both sides; `read_into` reads the title memory
     // at `address` into its first `len`.
@@ -8582,6 +8587,8 @@ fn fill_copy(shadow: &Shadow, address: u64, len: u64) {
         crate::host::read_into(address as *const u8, &mut data[..len as usize]);
         data[len as usize..].fill(0);
     }
+    crate::port_cbv::split::took(crate::port_cbv::split::COPY, copying);
+    crate::port_cbv::split::filled(len);
 }
 
 fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
@@ -8595,13 +8602,21 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    // T047: the table's lock, the lookup under it and a miss's allocation are
+    // priced apart, and only for the fill path (`exact_filled`): the `exact` a
+    // heap-pass re-decision asks for runs inside that re-decision's own phase
+    // and must not be counted twice.
+    let locking = crate::port_cbv::split::mark_if(fill);
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    crate::port_cbv::split::took(crate::port_cbv::split::CACHE, locking);
+    let looking = crate::port_cbv::split::mark_if(fill);
     let (tick, map) = &mut *guard;
     *tick += 1;
     let now = *tick;
     if let Some((shadow, used)) = map.get_mut(&(address, len)) {
         *used = now;
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+        crate::port_cbv::split::took(crate::port_cbv::split::LOOKUP, looking);
         if fill {
             // A copy this key already has may have been made by `exact`
             // (fill = false): a descriptor over it would show a fresh
@@ -8621,6 +8636,8 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
         }
         return Some(shadow.clone());
     }
+    crate::port_cbv::split::took(crate::port_cbv::split::LOOKUP, looking);
+    let allocating = crate::port_cbv::split::mark_if(fill);
     if map.len() >= MANY {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
@@ -8628,15 +8645,25 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let made = host().and_then(|h| h.shared_buffer(len.next_multiple_of(256)));
+    let Some((buffer, data)) = made else {
+        crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, allocating);
+        return None;
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    crate::port_cbv::split::made();
+    // (The allocation is priced up to here and the insert after the fill, so a
+    // copy's own phases are not inside it: the split's phases must not nest.)
+    crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, allocating);
     if fill {
         fill_copy(&shadow, address, len);
     }
+    let inserting = crate::port_cbv::split::mark_if(fill);
     map.insert((address, len), (shadow.clone(), now));
+    crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, inserting);
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
