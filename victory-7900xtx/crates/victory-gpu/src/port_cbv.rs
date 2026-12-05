@@ -496,7 +496,22 @@ mod rescue_split_tests {
         let total = 52_000;
         assert_eq!(taken.total_ns(), total, "the split's total is not the sum of its phases");
         let line = taken.line(1.0).expect("one rescued view prints a split");
-        assert!(line.contains(&format!("= {} us", total)), "the total is not printed as the sum a reader subtracts from: {line}");
+        // `total` is nanoseconds, as `Taken` holds them; the line prints
+        // microseconds, so the figure it must carry is `total / 1_000`. (The
+        // first cut of this assertion compared the nanosecond sum against the
+        // microsecond line — "= 52000 us" for a line that says "= 52 us" — and
+        // could never have held: the printer is right, the expectation was in
+        // the wrong unit. The figures the line prints are checked against the
+        // sum on either side of it by the two assertions here.)
+        assert!(
+            line.contains(&format!("= {} us", total / 1_000)),
+            "the total is not printed as the sum a reader subtracts from: {line}"
+        );
+        assert_eq!(
+            line.split(" + ").count(),
+            8,
+            "the line does not print eight phases before its total, so a phase is in the total but not on the line: {line}"
+        );
         assert!(line.contains("scan 2 us"), "the scan's figure or its unit is missing: {line}");
         assert!(line.contains("alloc 40 us"), "the allocation's figure or its unit is missing: {line}");
         assert!(line.contains("descriptor 6 us"), "the descriptor's figure or its unit is missing: {line}");
