@@ -895,8 +895,16 @@ the wrong branch of the same function. **The fifth-site fix is merged at
 page, the fallback proves the block, and the off-lock rescue asks the page; 664/2/43
 with four new pins, three of them killed by executed mutations and two `&&` checks
 declared unpinned (the repair's retry, gated by `moved`; the rescue's page check).
-The door stays off. Next: `run114-t043-sites` (door off, book at 40-72 s) proves the
-fix; `run113-t043-door` (door on) is the net if it still trips.
+The door stays off. **`run114-t043-sites` is CLEAN (2026-12-05, candidate
+`7aeb15ad`)**: `valid-world-run`, clean shutdown, 0 unhandled faults, 0
+disagreements, 0 descriptor losses; all eleven fault books armed (survived >1.5x
+past run111's 50.5 s crash); one `guards declined` record and it is
+`gate=not-write at=0x18` — a null read, the T044 family. No write Δ. Frame times
+(27 samples): mean 105.5 / median 98.7 / p90 133.1 / sd 21.2, against run110's
+102.5 / 97.4 / **152.9 / sd 33.0** — better pacing, no fps gain, with the
+coalescing-on-everywhere confound stated. `run113-t043-door` stays queued as the
+net; the two unpinned `&&` checks and `came_back`'s open-as-proof path remain the
+open edges of T043.
 
 Done when: the record survives a partially refused give-back (test), every resume
 path proves the page after opening it, the confirming run holds (or every Δ is
