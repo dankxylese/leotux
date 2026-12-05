@@ -8500,13 +8500,124 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     Some(shadow)
 }
 
-/// Copies of single buffer views' own bytes ([`exact`]), by (start,
-/// bytes), each with the asking that last took it; and the askings so far.
-#[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+/// A key of [`EXACT`]: the title address a copy starts at, and its bytes.
+type Key = (u64, u64);
+
+/// How many making locks there are ([`Copies::once`]). Two threads never make
+/// two copies of one key; two keys share a lock only where the hash puts them
+/// there, which costs a little serialisation and never a second copy.
+const MAKERS: usize = 64;
+
+/// Copies of single buffer views' own bytes ([`exact`]), by (start, bytes),
+/// each with the asking that last took it.
+///
+/// Read-mostly, on purpose: a lookup takes the table shared, so the threads of
+/// a heap pass are answered at once, and a miss is made with the table's lock
+/// let go, under its key's making lock alone ([`Copies::once`]). Held as one
+/// `Mutex` across the allocation, the fill and the idle sweep, the table cost
+/// a frame of the city 48,732 us of `cache-wait` (T047, run139): threads
+/// queueing behind one thread's `CreateCommittedResource`.
+struct Copies<V> {
+    map: RwLock<BTreeMap<Key, (V, AtomicU64)>>,
+    /// The askings so far. An entry keeps the one that took it last, which is
+    /// what tells a copy asked for lately from one to let go
+    /// ([`Copies::retain_idle`]); an `AtomicU64` beside the map's lock, so a
+    /// lookup records itself holding only the table shared.
+    asked: AtomicU64,
+    /// One per [`MAKERS`], by [`maker_of`].
+    makers: [Mutex<()>; MAKERS],
+}
+
+impl<V> Copies<V> {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(BTreeMap::new()),
+            asked: AtomicU64::new(0),
+            makers: [const { Mutex::new(()) }; MAKERS],
+        }
+    }
+}
+
+/// Which making lock a key's copy is made under: the same key always takes the
+/// same one, so two threads asking for one key never make two copies of it.
+fn maker_of(key: Key) -> usize {
+    let hash = (key.0 ^ key.1.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (hash >> 32) as usize % MAKERS
+}
+
+impl<V: Clone> Copies<V> {
+    /// The copy `key` has, if it has one, recorded as asked for now: the
+    /// table's read lock and nothing else, so any number of threads are
+    /// answered at once.
+    ///
+    /// `timed` prices the wait for the table and the lookup as the split's
+    /// `CACHE` and `LOOKUP`: only the make path's asks are priced, so that a
+    /// re-decision's lookup is not counted twice.
+    fn get(&self, key: Key, timed: bool) -> Option<V> {
+        let asking = self.asked.fetch_add(1, Ordering::Relaxed);
+        let locking = crate::port_cbv::split::mark_if(timed);
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+        crate::port_cbv::split::took(crate::port_cbv::split::CACHE, locking);
+        let looking = crate::port_cbv::split::mark_if(timed);
+        let found = map.get(&key).map(|(value, used)| {
+            used.store(asking, Ordering::Relaxed);
+            value.clone()
+        });
+        crate::port_cbv::split::took(crate::port_cbv::split::LOOKUP, looking);
+        found
+    }
+
+    /// The copy `key` has, made by `make` if it has none.
+    ///
+    /// `make` runs once per key however many threads ask at once — its copy is
+    /// the one the table keeps, so a slot and a heap pass cannot be given two
+    /// copies of one key, one of which nothing brings up to date — and never
+    /// with the table's lock held: the allocation, the fill and the sweep of
+    /// idle copies are the miss's, not the table's. The wait for another
+    /// thread's making of the same key is priced as `CACHE` and the insert as
+    /// `ALLOC`, where `timed` asks it.
+    fn once<F: FnOnce() -> Option<V>>(&self, key: Key, timed: bool, make: F) -> Option<V> {
+        if let Some(value) = self.get(key, false) {
+            return Some(value);
+        }
+        let making = crate::port_cbv::split::mark_if(timed);
+        let _making = self.makers[maker_of(key)].lock().unwrap_or_else(|e| e.into_inner());
+        crate::port_cbv::split::took(crate::port_cbv::split::CACHE, making);
+        // (Another thread of this key may have made it while we waited.)
+        if let Some(value) = self.get(key, false) {
+            return Some(value);
+        }
+        // A copy that could not be made is not kept: the next ask tries again.
+        let value = make()?;
+        let inserting = crate::port_cbv::split::mark_if(timed);
+        {
+            let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+            map.insert(key, (value.clone(), AtomicU64::new(self.asked.fetch_add(1, Ordering::Relaxed))));
+        }
+        crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, inserting);
+        Some(value)
+    }
+
+    /// How many copies the table keeps now.
+    fn len(&self) -> usize {
+        self.map.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Lets go of the copies `idle` names, and only of those: the table's
+    /// write lock, and what `idle` itself costs (a COM count an entry), are
+    /// paid here by the miss that asks for the sweep.
+    fn retain_idle(&self, mut idle: impl FnMut(&V, u64, u64) -> bool) {
+        let now = self.asked.load(Ordering::Relaxed);
+        let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (value, used)| !idle(value, used.load(Ordering::Relaxed), now));
+    }
+}
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Copies of single views' own bytes, by (start, bytes) ([`Copies`]).
+static EXACT: Copies<Arc<Shadow>> = Copies::new();
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -8602,21 +8713,13 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    // T047: the table's lock, the lookup under it and a miss's allocation are
-    // priced apart, and only for the fill path (`exact_filled`): the `exact` a
-    // heap-pass re-decision asks for runs inside that re-decision's own phase
-    // and must not be counted twice.
-    let locking = crate::port_cbv::split::mark_if(fill);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    crate::port_cbv::split::took(crate::port_cbv::split::CACHE, locking);
-    let looking = crate::port_cbv::split::mark_if(fill);
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
+    // T047: the table's locks, the lookup under them and a miss's allocation
+    // are priced apart, and only for the fill path (`exact_filled`): the
+    // `exact` a heap-pass re-decision asks for runs inside that re-decision's
+    // own phase and must not be counted twice.
+    let key = (address, len);
+    if let Some(shadow) = EXACT.get(key, fill) {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        crate::port_cbv::split::took(crate::port_cbv::split::LOOKUP, looking);
         if fill {
             // A copy this key already has may have been made by `exact`
             // (fill = false): a descriptor over it would show a fresh
@@ -8631,42 +8734,44 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
             // as it is; those bytes are the shaders' until the flight lands, and
             // that flight's copy back publishes them.
             if !shadow.busy_in(address as usize, (address + len) as usize) {
-                fill_copy(shadow, address, len);
+                fill_copy(&shadow, address, len);
             }
         }
-        return Some(shadow.clone());
+        return Some(shadow);
     }
-    crate::port_cbv::split::took(crate::port_cbv::split::LOOKUP, looking);
-    let allocating = crate::port_cbv::split::mark_if(fill);
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-    }
-    let made = host().and_then(|h| h.shared_buffer(len.next_multiple_of(256)));
-    let Some((buffer, data)) = made else {
+    // A miss: its copy is allocated, swept for and filled with the table's lock
+    // let go, under this key's making lock alone (T047), so the threads of a
+    // heap pass are not queued behind one thread's `CreateCommittedResource`.
+    EXACT.once(key, fill, || {
+        let allocating = crate::port_cbv::split::mark_if(fill);
+        if EXACT.len() >= MANY {
+            EXACT.retain_idle(|shadow, used, now| {
+                // Held by the map alone (no list), its buffer by the copy alone
+                // (no slot shows it), and not asked for lately.
+                Arc::strong_count(shadow) <= 1 && crate::host::references(&shadow.buffer) <= 1 && used + LATELY <= now
+            });
+        }
+        let made = host().and_then(|h| h.shared_buffer(len.next_multiple_of(256)));
+        let Some((buffer, data)) = made else {
+            crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, allocating);
+            return None;
+        };
+        crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+        crate::port_cbv::split::made();
+        // (The allocation is priced up to here and the insert after the fill, so
+        // a copy's own phases are not inside it: the split's phases must not
+        // nest. The insert is priced where the table takes its lock.)
         crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, allocating);
-        return None;
-    };
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    crate::port_cbv::split::made();
-    // (The allocation is priced up to here and the insert after the fill, so a
-    // copy's own phases are not inside it: the split's phases must not nest.)
-    crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, allocating);
-    if fill {
-        fill_copy(&shadow, address, len);
-    }
-    let inserting = crate::port_cbv::split::mark_if(fill);
-    map.insert((address, len), (shadow.clone(), now));
-    crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, inserting);
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
-    Some(shadow)
+        if fill {
+            fill_copy(&shadow, address, len);
+        }
+        EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        OWN_MADE.fetch_add(1, Ordering::Relaxed);
+        Some(shadow)
+    })
 }
 
 /// Copies of single views' bytes made since the start.
@@ -8680,7 +8785,7 @@ pub(crate) fn exact_line(frames: f64) {
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let kept = EXACT.len();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
@@ -8845,6 +8950,187 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+}
+
+/// T047: the copies table's access rules — one copy per key, made with the
+/// table's lock let go — pinned on a table of plain numbers.
+///
+/// What a copy *is* has nothing to do with the rules, and a `Shadow` needs a
+/// device; a table of `Arc<AtomicU64>` is the same table. Why the rules matter
+/// is in the plan rather than in a profile: one `Mutex` held across the
+/// allocation made fourteen threads wait 48,732 us a frame of `cache-wait`
+/// (run139) for one thread's `CreateCommittedResource`, and a key made twice
+/// would leave a slot showing a copy nothing brings up to date.
+#[cfg(test)]
+mod copies_tests {
+    use super::{Copies, maker_of};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::{Duration, Instant};
+
+    /// A copy, in these tests: the number it was made with.
+    type Copy = Arc<AtomicU64>;
+
+    fn made(what: u64) -> Copy {
+        Arc::new(AtomicU64::new(what))
+    }
+
+    #[test]
+    fn an_ask_the_table_has_not_is_answered_with_nothing() {
+        let table = Copies::<Copy>::new();
+        assert!(table.get((0x1000, 256), false).is_none(), "a lookup of a key nothing made answered with a copy");
+        assert_eq!(table.len(), 0, "a lookup inserted a copy");
+    }
+
+    #[test]
+    fn a_maker_that_answers_nothing_keeps_nothing() {
+        let table = Copies::<Copy>::new();
+        assert!(table.once((0x6000, 256), false, || None).is_none(), "a copy that could not be made was answered");
+        assert_eq!(table.len(), 0, "a copy that could not be made was kept");
+        let mut tries = 0;
+        assert!(table.once((0x6000, 256), false, || {
+            tries += 1;
+            Some(made(3))
+        })
+        .is_some());
+        assert_eq!(tries, 1, "a failure was remembered: the next ask of that key did not try again");
+    }
+
+    #[test]
+    fn an_ask_of_a_kept_copy_records_itself_as_asked_for() {
+        let table = Copies::<Copy>::new();
+        let key = (0x7000, 256);
+        table.once(key, false, || Some(made(7))).expect("a copy is made");
+        let asked = || table.map.read().unwrap_or_else(|e| e.into_inner()).get(&key).unwrap().1.load(Ordering::Relaxed);
+        let first = asked();
+        table.get(key, false).expect("the copy is there");
+        assert!(asked() > first, "an ask of a copy did not record itself: the sweep could not tell it was wanted");
+        assert_eq!(table.len(), 1, "an ask of a copy inserted another");
+    }
+
+    #[test]
+    fn a_copy_is_made_with_the_tables_lock_let_go() {
+        let table = Copies::<Copy>::new();
+        let copy = table
+            .once((0x5000, 256), false, || {
+                assert!(
+                    table.map.try_write().is_ok(),
+                    "the table's lock was held while a copy was allocated: that is what made fourteen threads queue behind one \
+                     CreateCommittedResource (T047, run139)"
+                );
+                Some(made(2))
+            })
+            .expect("a copy is made");
+        assert_eq!(copy.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn another_keys_ask_is_answered_while_a_copy_is_made() {
+        let table = Arc::new(Copies::<Copy>::new());
+        let (ready, ready_rx) = mpsc::channel::<()>();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let (asking, answered) = mpsc::channel::<bool>();
+        let reader = {
+            let table = table.clone();
+            std::thread::spawn(move || {
+                table.once((0x8000, 256), false, || Some(made(1))).expect("the reader's own copy");
+                ready.send(()).unwrap();
+                go_rx.recv().unwrap();
+                asking.send(table.get((0x8000, 256), false).is_some()).unwrap();
+            })
+        };
+        ready_rx.recv().expect("the reader made its copy");
+        table
+            .once((0x9000, 256), false, || {
+                go.send(()).unwrap();
+                let answered = answered.recv_timeout(Duration::from_secs(5)).expect(
+                    "another key's ask waited for this copy to be made: the table's lock is held across the allocation",
+                );
+                assert!(answered, "the other key's copy was not there to be answered");
+                Some(made(4))
+            })
+            .expect("a copy is made");
+        reader.join().expect("the reader panicked");
+    }
+
+    #[test]
+    fn one_key_is_made_once_however_many_threads_ask() {
+        let table = Arc::new(Copies::<Copy>::new());
+        let makes = Arc::new(AtomicUsize::new(0));
+        let at = Arc::new(Barrier::new(8));
+        let key = (0x4000, 512);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (table, makes, at) = (table.clone(), makes.clone(), at.clone());
+                std::thread::spawn(move || {
+                    at.wait();
+                    table
+                        .once(key, false, || {
+                            makes.fetch_add(1, Ordering::Relaxed);
+                            // (Long enough for the other seven to be inside the
+                            // ask, so the making lock is what answers them.)
+                            std::thread::sleep(Duration::from_millis(20));
+                            Some(made(9))
+                        })
+                        .expect("every ask of one key is answered")
+                })
+            })
+            .collect();
+        let copies: Vec<Copy> = threads.into_iter().map(|t| t.join().expect("a thread panicked")).collect();
+        assert_eq!(makes.load(Ordering::Relaxed), 1, "one key was made into more than one copy");
+        for copy in &copies {
+            assert!(
+                Arc::ptr_eq(copy, &copies[0]),
+                "two threads were given different copies of one key: the one the table keeps and one nothing brings up to date"
+            );
+        }
+    }
+
+    #[test]
+    fn copies_of_distinct_keys_are_made_beside_each_other() {
+        // Eight keys on eight making locks: two on one would serialise by
+        // design and this test would fail for the wrong reason.
+        let mut keys: Vec<(u64, u64)> = Vec::new();
+        let mut shards = std::collections::BTreeSet::new();
+        for i in 0..10_000u64 {
+            let key = (0x1_0000 + i * 0x1000, 256);
+            if shards.insert(maker_of(key)) {
+                keys.push(key);
+            }
+            if keys.len() == 8 {
+                break;
+            }
+        }
+        assert_eq!(keys.len(), 8, "ten thousand keys never landed on eight making locks");
+        let table = Arc::new(Copies::<Copy>::new());
+        let inside = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = keys
+            .iter()
+            .map(|&key| {
+                let (table, inside) = (table.clone(), inside.clone());
+                std::thread::spawn(move || {
+                    table
+                        .once(key, false, || {
+                            inside.fetch_add(1, Ordering::SeqCst);
+                            let began = Instant::now();
+                            while inside.load(Ordering::SeqCst) < 8 {
+                                assert!(
+                                    began.elapsed() < Duration::from_secs(10),
+                                    "two keys were made one after the other: copies of different keys serialise"
+                                );
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Some(made(1))
+                        })
+                        .expect("a copy is made")
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("a maker panicked");
+        }
+        assert_eq!(table.len(), 8, "not every key's copy was kept");
     }
 }
 
