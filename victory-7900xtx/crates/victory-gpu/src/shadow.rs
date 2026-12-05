@@ -8858,7 +8858,16 @@ impl<T> Spares<T> {
 
     /// Gives one back, let go at `since`. The pool's bound is the oldest spares'
     /// first, and one that does not fit once they are gone is not kept.
+    ///
+    /// A spare wider than the whole pool is refused before any of that: it can
+    /// never be kept, so evicting the spares that could be, to make room for it,
+    /// would leave an empty pool for nothing. (A copy may be up to `MOST` =
+    /// 64 MiB and `view_home` feeds `exact` with view-sized ones, so this is a
+    /// width that does occur, not a hypothetical one — S2, review of T047.)
     fn give(&mut self, width: u64, since: u64, spare: T) {
+        if width > SPARE_BYTES {
+            return;
+        }
         while self.count >= SPARE_MOST || self.bytes + width > SPARE_BYTES {
             let Some((oldest, at)) = self.oldest() else { break };
             let spares = self.by_width.get_mut(&oldest).expect("the width of a spare");
@@ -9509,6 +9518,28 @@ mod spare_tests {
         let since: Vec<u64> = pool.by_width[&WIDTH].iter().map(|(since, _)| *since).collect();
         assert!(!since.contains(&0), "the spare let go longest ago was not the one let go to stay in the bound");
         assert!(since.contains(&given), "the spare just given back was not kept");
+    }
+
+    /// S2, review of T047: a copy can be wider than this whole pool — `exact_made`
+    /// takes up to 64 MiB and `view_home` feeds `exact` with view-sized ones — and
+    /// such a spare can never be kept. Evicting the spares that *could* be, to
+    /// make room for it, emptied the pool for nothing.
+    #[test]
+    fn a_spare_wider_than_the_pool_leaves_the_others_intact() {
+        let mut pool: Spares<u64> = Spares::new();
+        for i in 0..4u64 {
+            pool.give(4096, i, 100 + i);
+        }
+        let (bytes, count) = (pool.bytes, pool.count);
+        assert_eq!(count, 4);
+        pool.give(16 << 20, 9, 999);
+        assert_eq!(
+            (pool.bytes, pool.count),
+            (bytes, count),
+            "a spare wider than the pool emptied it of the spares that fit"
+        );
+        assert!(!pool.by_width.contains_key(&(16 << 20)), "a spare that can never fit was kept anyway");
+        assert_eq!(pool.take(4096, |_| true), Some(100), "a spare that fit was let go");
     }
 }
 
