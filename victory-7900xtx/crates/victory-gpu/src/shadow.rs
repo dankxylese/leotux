@@ -9628,22 +9628,52 @@ mod answer_tests {
 
     #[test]
     fn an_answer_is_never_given_back_for_another_ask() {
-        // Two asks that land in one slot, and one that does not.
-        let (a, b) = (0x7f00_0000_0110u64, 0x7f00_0000_0210u64);
-        let mut other = b + 0x10;
-        while Memo::<Answer>::at(a, 256) != Memo::<Answer>::at(other, 256) {
-            other += 0x1000;
-            assert!(other < 0x7f00_0010_0000, "a thousand askings never landed in one slot");
+        // Two asks that share this memo's slot, *found* rather than hoped for:
+        // 4,096 asks into 2,048 slots must collide (pigeonhole), and the first
+        // slot already taken names the pair. The first cut of this test walked
+        // addresses by 0x1000 and would have met its own slot 1,693 steps
+        // later, past the bound it checked — so it tested the walk, not the
+        // memo, and passed only on a day the hash was kind.
+        let mut first: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+        let mut pair = None;
+        for i in 0..4096u64 {
+            let address = 0x7f00_0000_0000 + i * 0x100;
+            match first.entry(Memo::<Answer>::at(address, 256)) {
+                std::collections::hash_map::Entry::Occupied(seen) => {
+                    pair = Some((*seen.get(), address));
+                    break;
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(address);
+                }
+            }
         }
+        let (a, b) = pair.expect("4,096 asks into 2,048 slots did not collide, which cannot happen");
+        assert_ne!(a, b, "the pair found is one ask");
+        assert_eq!(
+            Memo::<Answer>::at(a, 256),
+            Memo::<Answer>::at(b, 256),
+            "the pair found does not share a slot, so this test proves nothing"
+        );
+
         let mut memo = Memo::<Answer>::new();
         memo.put(a, 256, 7, 1);
-        memo.put(other, 256, 7, 2);
-        assert_eq!(memo.get(a, 256, 7), None, "an ask was answered with another ask's answer");
-        assert_eq!(memo.get(other, 256, 7), Some(&2), "the ask that replaced the slot was not answered");
-        // The same address at another size is another ask.
-        memo.put(a, 512, 7, 3);
-        assert_eq!(memo.get(a, 256, 7), None, "a view of another size was answered with this one's answer");
-        assert_eq!(memo.get(a, 512, 7), Some(&3));
+        assert_eq!(memo.get(a, 256, 7), Some(&1), "an answer given a moment ago was not given back");
+        memo.put(b, 256, 7, 2);
+        assert_eq!(memo.get(b, 256, 7), Some(&2), "the ask that took the slot was not answered");
+        assert_eq!(memo.get(a, 256, 7), None, "an ask was answered with another ask's answer: they share a slot, not a key");
+
+        // The same address at another size is another ask, and asks another
+        // slot: the size is part of the key, not only the address.
+        let other = (2u32..4096)
+            .map(|k| 256 * k)
+            .find(|&size| Memo::<Answer>::at(a, u64::from(size)) != Memo::<Answer>::at(a, 256))
+            .expect("no size of one address asks another slot");
+        let mut sizes = Memo::<Answer>::new();
+        sizes.put(a, 256, 7, 3);
+        sizes.put(a, u64::from(other), 7, 4);
+        assert_eq!(sizes.get(a, 256, 7), Some(&3), "a view of another size was answered with this one's answer");
+        assert_eq!(sizes.get(a, u64::from(other), 7), Some(&4), "the view of the other size was not answered");
     }
 
     #[test]
