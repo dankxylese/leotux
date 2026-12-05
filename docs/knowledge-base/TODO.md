@@ -36,53 +36,54 @@ issue's physical starting line in this file, not its priority.
 
 | ID | Title | Priority (/10) | Difficulty (/10) | Issue line |
 | --- | --- | ---: | ---: | ---: |
-| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 102 |
-| T001 | Automate the matched-run frame-budget report | 9 | 3 | 110 |
-| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 119 |
-| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 128 |
-| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 138 |
-| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 177 |
-| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 187 |
-| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 208 |
-| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 224 |
-| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 281 |
-| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 298 |
-| T011 | Range-index CARDED for send_copied | 7 | 3 | 323 |
-| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 378 |
-| T013 | Instrument masked-upload eligibility | 7 | 3 | 387 |
-| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 396 |
-| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 405 |
-| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 414 |
-| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 425 |
-| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 453 |
-| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 559 |
-| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 584 |
-| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 630 |
-| T017 | A/B the first structural CPU candidate | 9 | 2 | 662 |
-| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 896 |
-| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 986 |
-| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 998 |
-| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 1009 |
-| T022 | Verify generation collector skips at runtime | 10 | 3 | 1023 |
-| T023 | A/B the Series X card-copy threshold | 9 | 2 | 1042 |
-| T024 | Skip empty pending locks in send_copied | 9 | 2 | 1052 |
-| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 1063 |
-| T026 | Probe residual guard batching after coalescing | 9 | 4 | 1073 |
-| T027 | Census the GPU-only aliasing pool | 8 | 3 | 1083 |
-| T028 | Join adjacent card-step copies | 8 | 6 | 1094 |
-| T029 | Instrument cross-queue borrow waits | 8 | 2 | 1105 |
-| T030 | Census live and idle card-copy coverage | 8 | 3 | 1115 |
-| T031 | Probe never-made placed texture views | 7 | 3 | 1125 |
-| T032 | Implement DSP convolution | 6 | 5 | 1136 |
-| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1146 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1178 |
-| T040 | Measure the whole-span note window | 10 | 3 | 1215 |
-| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1257 |
-| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1296 |
-| T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 908 |
-| T044 | The title's null container read (the run107b crash) | 8 | 3 | 969 |
-| T045 | Recover the per-frame regression since 72dce458 (~17 ms) — closed priced, not named | 10 | 4 | 1344 |
-| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1425 |
+| T000 | Document the native 30 FPS strategy and run84 baseline | 10 | 2 | 103 |
+| T001 | Automate the matched-run frame-budget report | 9 | 3 | 111 |
+| T002 | Attribute GPU time to title and layer operations | 10 | 6 | 120 |
+| T003 | Map submit-thread wait edges on one refresh path | 10 | 4 | 129 |
+| T004 | Prototype fine-grained readiness for that refresh path | 10 | 7 | 139 |
+| T005 | Census one hot allocation's CPU write/guard cycle | 10 | 3 | 178 |
+| T006 | Implement an allocation-local dirty-block view | 10 | 8 | 188 |
+| T007 | Identify one hot heap's GPU UAV-store coverage | 10 | 4 | 209 |
+| T008 | Implement a GPU write journal for one covered store class | 10 | 8 | 225 |
+| T009 | Batch one dominant tiny-fill shape | 8 | 5 | 282 |
+| T010 | Rescue CBVs whose host address is not 256-byte aligned | 8 | 2 | 299 |
+| T011 | Range-index CARDED for send_copied | 7 | 3 | 324 |
+| T012 | Remove the diagnostics-only duplicate card plan | 6 | 2 | 379 |
+| T013 | Instrument masked-upload eligibility | 7 | 3 | 388 |
+| T014 | Benchmark AVX2 merge_piece against the scalar loop | 4 | 2 | 397 |
+| T015 | Prove placed-UAV address provenance and binding | 7 | 3 | 406 |
+| T016 | Probe cross-queue fetch/write overlap with FETCH_CHECK | 7 | 2 | 415 |
+| T033 | Make descriptor API record stores safe on guarded heaps | 10 | 3 | 426 |
+| T034 | Close title descriptor-store all-view guard refusal | 10 | 6 | 454 |
+| T037 | Record refused unguard_blocks give-backs per block | 9 | 4 | 560 |
+| T035 | Make whole-span epoch verification fail closed on runtime disagreement | 10 | 6 | 585 |
+| T036 | Stop reporting 5-second CARD_KINDS totals as per-frame | 9 | 3 | 631 |
+| T017 | A/B the first structural CPU candidate | 9 | 2 | 663 |
+| T018 | A/B the first GPU write-journal candidate | 10 | 2 | 897 |
+| T019 | Fail closed on remapped and page-written journal overflow | 8 | 3 | 987 |
+| T020 | Widen GLC coherence and store-proven UAV inference | 7 | 5 | 999 |
+| T021 | Measure per-range block visits and price the dirty-index delta | 10 | 3 | 1010 |
+| T022 | Verify generation collector skips at runtime | 10 | 3 | 1024 |
+| T023 | A/B the Series X card-copy threshold | 9 | 2 | 1043 |
+| T024 | Skip empty pending locks in send_copied | 9 | 2 | 1053 |
+| T025 | Move retired-object destruction off the landing thread | 8 | 5 | 1064 |
+| T026 | Probe residual guard batching after coalescing | 9 | 4 | 1074 |
+| T027 | Census the GPU-only aliasing pool | 8 | 3 | 1084 |
+| T028 | Join adjacent card-step copies | 8 | 6 | 1095 |
+| T029 | Instrument cross-queue borrow waits | 8 | 2 | 1106 |
+| T030 | Census live and idle card-copy coverage | 8 | 3 | 1116 |
+| T031 | Probe never-made placed texture views | 7 | 3 | 1126 |
+| T032 | Implement DSP convolution | 6 | 5 | 1137 |
+| T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1147 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1179 |
+| T040 | Measure the whole-span note window | 10 | 3 | 1216 |
+| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1258 |
+| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1297 |
+| T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 909 |
+| T044 | The title's null container read (the run107b crash) | 8 | 3 | 970 |
+| T045 | Recover the per-frame regression since 72dce458 (~17 ms) — named: the T010 merge (20.6 ms) | 10 | 4 | 1345 |
+| T047 | Make T010's CBV rescue affordable (20.6 ms/frame) | 10 | 5 | 1458 |
+| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1434 |
 
 ## Ticket rules
 
@@ -1341,7 +1342,7 @@ Seven fault books were preserved. No tail decline occurred, so the new attempt
 capture was not exercised; the run is not evidence for a root-cause attribution.
 T034's correctness gate passed. Rate-1 telemetry gives no FPS verdict.
 
-## [x] T045 — Recover the per-frame regression since 72dce458 (~17 ms) — closed priced, not named
+## [x] T045 — Recover the per-frame regression since 72dce458 (~17 ms) — named: the T010 merge (20.6 ms)
 
 Session outcome: name the commit family that added ~17 ms of per-frame layer work outside the
 submission between `72dce458` and `abf29d75`, and either restore the term or price it in the
@@ -1414,7 +1415,15 @@ prepare-side bookkeeping, not copying: from the fast point to `6d79d010` the res
 copies stay flat (27.7 → 26.1 ms), copy-back 19.4 → 23.0, and both frame-account edges grow
 (2.2 → 7.8, 14.3 → 20.4).
 
-**Priced, not named, and closed as such.** Two of the three intermediate points crash before a window,
+**NAMED, 2026-12-05 20:40Z — it is the T010 merge, and the test was an in-tree revert.** One tree,
+one change: `462386c9` (T010 in) reads **103.1 ms**; the same tree with its T010 merge reverted
+(`bac2a97e`, nothing else) reads **82.5 ms** over 33 samples, clean, 0 losses, and the CBV line absent
+from the trace. **T010's constant-buffer-view rescue costs 20.6 ms per frame.** The decomposition says
+where: the prepare residual goes 67.1 → 46.5 (the whole delta) while copies ms stay flat (27.5 → 27.1),
+so the cost is the rescue's per-view bookkeeping — ~466-579 views a frame, ~35 us each — not the copied
+bytes. The bisect's own failures are part of the record (72dce458, 6353cd00, 2d5c3875 crashed before a
+window; 28a4d499 gate-failed once and crashed once), and the surviving-half route is what reached the
+answer. Follow-up opened as T047. The earlier note stands:
 so the span cannot be halved cheaply — each further point is a build plus a full run, with a ~50 %
 crash rate on pre-T043 builds. The ticket's done-when allows the term to be priced; it is: **a ~15 ms
 per-frame cost against the 11-30 state, spread across the 12-01..12-03 correctness merges, with T004
@@ -1446,3 +1455,20 @@ Done when: a test pins the two-view case (one view given back, the other still r
 run that reproduces this state either resumes it or prints the refusing view's base and protection;
 and a run at the same scene passes the block without an unhandled fault.
 
+## [ ] T047 — Make T010's CBV rescue affordable (20.6 ms/frame)
+
+Session outcome: the constant-buffer-view rescue (`port_cbv.rs`, `descriptor/host.rs`, `shadow.rs`)
+costs **20.6 ms a frame** in the reference scene for 466-579 rescued views — about 35 us a view — and
+that cost must come down to a few ms without losing the rescue (a null CBV is a rendering fault).
+
+Evidence (T045's bisect, 2026-12-05): `run131` (`462386c9`, T010 in) 103.1 ms against `run137`
+(`bac2a97e`, the same tree with T010's merge reverted and nothing else) 82.5 ms; both 32-33 in-world
+samples, clean, zero losses, identical switches, fresh exe stems. The reverted trace has no CBV line;
+the arm prints `466-579 rescued with an exact aligned copy (237-288 KB), 0.1-0.4 left null`.
+Decomposition: prepare residual 67.1 → 46.5 (the whole delta), copies ms flat (27.5 → 27.1), copies MB
+flat — so the cost is **per-view bookkeeping**, not the copied bytes: the scan that finds unaligned
+views, the copy's own bookkeeping, and the shadow/descriptor updates that follow it.
+
+Done when: a deterministic counter separates the scan from the copy, the per-view cost is bounded (a
+cached path, or no work at all for views never read), and a run at the same scene recovers >= 15 of
+the 20.6 ms with the rescue still firing (rescued > 0, still-null unchanged, descriptor losses zero).
