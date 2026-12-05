@@ -75,14 +75,14 @@ issue's physical starting line in this file, not its priority.
 | T031 | Probe never-made placed texture views | 7 | 3 | 1082 |
 | T032 | Implement DSP convolution | 6 | 5 | 1093 |
 | T038 | Bound the relay fetch guard by the copy's hashed extent | 10 | 4 | 1103 |
-| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1128 |
-| T040 | Measure the whole-span note window | 10 | 3 | 1165 |
-| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1207 |
-| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1246 |
+| T039 | Attribute whole-span premise lapses with lock-free provenance | 10 | 5 | 1135 |
+| T040 | Measure the whole-span note window | 10 | 3 | 1172 |
+| T041 | Record terminal write-fault decline provenance | 10 | 5 | 1214 |
+| T042 | Capture terminal write-fault give-back attempts | 10 | 5 | 1253 |
 | T043 | The guard's unbookmarked read-only block (the in-world write crash) | 10 | 6 | 865 |
 | T044 | The title's null container read (the run107b crash) | 8 | 3 | 926 |
-| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1294 |
-| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1346 |
+| T045 | Recover the per-frame regression since 72dce458 (~17 ms) | 10 | 4 | 1301 |
+| T046 | A read-only store fault on a page our own check calls writable | 9 | 4 | 1353 |
 
 ## Ticket rules
 
@@ -1104,6 +1104,13 @@ counts and refusals. This is audio work, not a frame-time candidate.
 
 Blocks: T011 and T016. Merged at 421b2449 after two independent PASS reviews
 and merged serial 562/3/43; runtime-awaiting with preserved candidate/conditions.
+
+Runtime result 2026-12-05 (`run118-t038-fetch-check`, clean, 9 world samples, rate 1): **the fetch
+guard engages** — `45952 pieces compared on the card, 85 of them fetched (5.4 MB)` per frame, 35
+per-frame fetch lines. The conditions' `zero upcopy disagreements` gate is **void by construction**:
+128 of 275 at-rest up-copy reports carry mass (the T017-family disagreement run102 found), so no run
+at this configuration could meet it — recorded as void, not as a failure of the arm. No timing claim
+(rate 1 plus the at-rest check: median 3481.9 ms).
 
 Session outcome: the relay guard bounds a hashed fetch by the copy's unrounded
 length, although the tail extent is raised to the 16-byte compare step. Extract
