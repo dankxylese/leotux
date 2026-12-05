@@ -7939,6 +7939,91 @@ fn same_epoch(changed: u64) -> bool {
     SHADOW_EPOCH.load(Ordering::Acquire) == changed
 }
 
+/// A thread's last answers to asks, by a hash of the ask, compared by the ask
+/// itself and valid only at the epoch it was given at.
+///
+/// The reasoning of [`FOUND`] — a thread's own answers need no lock — for the
+/// other ask that is made per slot rather than per view ([`exact_answer`]).
+/// Smaller than `FOUND_MOST`: what is remembered here is one answer per constant
+/// slot of a pass, some hundreds, not a frame's views.
+struct Memo<V> {
+    slots: Vec<(u64, u64, u64, Option<V>)>,
+}
+
+impl<V: Clone> Memo<V> {
+    /// How many asks a thread remembers. A pass re-decides 654-661 slots and a
+    /// frame's draws add a few hundred views (run139); 2,048 is above both, with
+    /// room for two passes' worth of the same keys before they collide.
+    const MOST: usize = 2048;
+
+    const fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    fn at(a: u64, b: u64) -> usize {
+        let hash = (a ^ b.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (hash >> 51) as usize & (Self::MOST - 1)
+    }
+
+    /// The answer to the ask, if this thread gave one at `epoch`. An empty
+    /// slot's zeroed key matches only an ask of `(0, 0)` at epoch 0, and its
+    /// value is `None` either way: an empty memo answers nothing.
+    fn get(&self, a: u64, b: u64, epoch: u64) -> Option<&V> {
+        let (at_a, at_b, at_epoch, value) = self.slots.get(Self::at(a, b))?;
+        ((*at_a, *at_b, *at_epoch) == (a, b, epoch)).then_some(value.as_ref()).flatten()
+    }
+
+    /// Remembers an answer given at `epoch`, replacing whatever that slot held:
+    /// another ask's answer, or this ask's at an epoch that has passed.
+    fn put(&mut self, a: u64, b: u64, epoch: u64, value: V) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(Self::MOST, || (0, 0, 0, None));
+        }
+        self.slots[Self::at(a, b)] = (a, b, epoch, Some(value));
+    }
+}
+
+/// What a thread remembers of an answer: the copy, and the bytes of the view it
+/// justifies.
+type Answer = (std::sync::Weak<Shadow>, u64);
+
+thread_local! {
+    /// The last answers of the per-slot re-decision (`crate::descriptor::host`
+    /// `constant_copy`): the asking is 654-661 a frame (run139) and almost all
+    /// of them ask again what the last pass asked.
+    static ANSWERED: std::cell::RefCell<Memo<Answer>> = const { std::cell::RefCell::new(Memo::new()) };
+}
+
+/// The copy a constant buffer view off the host's 256 bytes at `address`, of
+/// `size` bytes, was answered with, if this thread asked a moment ago and no
+/// table changed since.
+///
+/// The answer stands while the copy it named is alive: an entry the copies table
+/// lets go drops it, and this then fails. The epoch is the one thing a
+/// remembered answer cannot check for itself — a title buffer coming or going
+/// can change which copy an address belongs to — and it is read twice, as
+/// [`found`] reads it, so a table that changed under this thread is not missed.
+pub(crate) fn exact_answered(address: u64, size: u32) -> Option<(Arc<Shadow>, u64)> {
+    let changed = epoch();
+    let (weak, bytes) = ANSWERED.with(|a| a.borrow().get(address, u64::from(size), changed).cloned())?;
+    let shadow = weak.upgrade()?;
+    if shadow.is_dead() {
+        return None;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (epoch() == changed).then_some((shadow, bytes))
+}
+
+/// Remembers the answer to an ask of `address` and `size`: the copy, and the
+/// bytes of the view it justifies ([`exact_answered`]).
+pub(crate) fn exact_answer(address: u64, size: u32, copy: &Arc<Shadow>, bytes: u64) {
+    let changed = epoch();
+    if !same_epoch(changed) {
+        return;
+    }
+    ANSWERED.with(|a| a.borrow_mut().put(address, u64::from(size), changed, (Arc::downgrade(copy), bytes)));
+}
+
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -9485,6 +9570,87 @@ mod sweep_tests {
         assert_eq!(let_go(&entries, 100, EXACT_LATELY, 1), vec![0], "the bound did not let the least recently asked go");
         // With room for both, neither does.
         assert!(let_go(&entries, 100, EXACT_LATELY, 2).is_empty(), "a copy within the bound was let go");
+    }
+}
+
+/// T047: what a thread remembers of the per-slot re-decision — an answer given
+/// back without a lock, at the epoch it was given, and only for the ask it was
+/// given for.
+///
+/// What the answer *is* (a copy) needs a device; the rules do not, and they are
+/// the ones a wrong cache would break: an answer of another ask, or one from
+/// before a table changed, would point a slot's refresh at the wrong copy.
+#[cfg(test)]
+mod answer_tests {
+    use super::Memo;
+
+    /// A remembered answer, in these tests.
+    type Answer = u64;
+
+    #[test]
+    fn an_empty_memo_answers_nothing() {
+        let memo = Memo::<Answer>::new();
+        assert_eq!(memo.get(0x7f00_0000_0110, 256, 1), None, "an empty memo answered an ask");
+        assert_eq!(memo.get(0, 0, 0), None, "an empty memo answered the ask its zeroed slots spell");
+    }
+
+    #[test]
+    fn an_answer_is_given_back_at_the_epoch_it_was_given() {
+        let mut memo = Memo::<Answer>::new();
+        memo.put(0x7f00_0000_0110, 256, 7, 42);
+        assert_eq!(memo.get(0x7f00_0000_0110, 256, 7), Some(&42), "an answer given a moment ago was not given back");
+    }
+
+    #[test]
+    fn an_answer_is_not_given_back_after_a_table_changed() {
+        let mut memo = Memo::<Answer>::new();
+        memo.put(0x7f00_0000_0110, 256, 7, 42);
+        assert_eq!(
+            memo.get(0x7f00_0000_0110, 256, 8),
+            None,
+            "an answer from before a title buffer changed was given back: its copy may not be the one the address belongs to now"
+        );
+    }
+
+    #[test]
+    fn an_answer_is_never_given_back_for_another_ask() {
+        // Two asks that land in one slot, and one that does not.
+        let (a, b) = (0x7f00_0000_0110u64, 0x7f00_0000_0210u64);
+        let mut other = b + 0x10;
+        while Memo::<Answer>::at(a, 256) != Memo::<Answer>::at(other, 256) {
+            other += 0x1000;
+            assert!(other < 0x7f00_0010_0000, "a thousand askings never landed in one slot");
+        }
+        let mut memo = Memo::<Answer>::new();
+        memo.put(a, 256, 7, 1);
+        memo.put(other, 256, 7, 2);
+        assert_eq!(memo.get(a, 256, 7), None, "an ask was answered with another ask's answer");
+        assert_eq!(memo.get(other, 256, 7), Some(&2), "the ask that replaced the slot was not answered");
+        // The same address at another size is another ask.
+        memo.put(a, 512, 7, 3);
+        assert_eq!(memo.get(a, 256, 7), None, "a view of another size was answered with this one's answer");
+        assert_eq!(memo.get(a, 512, 7), Some(&3));
+    }
+
+    #[test]
+    fn the_last_answer_of_an_ask_replaces_the_one_before() {
+        let mut memo = Memo::<Answer>::new();
+        memo.put(0x7f00_0000_0110, 256, 7, 1);
+        memo.put(0x7f00_0000_0110, 256, 7, 2);
+        assert_eq!(memo.get(0x7f00_0000_0110, 256, 7), Some(&2), "an answer was not replaced by the later one");
+    }
+
+    #[test]
+    fn a_memo_is_bounded() {
+        let mut memo = Memo::<Answer>::new();
+        for i in 0..10_000u64 {
+            memo.put(0x7f00_0000_0000 + i * 0x100, 256, 7, i);
+        }
+        assert_eq!(memo.slots.len(), Memo::<Answer>::MOST, "the memo grew past its size: a long run would grow it without end");
+        assert!(
+            Memo::<Answer>::MOST >= 700,
+            "the memo is smaller than a pass's slots (654-661 a frame, run139): answers would be lost before the pass ended"
+        );
     }
 }
 

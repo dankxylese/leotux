@@ -4231,16 +4231,32 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
 
 /// [`buffer_copy`]'s constant arm: the copy a rescued constant slot shows
 /// (T010), or `None` for a view on the host's 256 bytes already.
+///
+/// T047: a heap pass and a draw's `readable` ask this per slot — 654-661 times
+/// a frame, 518-538 of them answered with a copy (run139) — and the answer
+/// changes only when the title's buffers do or the copy it named is let go.
+/// [`crate::shadow::exact_answered`] is this thread's answer of a moment ago,
+/// and needs neither `shadow::find`'s range search nor the copies table's lock;
+/// [`crate::shadow::exact_answer`] remembers the one worked out here.
+///
+/// A view that is *not* answered is not remembered: a remembered `None` that
+/// went stale would be a slot whose copy nothing brings up to date, and that is
+/// worse than the lookup it saves.
 fn constant_copy(address: u64, size: u32) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    if let Some((copy, bytes)) = crate::shadow::exact_answered(address, size) {
+        return Some((copy, address, bytes));
+    }
     let shadow = crate::shadow::find(address, u64::from(size))?;
     if !crate::port_cbv::split::off_256(shadow.gpu(address)) {
         return None;
     }
-    let bytes = u64::from(constant_bytes(size)).min(shadow.left(address)) & !3;
+    let bytes = view_range(size, shadow.left(address));
     if bytes == 0 {
         return None;
     }
-    crate::shadow::exact(address, bytes).map(|copy| (copy, address, bytes))
+    let copy = crate::shadow::exact(address, bytes)?;
+    crate::shadow::exact_answer(address, size, &copy, bytes);
+    Some((copy, address, bytes))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -4752,6 +4768,56 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// The range a constant buffer view of `size` bytes at `address` justifies:
+/// its bytes, capped at 64 KiB and rounded to 256, and no more than the copy it
+/// is of has left from there, rounded down to the dword the title declares.
+///
+/// One place, so that a view's descriptor (`make_twinned`) and the re-decision
+/// that brings the copy behind it up to date (`constant_copy`) cannot disagree
+/// about which bytes the view declared — a disagreement is a copy one of them
+/// fills and the other does not.
+fn view_range(size: u32, left: u64) -> u64 {
+    u64::from(constant_bytes(size)).min(left) & !3
+}
+
+/// The range a constant buffer view of `size` bytes justifies (`view_range`),
+/// which its descriptor and the re-decision behind it must agree on: the two
+/// spelled the same arithmetic out twice, and a disagreement is a copy one of
+/// them fills and the other does not.
+#[cfg(test)]
+mod view_range_tests {
+    use super::view_range;
+
+    #[test]
+    fn a_view_justifies_its_bytes_on_the_hosts_256_and_no_more_than_64_kib() {
+        assert_eq!(view_range(64, 4096), 256, "a 64-byte view did not justify the host's 256-byte round");
+        assert_eq!(view_range(0, 4096), 0, "a view of no bytes justified some");
+        assert_eq!(view_range(4096, 65536), 4096);
+        assert_eq!(view_range(200_000, 1 << 20), 64 << 10, "a view was not capped at 64 KiB");
+    }
+
+    #[test]
+    fn a_view_justifies_no_more_than_the_copy_has_left() {
+        assert_eq!(view_range(4096, 1000), 1000, "a view justified bytes past its copy's end");
+        assert_eq!(view_range(4096, 999), 996, "the bytes left were not rounded down to the dword the title declares");
+        assert_eq!(view_range(4096, 3), 0, "three bytes left justified a dword");
+        assert_eq!(view_range(4096, 0), 0);
+    }
+
+    #[test]
+    fn the_hosts_round_is_what_a_copy_is_filled_with() {
+        // `fill_copy` fills `len.next_multiple_of(256)` and asserts the copy's
+        // buffer is that wide; the descriptor declares the same figure.
+        for size in [1u32, 64, 65, 255, 256, 257, 4096] {
+            assert_eq!(
+                view_range(size, 1 << 20).next_multiple_of(256),
+                u64::from(super::constant_bytes(size)),
+                "the range a view justifies is not the descriptor's size for {size} bytes"
+            );
+        }
+    }
+}
+
 /// Renderer port 5 ([`crate::port_cbv`]): the constant buffer of `size` bytes
 /// at `gpu` of `buffer` as a constant buffer view at `at` where it can be (on
 /// 256 bytes; else a null one) and a raw view of its bytes at `twin`, which
@@ -4778,7 +4844,7 @@ fn constant_twinned(
     } else {
         D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
     };
-    let bytes = u64::from(constant_bytes(size)).min(room) & !3;
+    let bytes = view_range(size, room);
     // SAFETY: slots of our heaps; the ranges lie in the live buffer.
     unsafe {
         host.device.CreateConstantBufferView(Some(&cbv), at);
@@ -4845,7 +4911,7 @@ fn make_twinned(
                 // own bytes, 256-aligned, instead of a null slot (T010: run84
                 // hit this once, at 0xdce38cbb0, and everything read through
                 // it was zeros).
-                let bytes = u64::from(constant_bytes(size)).min(shadow.left(address)) & !3;
+                let bytes = view_range(size, shadow.left(address));
                 if bytes != 0
                     && let Some(copy) = crate::shadow::exact_filled(address, bytes)
                 {
