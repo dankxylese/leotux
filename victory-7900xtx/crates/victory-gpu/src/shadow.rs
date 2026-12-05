@@ -8508,6 +8508,62 @@ type Key = (u64, u64);
 /// there, which costs a little serialisation and never a second copy.
 const MAKERS: usize = 64;
 
+/// The most copies of views' own bytes the table keeps, and the askings a copy
+/// asked for lately stays.
+///
+/// `EXACT_MOST` is above the views a frame decides on, not below them: run139
+/// saw 682 a frame (117-148 of them on the host's 256 already), so a bound of
+/// 256 turned the table over every frame — a copy made into a buffer
+/// `CreateCommittedResource`d and `Map`ped, to replace one let go — which is
+/// `alloc`'s 17,088 us. `EXACT_LATELY` is two frames of askings, so a ring
+/// position a frame asks for again is never let go between the two.
+const EXACT_MOST: usize = 1024;
+const EXACT_LATELY: u64 = 2 * 682;
+
+/// Askings between sweeps of the table. A sweep is a pass over every entry,
+/// each an `Arc` count and a COM AddRef/Release pair, and it ran on every miss
+/// (256 entries, ~100 misses a frame): one pass in `EXACT_SWEEP` askings is a
+/// quarter of the table's own bound, so the table can grow past the bound
+/// between sweeps by at most that and no more.
+const EXACT_SWEEP: u64 = (EXACT_MOST as u64) / 4;
+
+/// When the table is swept next: not on every miss ([`Copies::sweep`]).
+#[derive(Default)]
+struct Sweep {
+    next: AtomicU64,
+}
+
+impl Sweep {
+    /// Whether this miss is the one that sweeps: the last sweep `EXACT_SWEEP`
+    /// askings back, and claimed here — a compare-exchange, so of the misses
+    /// that find it due one sweeps and the others carry on to their copy.
+    fn claimed(&self, now: u64) -> bool {
+        let last = self.next.load(Ordering::Relaxed);
+        now >= last && self.next.compare_exchange(last, now + EXACT_SWEEP, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+}
+
+/// Which copies to let go, in the order they go, of `(the asking that took it
+/// last, whether anything else holds it)`.
+///
+/// A copy nothing else holds and nothing asked for lately goes whatever the
+/// table's size. While the table is still over `most`, the least recently asked
+/// of the rest go too — the bound is the table's memory, and a copy let go is
+/// made again if a later frame asks for it. A copy a list or a slot holds never
+/// goes, however old: it is not a cache entry but the bytes something shows.
+fn let_go(entries: &[(u64, bool)], now: u64, lately: u64, most: usize) -> Vec<usize> {
+    let idle = |&(used, held): &(u64, bool)| !held && used + lately <= now;
+    let mut gone: Vec<usize> = (0..entries.len()).filter(|&i| idle(&entries[i])).collect();
+    let kept = entries.len() - gone.len();
+    if kept > most {
+        let mut fresh: Vec<usize> = (0..entries.len()).filter(|&i| !entries[i].1 && !idle(&entries[i])).collect();
+        fresh.sort_unstable_by_key(|&i| entries[i].0);
+        gone.extend(fresh.into_iter().take(kept - most));
+        gone.sort_unstable();
+    }
+    gone
+}
+
 /// Copies of single buffer views' own bytes ([`exact`]), by (start, bytes),
 /// each with the asking that last took it.
 ///
@@ -8520,12 +8576,14 @@ const MAKERS: usize = 64;
 struct Copies<V> {
     map: RwLock<BTreeMap<Key, (V, AtomicU64)>>,
     /// The askings so far. An entry keeps the one that took it last, which is
-    /// what tells a copy asked for lately from one to let go
-    /// ([`Copies::retain_idle`]); an `AtomicU64` beside the map's lock, so a
-    /// lookup records itself holding only the table shared.
+    /// what tells a copy asked for lately from one to let go ([`Copies::sweep`]);
+    /// an `AtomicU64` beside the map's lock, so a lookup records itself holding
+    /// only the table shared.
     asked: AtomicU64,
     /// One per [`MAKERS`], by [`maker_of`].
     makers: [Mutex<()>; MAKERS],
+    /// When the table is swept next.
+    sweeps: Sweep,
 }
 
 impl<V> Copies<V> {
@@ -8534,6 +8592,7 @@ impl<V> Copies<V> {
             map: RwLock::new(BTreeMap::new()),
             asked: AtomicU64::new(0),
             makers: [const { Mutex::new(()) }; MAKERS],
+            sweeps: Sweep { next: AtomicU64::new(0) },
         }
     }
 }
@@ -8603,13 +8662,31 @@ impl<V: Clone> Copies<V> {
         self.map.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Lets go of the copies `idle` names, and only of those: the table's
-    /// write lock, and what `idle` itself costs (a COM count an entry), are
-    /// paid here by the miss that asks for the sweep.
-    fn retain_idle(&self, mut idle: impl FnMut(&V, u64, u64) -> bool) {
+    /// Sweeps the table when it is due ([`Sweep`]), letting go of what
+    /// [`let_go`] names, and hands those copies back to the caller — a copy's
+    /// buffer can be given out again ([`recycle`]).
+    ///
+    /// The table is over its bound once in a while, not on every miss: the
+    /// gate is one atomic load, and `held` — a `Shadow`'s `Arc` count and its
+    /// buffer's COM count, per entry — is paid only when the sweep runs.
+    fn sweep(&self, mut held: impl FnMut(&V) -> bool) -> Vec<V> {
         let now = self.asked.load(Ordering::Relaxed);
+        if !self.sweeps.claimed(now) {
+            return Vec::new();
+        }
         let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (value, used)| !idle(value, used.load(Ordering::Relaxed), now));
+        if map.len() < EXACT_MOST {
+            return Vec::new();
+        }
+        let at: Vec<Key> = map.keys().copied().collect();
+        let entries: Vec<(u64, bool)> = map.values().map(|(value, used)| (used.load(Ordering::Relaxed), held(value))).collect();
+        let mut gone = Vec::new();
+        for i in let_go(&entries, now, EXACT_LATELY, EXACT_MOST) {
+            if let Some((value, _)) = map.remove(&at[i]) {
+                gone.push(value);
+            }
+        }
+        gone
     }
 }
 
@@ -8618,6 +8695,131 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Copies of single views' own bytes, by (start, bytes) ([`Copies`]).
 static EXACT: Copies<Arc<Shadow>> = Copies::new();
+
+/// A copy's buffer, given back and waiting to be given out again: the resource,
+/// its persistent mapping and its GPU address.
+///
+/// A copy's window is its `bytes.next_multiple_of(256)` exactly — `fill_copy`
+/// asserts it against the buffer's width — so a spare serves an ask of its own
+/// width, and none of another.
+struct Spare {
+    width: u64,
+    gpu: u64,
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
+
+// SAFETY: D3D12 resources are free-threaded and a resource's mapping is
+// persistent (`unsafe impl Send for Shadow`, above). A spare is only given back
+// by a copy nothing else names: its buffer's COM count was one (no descriptor
+// slot keeps it) and its `Arc` the table's alone (no list holds it —
+// `HostList`'s `defer_refresh` keeps the `Arc`).
+unsafe impl Send for Spare {}
+unsafe impl Sync for Spare {}
+
+/// How long a spare rests before it is given out again: `crate::pool`'s `REST`
+/// (2,500 ms) for the same reason — nothing the card was told before the moment
+/// it was let go is still running — and it costs nothing while none is needed.
+const SPARE_REST_MS: u64 = 2500;
+/// Spares kept: their bytes, and how many. A frame lets go ~100 copies of ~1 KB,
+/// so this holds several frames of them while they rest.
+const SPARE_BYTES: u64 = 8 << 20;
+const SPARE_MOST: usize = 4096;
+
+/// Buffers by width, oldest first, and what they cost ([`SPARES`]).
+struct Spares<T> {
+    by_width: BTreeMap<u64, Vec<(u64, T)>>,
+    bytes: u64,
+    count: usize,
+}
+
+impl<T> Spares<T> {
+    const fn new() -> Self {
+        Self {
+            by_width: BTreeMap::new(),
+            bytes: 0,
+            count: 0,
+        }
+    }
+
+    /// The spare of `width` that may be given out now, the oldest such: `rest`
+    /// says whether the one let go at that moment has rested long enough. `None`
+    /// while there is none of that width, or none that has — the ask then makes
+    /// a buffer of its own, as it did before there were spares.
+    fn take(&mut self, width: u64, mut rest: impl FnMut(u64) -> bool) -> Option<T> {
+        let spares = self.by_width.get_mut(&width)?;
+        let at = spares.iter().position(|(since, _)| rest(*since))?;
+        let (_, spare) = spares.remove(at);
+        self.bytes -= width;
+        self.count -= 1;
+        if spares.is_empty() {
+            self.by_width.remove(&width);
+        }
+        Some(spare)
+    }
+
+    /// Gives one back, let go at `since`. The pool's bound is the oldest spares'
+    /// first, and one that does not fit once they are gone is not kept.
+    fn give(&mut self, width: u64, since: u64, spare: T) {
+        while self.count >= SPARE_MOST || self.bytes + width > SPARE_BYTES {
+            let Some((oldest, at)) = self.oldest() else { break };
+            let spares = self.by_width.get_mut(&oldest).expect("the width of a spare");
+            spares.remove(at);
+            self.bytes -= oldest;
+            self.count -= 1;
+            if spares.is_empty() {
+                self.by_width.remove(&oldest);
+            }
+        }
+        if self.count >= SPARE_MOST || self.bytes + width > SPARE_BYTES {
+            return;
+        }
+        self.by_width.entry(width).or_default().push((since, spare));
+        self.bytes += width;
+        self.count += 1;
+    }
+
+    /// The width of the spare let go longest ago, and where in its bucket it is
+    /// (each bucket is kept oldest first).
+    fn oldest(&self) -> Option<(u64, usize)> {
+        let mut oldest: Option<(u64, u64)> = None;
+        for (&width, spares) in &self.by_width {
+            if let Some((since, _)) = spares.first()
+                && oldest.is_none_or(|(at, _)| *since < at)
+            {
+                oldest = Some((*since, width));
+            }
+        }
+        oldest.map(|(_, width)| (width, 0))
+    }
+}
+
+/// Copies' buffers given back ([`recycle`]).
+static SPARES: Mutex<Spares<Spare>> = Mutex::new(Spares::new());
+
+/// Gives a copy's buffer back as a spare, if nothing else can be using it.
+///
+/// Only the copy the table let go: `Arc::try_unwrap` fails while any thread
+/// holds it (a list, or a `FOUND` answer being upgraded), and such a copy is let
+/// drop. Not a copy with a card-side buffer, a window of title memory, a mapped
+/// card buffer, or one placed in the title's own memory: those are not what
+/// [`exact_made`] makes for a view's bytes, and their resources are not this
+/// buffer's to hand out.
+fn recycle(shadow: Arc<Shadow>) {
+    let Ok(copy) = Arc::try_unwrap(shadow) else { return };
+    if copy.card.is_some() || copy.window || copy.mapped || copy.place.is_some() {
+        return;
+    }
+    let (width, gpu, data) = (copy.width(), copy.gpu, copy.data);
+    // (A handle of our own: dropping the copy releases its, and the resource —
+    // and so its mapping — lives while one is held.)
+    let buffer = copy.buffer.clone();
+    drop(copy);
+    SPARES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give(width, crate::host::moment(), Spare { width, gpu, buffer, data });
+}
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -8703,10 +8905,6 @@ fn fill_copy(shadow: &Shadow, address: u64, len: u64) {
 }
 
 fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
@@ -8744,21 +8942,34 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
     // heap pass are not queued behind one thread's `CreateCommittedResource`.
     EXACT.once(key, fill, || {
         let allocating = crate::port_cbv::split::mark_if(fill);
-        if EXACT.len() >= MANY {
-            EXACT.retain_idle(|shadow, used, now| {
-                // Held by the map alone (no list), its buffer by the copy alone
-                // (no slot shows it), and not asked for lately.
-                Arc::strong_count(shadow) <= 1 && crate::host::references(&shadow.buffer) <= 1 && used + LATELY <= now
-            });
+        // (What the table lets go is given back to the pool of spares, so it is
+        // swept before this miss asks for a buffer: one let go now is one this
+        // miss may be handed.)
+        for gone in EXACT.sweep(|shadow| Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1) {
+            recycle(gone);
         }
-        let made = host().and_then(|h| h.shared_buffer(len.next_multiple_of(256)));
-        let Some((buffer, data)) = made else {
+        let width = len.next_multiple_of(256);
+        let spare = SPARES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(width, |since| crate::host::long_ago(since, SPARE_REST_MS, 0));
+        let made = match spare {
+            Some(spare) => Some(spare),
+            None => host().and_then(|h| h.shared_buffer(width)).map(|(buffer, data)| {
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Spare { width, gpu, buffer, data }
+            }),
+        };
+        let Some(Spare { width: buffered, buffer, data, gpu }) = made else {
             crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, allocating);
             return None;
         };
+        // (A spare is handed out by width and a fresh buffer is made of it, so
+        // this is the one place a copy's buffer and its window are said to be
+        // one before `fill_copy` writes `filled` bytes of the mapping.)
+        assert_eq!(buffered, width, "a copy's buffer is not its 256-rounded window");
         crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
         crate::port_cbv::split::made();
         // (The allocation is priced up to here and the insert after the fill, so
@@ -8767,6 +8978,14 @@ fn exact_made(address: u64, len: u64, fill: bool) -> Option<Arc<Shadow>> {
         crate::port_cbv::split::took(crate::port_cbv::split::ALLOC, allocating);
         if fill {
             fill_copy(&shadow, address, len);
+        } else {
+            // A spare still holds the copy that held it before. A copy made
+            // without a fill is shown by a descriptor until a list refreshes it
+            // ([`exact_filled`] fills for that reason), so it starts as a fresh
+            // buffer's does — zeros, not another view's constants.
+            // SAFETY: the copy's own mapping, its whole width (its 256-rounded
+            // window, `Shadow::new` of `width` bytes).
+            unsafe { std::ptr::write_bytes(shadow.data, 0, width as usize) };
         }
         EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
         OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -9131,6 +9350,141 @@ mod copies_tests {
             thread.join().expect("a maker panicked");
         }
         assert_eq!(table.len(), 8, "not every key's copy was kept");
+    }
+}
+
+/// T047: what a copy's allocation costs — a buffer given back and given out
+/// again rather than `CreateCommittedResource`d — pinned on a pool of numbers.
+///
+/// The device parts (`ID3D12Resource`, its mapping) are the payload; what these
+/// pin is the policy: the rest, the width, and the bound.
+#[cfg(test)]
+mod spare_tests {
+    use super::Spares;
+
+    /// `crate::pool`'s rest: a piece given back is not given out again for
+    /// 2,500 ms (`SPARE_REST_MS`, and `pool::REST`).
+    fn rested(since: u64, now: u64) -> bool {
+        since + 2500 <= now
+    }
+
+    #[test]
+    fn a_spare_is_given_out_again_only_after_its_rest() {
+        let mut pool: Spares<u64> = Spares::new();
+        pool.give(256, 10, 1);
+        assert_eq!(
+            pool.take(256, |since| rested(since, 10 + 2499)),
+            None,
+            "a spare was given out again before what the card was told of it could have finished"
+        );
+        assert_eq!(pool.take(256, |since| rested(since, 10 + 2500)), Some(1), "a spare that had rested was not given out");
+        assert_eq!(pool.take(256, |since| rested(since, 10 + 2500)), None, "one spare was given out twice");
+    }
+
+    #[test]
+    fn a_spare_is_never_given_out_for_another_width() {
+        let mut pool: Spares<u64> = Spares::new();
+        pool.give(512, 0, 1);
+        assert_eq!(
+            pool.take(256, |_| true),
+            None,
+            "a buffer of another width was handed out for a 256-byte window: a copy's window is its buffer's width exactly (fill_copy asserts it)"
+        );
+        assert_eq!(pool.take(512, |_| true), Some(1));
+    }
+
+    #[test]
+    fn the_pool_stays_in_its_bound_and_lets_the_oldest_go_first() {
+        // A width of 4 KiB, so the bound that binds is the bytes' and not the
+        // count's (8 MiB of them is 2,048 spares, under `SPARE_MOST`).
+        const WIDTH: u64 = 4096;
+        let mut pool: Spares<u64> = Spares::new();
+        let mut given = 0u64;
+        while pool.bytes + WIDTH <= super::SPARE_BYTES {
+            pool.give(WIDTH, given, given);
+            given += 1;
+        }
+        assert_eq!(pool.bytes, super::SPARE_BYTES, "the pool did not fill to its bound");
+        assert!(pool.count < super::SPARE_MOST, "the count's bound, not the bytes', was what filled it");
+        pool.give(WIDTH, given, given);
+        assert_eq!(pool.bytes, super::SPARE_BYTES, "the pool grew past its bound");
+        let since: Vec<u64> = pool.by_width[&WIDTH].iter().map(|(since, _)| *since).collect();
+        assert!(!since.contains(&0), "the spare let go longest ago was not the one let go to stay in the bound");
+        assert!(since.contains(&given), "the spare just given back was not kept");
+    }
+}
+
+/// T047: when the copies table is swept, and what it lets go.
+#[cfg(test)]
+mod sweep_tests {
+    use super::{EXACT_LATELY, EXACT_MOST, EXACT_SWEEP, Sweep, let_go};
+
+    /// A frame of the city decides on 682 views (run139).
+    const PER_FRAME: u64 = 682;
+
+    #[test]
+    fn the_sweep_is_claimed_once_and_not_on_every_miss() {
+        let sweep = Sweep::default();
+        assert!(sweep.claimed(0), "the first miss does not sweep");
+        assert!(!sweep.claimed(0), "two misses swept for one due sweep");
+        for now in 1..EXACT_SWEEP {
+            assert!(!sweep.claimed(now), "a sweep was due again {now} askings after the last, not {EXACT_SWEEP}");
+        }
+        assert!(sweep.claimed(EXACT_SWEEP), "no sweep is due {EXACT_SWEEP} askings after the last");
+    }
+
+    #[test]
+    fn the_bound_is_sized_to_a_frame_and_not_under_it() {
+        assert!(
+            EXACT_MOST >= 700,
+            "the table's bound is under a frame's ring positions (682 views a frame, run139): copies are let go and made again every frame"
+        );
+        assert!(EXACT_LATELY >= PER_FRAME, "a copy asked for once a frame is let go between frames");
+        assert!(EXACT_SWEEP > 0 && EXACT_SWEEP < EXACT_MOST as u64, "a sweep is never due, or runs at once again");
+    }
+
+    #[test]
+    fn a_copy_asked_for_every_frame_is_kept() {
+        // Every entry asked for within the last frame, the table at its bound.
+        let now = 100_000u64;
+        let entries: Vec<(u64, bool)> = (0..EXACT_MOST).map(|i| (now - (i as u64 % PER_FRAME), false)).collect();
+        assert!(
+            let_go(&entries, now, EXACT_LATELY, EXACT_MOST).is_empty(),
+            "a copy asked for within the last frame was let go: it would be made again, which is the allocation this is for"
+        );
+        // The same entries, three frames later: nothing holds them.
+        let entries: Vec<(u64, bool)> = (0..EXACT_MOST).map(|i| (now - 3 * PER_FRAME - (i as u64 % PER_FRAME), false)).collect();
+        assert_eq!(
+            let_go(&entries, now, EXACT_LATELY, EXACT_MOST).len(),
+            EXACT_MOST,
+            "a copy nothing holds and nothing asked for in three frames was kept"
+        );
+    }
+
+    #[test]
+    fn what_a_list_or_a_slot_holds_is_never_let_go() {
+        let entries = [(0u64, true), (0, false), (1, false)];
+        assert_eq!(
+            let_go(&entries, 10_000, EXACT_LATELY, EXACT_MOST),
+            vec![1, 2],
+            "a copy something holds was let go, or one nothing holds was kept"
+        );
+        // Not to stay in the bound either: a copy a slot shows is not a cache
+        // entry but the bytes the slot's view reads.
+        let held: Vec<(u64, bool)> = (0..4).map(|i| (i, true)).collect();
+        assert!(
+            let_go(&held, 1_000_000, EXACT_LATELY, 0).is_empty(),
+            "a copy a slot shows was let go to stay under the bound"
+        );
+    }
+
+    #[test]
+    fn over_the_bound_the_least_recently_asked_go_too() {
+        // Both asked for lately; the bound is one. The older goes.
+        let entries = [(1u64, false), (2, false)];
+        assert_eq!(let_go(&entries, 100, EXACT_LATELY, 1), vec![0], "the bound did not let the least recently asked go");
+        // With room for both, neither does.
+        assert!(let_go(&entries, 100, EXACT_LATELY, 2).is_empty(), "a copy within the bound was let go");
     }
 }
 
